@@ -79,3 +79,28 @@ test('showFomo orders by the newest FOMO trade when it is newer than tracked act
   assert.deepEqual(without.rows.map((row) => row.id), ['tracked-newer', 'fomo-newer']);
   assert.deepEqual(withFomo.rows.map((row) => row.id), ['fomo-newer', 'tracked-newer']);
 });
+
+test('a read after invalidation does not reuse an in-flight pre-save snapshot', async () => {
+  let releaseOld!: () => void;
+  const oldBuild = new Promise<void>((resolve) => { releaseOld = resolve; });
+  let revision = 'before';
+  const snapshots = createDashboardSnapshots(
+    () => revision,
+    async () => {
+      const started = revision;
+      if (started === 'before') await oldBuild;
+      return [signal(started, null, 1, 0, 0)];
+    },
+    false,
+  );
+
+  const previousRead = snapshots.get(false);
+  await Promise.resolve();
+  revision = 'after';
+  snapshots.invalidate();
+  const nextRead = snapshots.get(false);
+  releaseOld();
+
+  assert.equal((await nextRead).view('dashboard').rows[0]?.ca, 'ca-after');
+  assert.equal((await previousRead).view('dashboard').rows[0]?.ca, 'ca-after');
+});

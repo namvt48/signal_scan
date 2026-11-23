@@ -6,7 +6,7 @@ import { CHAIN_LINKS } from '../chain';
 import { SHOW_CLAN, SHOW_FOMO } from '../config';
 import { RATED_TIERS, CHAINS, type Chain, type FomoUserStat, type NansenThresholds, type Tier, type TokenSignal, type TrackedWalletStat } from '../types';
 import { normalizeClan } from '../lib/clan';
-import { ago, compact, formatTimestamp, pct, shortAddr, tokenAmount, usd } from '../lib/format';
+import { ago, compact, fmtInt, formatTimestamp, pct, shortAddr, tokenAmount, usd } from '../lib/format';
 import { sortTrackedWalletsByBalance, type WalletBalanceSort } from '../lib/walletSort';
 import { freshDisplayValue, freshPercentageInRange, holderCountClass, netInflowUsd, percentageInRange, totalBalanceUsd, trackedHoldingClass, trackedUsdClass, volume24hClass, volumeClass } from '../lib/signalMetrics';
 import { compareTrackedActivity } from '../lib/activitySort';
@@ -486,6 +486,13 @@ function mcBand(t: NansenThresholds): string {
   return t.minMc > 0 ? `≥ ${usd(t.minMc)}` : `≤ ${usd(t.maxMc)}`;
 }
 
+function holderBand({ minHolders, maxHolders }: NansenThresholds): string | undefined {
+  if (minHolders > 0) {
+    return maxHolders > 0 ? `${fmtInt(minHolders)}–${fmtInt(maxHolders)}` : `≥ ${fmtInt(minHolders)}`;
+  }
+  return maxHolders > 0 ? `≤ ${fmtInt(maxHolders)}` : undefined;
+}
+
 /** Header cell that sorts on click: the whole label is the hit target, the caret its state. */
 function SortTh({
   label,
@@ -533,6 +540,7 @@ function SignalHead({
   walletBalanceSort?: WalletBalanceSort;
   onWalletBalanceSort?: () => void;
 }) {
+  const holderLabel = thresholds ? holderBand(thresholds) : undefined;
   return (
     <tr>
       {allFactors && <Th className="w-10 text-center!">STT</Th>}
@@ -611,7 +619,14 @@ function SignalHead({
         className={`w-20 ${C_HEAD} ${NS_END}`}
         subLabel={thresholds ? <span className="mt-1 block font-mono text-[10px] font-medium text-muted">≥ {thresholds.freshMinPct}%</span> : undefined}
       />
-      <SortTh label="Holder" col="holders" sort={sort} onSort={onSort} className={`w-20 ${C_HEAD}`} />
+      <SortTh
+        label="Holder"
+        col="holders"
+        sort={sort}
+        onSort={onSort}
+        className={`w-20 ${C_HEAD}`}
+        subLabel={holderLabel ? <span className="mt-1 block font-mono text-[10px] font-medium text-muted">{holderLabel}</span> : undefined}
+      />
       <SortTh label="Tracked Inflow" col="trackedInflow" sort={sort} onSort={onSort} className={`w-24 ${C_HEAD}`} />
       <SortTh label="Total balance" col="totalBalance" sort={sort} onSort={onSort} className={`w-28 ${C_HEAD}`} />
       <SortTh label="Tracked Holding" col="trackedHolding" sort={sort} onSort={onSort} className={`w-24 ${C_HEAD}`} />

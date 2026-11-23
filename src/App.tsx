@@ -119,8 +119,7 @@ function DashboardShell() {
   // pauses inactive polling and reuses fresh rows when a tab is reactivated.
   const [visited, setVisited] = useState<Set<Tab>>(() => new Set<Tab>(['dashboard']));
   const [settingsOpen, setSettingsOpen] = useState(false);
-  // Bumped on every threshold save so SignalTable refetches immediately instead
-  // of waiting out its 30s poll — the server re-scores on the next /api/signals.
+  // A successful save refreshes the mounted table without resetting its filters.
   const [settingsVersion, setSettingsVersion] = useState(0);
   // Remount key: "Reset view" bumps it so the table's own view state (sort, popups) returns to default without a full reload.
   const [viewVersion, setViewVersion] = useState(0);
@@ -231,7 +230,11 @@ function DashboardShell() {
       </main>
       {settingsOpen && (
         <Suspense fallback={null}>
-          <SettingsPanel fomo={SHOW_FOMO} onClose={() => setSettingsOpen(false)} onSaved={() => setSettingsVersion((v) => v + 1)} />
+          <SettingsPanel fomo={SHOW_FOMO} onClose={() => setSettingsOpen(false)} onSaved={() => {
+            initialPage.current?.controller.abort();
+            initialPage.current = null;
+            setSettingsVersion((v) => v + 1);
+          }} />
         </Suspense>
       )}
     </div>
