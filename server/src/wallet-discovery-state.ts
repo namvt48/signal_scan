@@ -256,6 +256,7 @@ export function listDueDiscoveryWallets(now: number): DiscoveryWallet[] {
   return getDb().prepare(`
     SELECT w.*
       FROM wallet_discovery_wallets w
+      JOIN wallets active ON active.id = w.wallet_id AND active.tracking_active = 1
      WHERE w.retry_at <= ?
        AND (
          EXISTS (
@@ -278,8 +279,11 @@ export function listDueDiscoveryWallets(now: number): DiscoveryWallet[] {
 export function readDiscoveryBatch(walletId: string, now: number, limit: number): DiscoveryBatch | undefined {
   initializeDiscoveryState();
   const db = getDb();
-  const wallet = db.prepare('SELECT * FROM wallet_discovery_wallets WHERE wallet_id=?').get(walletId) as
-    DiscoveryWallet | undefined;
+  const wallet = db.prepare(`
+    SELECT w.* FROM wallet_discovery_wallets w
+    JOIN wallets active ON active.id = w.wallet_id AND active.tracking_active = 1
+    WHERE w.wallet_id=?
+  `).get(walletId) as DiscoveryWallet | undefined;
   if (!wallet) return undefined;
 
   const limitClause = limit === Infinity ? '' : 'LIMIT ?';
@@ -320,7 +324,7 @@ export function commitDiscoveryBatch(
   const commit = db.transaction(() => {
     const wallet = db.prepare('SELECT * FROM wallet_discovery_wallets WHERE wallet_id=?').get(batch.wallet.wallet_id) as
       DiscoveryWallet | undefined;
-    const identity = db.prepare('SELECT address,chain FROM wallets WHERE id=?').get(batch.wallet.wallet_id) as
+    const identity = db.prepare('SELECT address,chain FROM wallets WHERE id=? AND tracking_active=1').get(batch.wallet.wallet_id) as
       { address: string; chain: Chain } | undefined;
     if (
       !wallet || !identity || wallet.epoch !== batch.wallet.epoch ||
@@ -387,7 +391,7 @@ export function failDiscoveryBatch(batch: DiscoveryBatch, now: number, retryMs: 
        AND EXISTS (
          SELECT 1 FROM wallets w
           WHERE w.id=wallet_discovery_wallets.wallet_id
-            AND w.address=? AND w.chain=?
+            AND w.address=? AND w.chain=? AND w.tracking_active=1
        )
   `).run(
     now + retryMs,
@@ -407,6 +411,7 @@ export function pendingDiscoveryPairs(): Set<string> {
     SELECT DISTINCT t.chain || ':' || t.ca AS pair
       FROM wallet_discovery_targets t
       JOIN wallet_discovery_wallets w ON w.chain=t.chain
+      JOIN wallets active ON active.id = w.wallet_id AND active.tracking_active = 1
      WHERE (t.revision>w.frontier
        AND NOT EXISTS (
          SELECT 1 FROM wallet_discovery_exceptions e

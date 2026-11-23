@@ -1,4 +1,4 @@
-import { deleteWallet, getDb, insertWallet, listWallets } from './db.js';
+import { getDb, insertWallet, type WalletRow } from './db.js';
 import { listTrackedCasSinceDeploy } from './settings.js';
 import { log } from './log.js';
 import { isSolanaAddress } from './shared/chain.js';
@@ -14,7 +14,7 @@ export function parseLeaderboardWallets(input: unknown): LeaderboardWallet[] {
     throw new Error('leaderboard response is missing wallets/count/total');
   }
   const { wallets, count, total } = input;
-  // A partial or empty response must never remove tracked wallets.
+  // A partial or empty response must never hide tracked wallets.
   if (!Array.isArray(wallets) || wallets.length === 0 || count !== wallets.length || total !== count) {
     throw new Error('leaderboard wallet list is empty or incomplete');
   }
@@ -52,21 +52,23 @@ export function reconcileSolWallets(target: readonly LeaderboardWallet[]): { add
   }
   const db = getDb();
   return db.transaction(() => {
-    const rename = db.prepare('UPDATE wallets SET name = ? WHERE id = ? AND name <> ?');
-    const existing = listWallets().filter((wallet) => wallet.chain === 'sol');
+    const hide = db.prepare('UPDATE wallets SET tracking_active = 0 WHERE id = ? AND tracking_active = 1');
+    const activate = db.prepare('UPDATE wallets SET name = ?, tracking_active = 1 WHERE id = ? AND (name <> ? OR tracking_active = 0)');
+    const existing = db.prepare("SELECT id, address, tracking_active FROM wallets WHERE chain = 'sol'").all() as Pick<WalletRow, 'id' | 'address' | 'tracking_active'>[];
     const byAddress = new Map(existing.map((wallet) => [wallet.address, wallet]));
     const desired = new Set(target.map((wallet) => wallet.address));
     let added = 0;
     let removed = 0;
     for (const wallet of existing) {
       if (desired.has(wallet.address)) continue;
-      deleteWallet(wallet.id);
-      removed++;
+      removed += hide.run(wallet.id).changes;
     }
     for (const item of target) {
       const prior = byAddress.get(item.address);
       if (prior) {
-        rename.run(item.name, prior.id, item.name);
+        activate.run(item.name, prior.id, item.name);
+        // Added to the active watchlist, not necessarily inserted into SQLite.
+        if (prior.tracking_active === 0) added++;
         continue;
       }
       insertWallet({ address: item.address, name: item.name, tags: [], chain: 'sol', source: 'leaderboard' });

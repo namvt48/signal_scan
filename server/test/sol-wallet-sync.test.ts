@@ -8,6 +8,7 @@ import { refreshSolWalletHoldings } from '../src/sol-wallet-refresh.js';
 import { SPL_TOKEN_PROGRAM_ID, TOKEN_2022_PROGRAM_ID } from '../src/providers/solana.js';
 import { configureWalletDiscovery, walletDiscoveryIdle } from '../src/wallet-holdings-discovery.js';
 import { ensureDiscoveryWallet, initializeDiscoveryState, syncDiscoveryTargets } from '../src/wallet-discovery-state.js';
+import { sumHoldingAmount, sumHoldingAmountByCa, trackedWalletStats } from '../src/signals.js';
 
 const A = '3aR2xbqmWd8vxkFNraWMCYb6vUEgLvW4bJTo7bjWGdAu';
 const B = '3bzaJd5yZG73EVDz8xosQb7gfZm2LN5auFGh6wnP1n1f';
@@ -48,7 +49,7 @@ test('leaderboard fetch uses the public URL and formats missing name parts witho
   ]);
 });
 
-test('replacement renames retained SOL wallets without losing metadata or ID, and preserves EVM rows', () => {
+test('leaderboard hides missing wallets without deleting history and restores the same wallet on return', () => {
   const kept = insertWallet({ address: A, name: 'custom', tags: ['alpha'], chain: 'sol', source: 'manual', clan: 'old' });
   const removed = insertWallet({ address: C, name: 'removed', tags: [], chain: 'sol', source: 'manual' });
   const evm = insertWallet({ address: '0xabc', name: 'EVM', tags: ['keep'], chain: 'base', source: 'manual' });
@@ -56,13 +57,27 @@ test('replacement renames retained SOL wallets without losing metadata or ID, an
   insertTrades(removed.id, [{ ca: CA, chain: 'sol', ts: 1, side: 'buy', amountUsd: 7, price: 1, tx: 'removed-buy' }], 'watch');
   replaceWalletBalances(removed.id, 'sol', [{ ca: CA, amount: 7 }]);
   replaceWalletBalances(evm.id, 'base', [{ ca: CA, amount: 9 }]);
+  getDb().prepare('INSERT INTO sol_wallet_holding_membership (wallet_id, chain, ca) VALUES (?, ?, ?)').run(removed.id, 'sol', CA);
+  const history = ['wallet_trades', 'wallet_token_state', 'sol_wallet_holding_membership'].map((table) =>
+    getDb().prepare(`SELECT * FROM ${table} WHERE wallet_id = ?`).all(removed.id),
+  );
+  assert.deepEqual(history.map((rows) => rows.length), [1, 1, 1]);
   const outcome = reconcileSolWallets(parseLeaderboardWallets(snapshot([B, { address: A, label: 'Alpha', tag: 'SOL' }])));
   assert.deepEqual(outcome, { added: 1, removed: 1, total: 2 });
   assert.deepEqual(getWallet(kept.id), { ...kept, name: 'Alpha - SOL' });
   assert.deepEqual(getWallet(evm.id), evm);
-  assert.equal(getWallet(removed.id), undefined);
+  assert.equal(listWallets().some((wallet) => wallet.id === removed.id), false);
   assert.equal(listWallets().find((w) => w.address === B)?.name, 'W1');
-  assert.equal((getDb().prepare('SELECT count(*) AS n FROM wallet_trades WHERE wallet_id = ?').get(removed.id) as { n: number }).n, 0);
+  assert.deepEqual(['wallet_trades', 'wallet_token_state', 'sol_wallet_holding_membership'].map((table) =>
+    getDb().prepare(`SELECT * FROM ${table} WHERE wallet_id = ?`).all(removed.id),
+  ), history);
+  assert.equal(sumHoldingAmount(CA, 'sol'), 0);
+  assert.equal(sumHoldingAmountByCa().get(`sol:${CA}`), undefined);
+  assert.equal(trackedWalletStats(CA, 'sol', 2).some((wallet) => wallet.name === 'removed'), false);
+  reconcileSolWallets(parseLeaderboardWallets(snapshot([B, { address: A, label: 'Alpha', tag: 'SOL' }, C])));
+  assert.equal(listWallets().find((wallet) => wallet.address === C)?.id, removed.id);
+  assert.equal(sumHoldingAmount(CA, 'sol'), 7);
+  reconcileSolWallets(parseLeaderboardWallets(snapshot([B, { address: A, label: 'Alpha', tag: 'SOL' }])));
   assert.deepEqual(getDb().prepare('SELECT token_amount FROM wallet_token_state WHERE wallet_id = ?').get(evm.id), { token_amount: 9 });
   assert.equal((getDb().prepare('SELECT count(*) AS n FROM tracked_cas WHERE address = ?').get(CA) as { n: number }).n, 1);
 });
@@ -99,8 +114,11 @@ test('full SOL refresh skips inactive CAs and does not create trades', async () 
   assert.ok(delays.every((ms) => ms >= 1000));
   assert.deepEqual(getDb().prepare('SELECT * FROM wallet_trades').all(), beforeTrades);
   assert.equal((getDb().prepare("SELECT status FROM tracked_cas WHERE id = ?").get(inactive.id) as { status: string }).status, 'inactive');
-  assert.deepEqual(getDb().prepare("SELECT DISTINCT ca, token_amount FROM wallet_token_state WHERE chain = 'sol' ORDER BY ca").all(),
-    [{ ca: CA, token_amount: 12 }]);
+  assert.deepEqual(getDb().prepare(`
+    SELECT DISTINCT s.ca, s.token_amount FROM wallet_token_state s
+    JOIN wallets w ON w.id = s.wallet_id WHERE s.chain = 'sol' AND w.tracking_active = 1
+    ORDER BY s.ca
+  `).all(), [{ ca: CA, token_amount: 12 }]);
 });
 test('targeted refresh retries only the selected SOL wallets', async () => {
   const selected = listWallets().find((wallet) => wallet.address === A);
@@ -160,6 +178,7 @@ test('overlapping synchronization is rejected until refresh finishes', async () 
 });
 
 test('scheduled synchronization composes leaderboard reconciliation and the full SOL wallet snapshot refresh', async () => {
+  const beforeTrades = getDb().prepare("SELECT * FROM wallet_trades WHERE source = 'watch'").all();
   const result = await runSolWalletSync({
     fetchSnapshot: async () => parseLeaderboardWallets(snapshot([B, A])),
     refresh: () => refreshSolWalletHoldings(listTrackedCas(true), {
@@ -173,14 +192,17 @@ test('scheduled synchronization composes leaderboard reconciliation and the full
     added: 0, removed: 0, total: 2, refreshed: 2, failed: 0,
     completedWallets: listWallets().filter((wallet) => wallet.chain === 'sol').map(({ id, address }) => ({ id, address })),
   });
-  assert.equal((getDb().prepare("SELECT count(*) AS n FROM sol_wallet_holding_membership WHERE chain = 'sol'").get() as { n: number }).n, 2);
+  assert.equal(getDb().prepare(`
+    SELECT count(*) FROM sol_wallet_holding_membership h
+    JOIN wallets w ON w.id = h.wallet_id WHERE h.chain = 'sol' AND w.tracking_active = 1
+  `).pluck().get(), 2);
   assert.equal(
     (getDb().prepare("SELECT count(*) AS n FROM sol_wallet_holding_membership WHERE chain = 'sol' AND ca = ?")
       .get(C) as { n: number }).n,
     0,
     'inactive CA membership is not refreshed',
   );
-  assert.equal((getDb().prepare("SELECT count(*) AS n FROM wallet_trades WHERE source = 'watch'").get() as { n: number }).n, 0);
+  assert.deepEqual(getDb().prepare("SELECT * FROM wallet_trades WHERE source = 'watch'").all(), beforeTrades);
   assert.deepEqual(listWallets().filter((wallet) => wallet.chain === 'sol').map((wallet) => [wallet.address, wallet.name]).sort(),
     [[A, 'W2'], [B, 'W1']].sort());
 });
@@ -196,6 +218,8 @@ test('leaderboard sync RPC failures remain durably queued and retry after worker
   const revisionRow = getDb().prepare("SELECT value FROM wallet_discovery_meta WHERE key='revision'").get() as {value:number};
   getDb().prepare('UPDATE wallet_discovery_wallets SET frontier=?').run(revisionRow.value);
   const evmState = getDb().prepare('SELECT epoch,frontier,retry_at FROM wallet_discovery_wallets WHERE wallet_id=?').get(evm.id);
+  const archived = getDb().prepare('SELECT id FROM wallets WHERE address = ? AND tracking_active = 0').get(C);
+  assert.ok(archived);
 
   const result = await runSolWalletSync({
     fetchSnapshot: async () => parseLeaderboardWallets(snapshot([A, B, C])),
@@ -206,6 +230,7 @@ test('leaderboard sync RPC failures remain durably queued and retry after worker
     }),
   });
   assert.equal(result.added, 1);
+  assert.deepEqual(getDb().prepare('SELECT id FROM wallets WHERE address = ? AND tracking_active = 1').get(C), archived);
   assert.equal(result.failed, listWallets().filter((wallet) => wallet.chain === 'sol').length);
   assert.deepEqual(getWallet(evm.id), evm);
   assert.deepEqual(getDb().prepare('SELECT epoch,frontier,retry_at FROM wallet_discovery_wallets WHERE wallet_id=?').get(evm.id), evmState);

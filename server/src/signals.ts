@@ -51,6 +51,8 @@ export interface NansenSetup {
 
 /** Per-wallet tracked activity for one CA (mirrors src/types.ts). */
 export interface TrackedWalletStat {
+  /** On-chain wallet address for this signal's chain. */
+  address: string;
   /** Wallet display name. */
   name: string;
   /** Display-only clan label beside the name (user 2026-09-24). Absent/empty = unlabelled. */
@@ -245,7 +247,7 @@ export function trackedWalletStats(ca: string, chain: string, now: number): Trac
          LEFT JOIN zero_holdings zh
            ON zh.member_type = 'wallet' AND zh.member_id = w.id AND zh.ca = @ca AND zh.chain = @chain
          LEFT JOIN token_state state ON state.ca = @ca AND state.chain = @chain
-         WHERE (
+         WHERE w.tracking_active = 1 AND (
            EXISTS (SELECT 1 FROM wallet_trades b
                     WHERE b.wallet_id = w.id AND b.ca = @ca AND b.chain = @chain
                       AND b.side = 'buy' AND b.source = 'watch'
@@ -267,6 +269,7 @@ export function trackedWalletStats(ca: string, chain: string, now: number): Trac
   return rows.map(({ address, name, clan, tags, inflow, buys, sells, lastTs, balUsd, holdingAmount, supply }) => {
     const holdingPct = supplyShare(holdingAmount, supply);
     return {
+      address,
       name,
       ...(clan != null && clan !== '' ? { clan } : {}),
       tags: parseTags(tags),
@@ -329,7 +332,7 @@ export function trackedWalletStatsByCa(now: number): Map<string, TrackedWalletSt
               COALESCE(MAX(s.token_amount), MAX(CASE WHEN zh.zero_at IS NOT NULL THEN 0 END)) AS holdingAmount,
               MAX(state.supply) AS supply
          FROM members m
-         JOIN wallets w ON w.id = m.wallet_id
+         JOIN wallets w ON w.id = m.wallet_id AND w.tracking_active = 1
          LEFT JOIN wallet_trades t
            ON t.wallet_id = m.wallet_id AND t.ca = m.ca AND t.chain = m.chain AND t.source = 'watch' AND t.ts >= @statSince
          LEFT JOIN wallet_token_state s ON s.wallet_id = m.wallet_id AND s.ca = m.ca AND s.chain = m.chain
@@ -344,6 +347,7 @@ export function trackedWalletStatsByCa(now: number): Map<string, TrackedWalletSt
   for (const { address, chain, ca, name, clan, tags, inflow, buys, sells, lastTs, balUsd, holdingAmount, supply } of rows) {
     const holdingPct = supplyShare(holdingAmount, supply);
     const stat: TrackedWalletStat = {
+      address,
       name,
       ...(clan != null && clan !== '' ? { clan } : {}),
       tags: parseTags(tags),
@@ -678,6 +682,7 @@ export function sumHoldingAmount(ca: string, chain: string): number {
   const row = getDb()
     .prepare(
       `SELECT COALESCE(SUM(s.token_amount), 0) AS total FROM wallet_token_state s
+        JOIN wallets w ON w.id = s.wallet_id AND w.tracking_active = 1
         WHERE s.ca = ? AND s.chain = ?
           AND (EXISTS (SELECT 1 FROM wallet_trades t
                         WHERE t.wallet_id = s.wallet_id AND t.ca = s.ca AND t.chain = s.chain
@@ -704,14 +709,15 @@ export function sumHoldingAmountByCa(): Map<string, number> {
   const rows = getDb()
     .prepare(
       `SELECT s.chain AS chain, s.ca AS ca, COALESCE(SUM(s.token_amount), 0) AS total FROM wallet_token_state s
-        WHERE EXISTS (SELECT 1 FROM wallet_trades t
-                       WHERE t.wallet_id = s.wallet_id AND t.ca = s.ca AND t.chain = s.chain
-                         AND t.side = 'buy' AND t.source = 'watch')
-           OR (s.chain = 'sol' AND EXISTS (
-             SELECT 1 FROM sol_wallet_holding_membership h
-              WHERE h.wallet_id = s.wallet_id AND h.ca = s.ca AND h.chain = 'sol'
-           ))
-           OR s.token_amount > 0
+        JOIN wallets w ON w.id = s.wallet_id AND w.tracking_active = 1
+        WHERE (EXISTS (SELECT 1 FROM wallet_trades t
+                        WHERE t.wallet_id = s.wallet_id AND t.ca = s.ca AND t.chain = s.chain
+                          AND t.side = 'buy' AND t.source = 'watch')
+            OR (s.chain = 'sol' AND EXISTS (
+              SELECT 1 FROM sol_wallet_holding_membership h
+               WHERE h.wallet_id = s.wallet_id AND h.ca = s.ca AND h.chain = 'sol'
+            ))
+            OR s.token_amount > 0)
         GROUP BY s.chain, s.ca`,
     )
     .all() as { chain: string; ca: string; total: number }[];
@@ -930,6 +936,7 @@ export function assembleSignals(now: number = Date.now(), allFactors = getDebugA
     UNION ALL
     SELECT t.chain, t.ca, t.ts
       FROM wallet_trades t JOIN tracked_cas c ON c.chain = t.chain AND c.address = t.ca
+      JOIN wallets w ON w.id = t.wallet_id AND w.tracking_active = 1
      WHERE t.source = 'watch' AND c.status != 'inactive'
        AND EXISTS (SELECT 1 FROM wallet_trades b WHERE b.wallet_id = t.wallet_id AND b.chain = t.chain
                     AND b.ca = t.ca AND b.side = 'buy' AND b.source = 'watch')

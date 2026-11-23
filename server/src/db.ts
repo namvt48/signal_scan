@@ -23,6 +23,7 @@ export interface WalletRow {
   source: string;
   /** Display-only label beside the wallet name. Never filters or routes (user 2026-09-24). */
   clan: string | null;
+  tracking_active: 0 | 1;
 }
 
 export interface TrackedCaRow {
@@ -133,6 +134,7 @@ CREATE TABLE IF NOT EXISTS wallets (
   chain TEXT NOT NULL DEFAULT 'sol',
   source TEXT NOT NULL DEFAULT '',
   clan TEXT,
+  tracking_active INTEGER NOT NULL DEFAULT 1 CHECK (tracking_active IN (0, 1)),
   UNIQUE(address, chain)
 );
 CREATE TABLE IF NOT EXISTS tracked_cas (
@@ -781,6 +783,10 @@ export function open(path: string, sharedMarketPath = ''): void {
       throw new Error(`wallet chain migration: foreign_key_check found ${fkViolations.length} violation(s)`);
     }
   }
+  // After the legacy wallets table rebuild so the new column is never discarded.
+  if (!(instance.pragma('table_info(wallets)') as { name: string }[]).some((c) => c.name === 'tracking_active')) {
+    instance.exec('ALTER TABLE wallets ADD COLUMN tracking_active INTEGER NOT NULL DEFAULT 1 CHECK (tracking_active IN (0, 1))');
+  }
   instance.exec('CREATE INDEX IF NOT EXISTS idx_wallet_token_state_chain_ca ON wallet_token_state(chain, ca)');
   // Created after the wallet-table rebuild: on a pre-T3 database the legacy
   // wallet_trades has no `chain` column, so these cannot live in SCHEMA (exec'd
@@ -890,7 +896,7 @@ export interface WalletInput {
 }
 
 export function listWallets(): WalletRow[] {
-  return getDb().prepare('SELECT * FROM wallets ORDER BY name').all() as WalletRow[];
+  return getDb().prepare('SELECT * FROM wallets WHERE tracking_active = 1 ORDER BY name').all() as WalletRow[];
 }
 
 /**
@@ -914,7 +920,7 @@ export function trackedByPairs(cas: readonly string[]): { ca: string; wallet: Wa
          UNION
          SELECT s.ca, s.chain, s.wallet_id FROM wallet_token_state s
           WHERE s.ca IN (${ph}) AND s.token_amount > 0
-       ) q JOIN wallets w ON w.id = q.wallet_id AND w.chain = q.chain
+       ) q JOIN wallets w ON w.id = q.wallet_id AND w.chain = q.chain AND w.tracking_active = 1
         ORDER BY w.name, q.ca`,
     )
     .all(...cas, ...cas, ...cas) as ({ ca: string } & WalletRow)[];
@@ -943,7 +949,7 @@ export function watchedCasForWallet(walletId: string): string[] {
 
 
 export function getWallet(id: string): WalletRow | undefined {
-  return getDb().prepare('SELECT * FROM wallets WHERE id = ?').get(id) as WalletRow | undefined;
+  return getDb().prepare('SELECT * FROM wallets WHERE id = ? AND tracking_active = 1').get(id) as WalletRow | undefined;
 }
 
 /** Identity key is (address, chain) — the same address on 2 chains = 2 wallets (T4). */
@@ -960,7 +966,7 @@ export function insertWallet(input: WalletInput): WalletRow {
   getDb()
     .prepare('INSERT INTO wallets (id, address, name, tags, chain, source, clan) VALUES (?, ?, ?, ?, ?, ?, ?)')
     .run(id, address, input.name, tags, input.chain, input.source, input.clan ?? '');
-  return { id, address, name: input.name, tags, chain: input.chain, source: input.source, clan: input.clan ?? '' };
+  return { id, address, name: input.name, tags, chain: input.chain, source: input.source, clan: input.clan ?? '', tracking_active: 1 };
 }
 
 export function updateWallet(id: string, next: WalletInput): WalletRow | undefined {
@@ -996,6 +1002,7 @@ function insertEvmWalletRow(db: Database.Database, input: EvmWalletInput, addres
     chain,
     source: input.source,
     clan: input.clan ?? '',
+    tracking_active: 1,
   };
   db.prepare('INSERT INTO wallets (id, address, name, tags, chain, source, clan) VALUES (?, ?, ?, ?, ?, ?, ?)')
     .run(row.id, row.address, row.name, row.tags, row.chain, row.source, row.clan);
@@ -1416,14 +1423,18 @@ function sweepOrphanedCaData(): void {
   // (chain, ca) identity tracked_cas is unique on, otherwise a row for base:0xdup is
   // kept alive by an unrelated tracked CA that merely shares the address.
   db.prepare(
-    `DELETE FROM wallet_token_state WHERE NOT EXISTS (
-       SELECT 1 FROM tracked_cas t
-        WHERE t.address = wallet_token_state.ca AND t.chain = wallet_token_state.chain)`,
+    `DELETE FROM wallet_token_state
+      WHERE wallet_id IN (SELECT id FROM wallets WHERE tracking_active = 1)
+        AND NOT EXISTS (
+          SELECT 1 FROM tracked_cas t
+           WHERE t.address = wallet_token_state.ca AND t.chain = wallet_token_state.chain)`,
   ).run();
   db.prepare(
-    `DELETE FROM sol_wallet_holding_membership WHERE NOT EXISTS (
-       SELECT 1 FROM tracked_cas t
-        WHERE t.address = sol_wallet_holding_membership.ca AND t.chain = sol_wallet_holding_membership.chain)`,
+    `DELETE FROM sol_wallet_holding_membership
+      WHERE wallet_id IN (SELECT id FROM wallets WHERE tracking_active = 1)
+        AND NOT EXISTS (
+          SELECT 1 FROM tracked_cas t
+           WHERE t.address = sol_wallet_holding_membership.ca AND t.chain = sol_wallet_holding_membership.chain)`,
   ).run();
   // token_tiers is deliberately NOT swept here: the address→tier map is permanent
   // ("nhớ lưu lại cái map address với tier lại, mỗi khi add mới CA thì check cái này").
@@ -1905,6 +1916,7 @@ export function appendAlertMetricObservation(
   const holdings = db.prepare(`
     SELECT COALESCE(SUM(s.token_amount), 0) AS amount
     FROM wallet_token_state s
+    JOIN wallets w ON w.id = s.wallet_id AND w.tracking_active = 1
     WHERE s.ca = ? AND s.chain = ?
       AND EXISTS (
         SELECT 1 FROM wallet_trades t

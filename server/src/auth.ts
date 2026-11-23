@@ -120,6 +120,7 @@ export const ROUTE_POLICY: readonly PolicyEntry[] = [
   { method: 'GET', path: '/api/health', access: 'public' }, // monitors — ALWAYS public
   { method: 'GET', path: '/api/me', access: ALL_ROLES },
   { method: 'GET', path: '/api/signals/page', access: ALL_ROLES },
+  { method: 'POST', path: '/api/signals/page', access: ALL_ROLES },
   { method: 'GET', path: '/api/signals', access: ALL_ROLES },
   { method: 'GET', path: '/api/token-avatar/:chain/:ca', access: 'public' },
   { method: 'GET', path: '/api/settings', access: ALL_ROLES }, // the daemon reads it

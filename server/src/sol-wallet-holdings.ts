@@ -7,7 +7,7 @@ import type { WalletTokenHolding } from './providers/provider.js';
 export function saveSolWalletHoldings(walletId: string, rows: WalletTokenHolding[], expectedAddress?: string): boolean {
   const db = getDb();
   const save = db.transaction(() => {
-    const wallet = db.prepare('SELECT address,chain FROM wallets WHERE id = ?').get(walletId) as { address:string; chain:string } | undefined;
+    const wallet = db.prepare('SELECT address,chain FROM wallets WHERE id = ? AND tracking_active = 1').get(walletId) as { address:string; chain:string } | undefined;
     if (wallet?.chain !== 'sol' || (expectedAddress !== undefined && wallet.address !== expectedAddress)) return false;
 
     const cutoff = new Date(getTrackingSinceMs()).toISOString();

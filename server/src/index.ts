@@ -102,7 +102,7 @@ const stopSolWalletSyncSchedule = startSolWalletSync();
 process.once('SIGTERM', stopSolWalletSyncSchedule);
 process.once('SIGINT', stopSolWalletSyncSchedule);
 
-createApp(provider.name).listen(config.port, () => {
+createApp(provider.name, undefined, true).listen(config.port, () => {
   log.info(
     `[index] listening on :${config.port} mode=${config.mode} provider=${provider.name}` +
       ` nansenApi=${nansenApi ? 'on' : 'off'} gmgnApi=${gmgnApi ? 'on' : 'off'} gateway=${gateway ? 'on' : 'off'}` +

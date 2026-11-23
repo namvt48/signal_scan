@@ -73,7 +73,8 @@ import {
 import { log } from './log.js';
 import { assembleSignals, type TokenSignal } from './signals.js';
 import { createSignalResponseCache } from './signal-response-cache.js';
-import { buildSignalPage, type SignalView } from './signal-page.js';
+import { createDashboardSnapshots, createDashboardWorkerAssembler } from './dashboard-snapshot.js';
+import type { SignalView } from './signal-page.js';
 import { tokenAvatarBytes, validAvatarIdentity } from './token-avatar.js';
 import {
   getDebugAllFactors,
@@ -649,7 +650,7 @@ function enqueueTrackedCa(input: {
   return { kind: 'inserted', row };
 }
 
-export function createApp(providerName: string, authDeps?: AuthDeps): Express {
+export function createApp(providerName: string, authDeps?: AuthDeps, warmDashboard = false): Express {
   const app = express();
   app.use(express.json({ limit: '2mb' }));
   const signalResponseCache = createSignalResponseCache<TokenSignal[]>();
@@ -666,9 +667,41 @@ export function createApp(providerName: string, authDeps?: AuthDeps): Express {
     const dataVersion = db.pragma('data_version', { simple: true }) as number;
     return { local: row.revision, external: dataVersion };
   };
+  const dashboardAssembler = warmDashboard && config.dbPath !== ':memory:'
+    ? createDashboardWorkerAssembler(new URL(
+      import.meta.url.endsWith('.ts') ? './dashboard-snapshot-worker.ts' : './dashboard-snapshot-worker.js',
+      import.meta.url,
+    ), (rows) => rows.map((row) => ({
+      ...row,
+      trackedWallets: row.trackedWallets.map((wallet) => {
+        const labels = cohortLabelIndex.get(wallet.address);
+        return labels ? { ...wallet, groups: labels.groups, ...(labels.rank ? { rank: labels.rank } : {}) } : wallet;
+      }),
+    })))
+    : assembleSignals;
+  const database = getDb();
   const solWalletCount = database.prepare(
-    "SELECT COUNT(*) FROM wallets WHERE chain = 'sol' AND address <> '' AND address NOT GLOB '0x*'",
+    "SELECT COUNT(*) FROM wallets WHERE chain = 'sol' AND tracking_active = 1 AND address <> '' AND address NOT GLOB '0x*'",
   ).pluck();
+  const localChanges = database.prepare('SELECT total_changes() AS revision').pluck();
+  const mainChanges = database.prepare('PRAGMA main.data_version').pluck();
+  const marketChanges = (database.pragma('database_list') as { name: string }[]).some((entry) => entry.name === 'market_data')
+    ? database.prepare('PRAGMA market_data.data_version').pluck()
+    : null;
+  const dashboard = createDashboardSnapshots(
+    () => `${localChanges.get()}:${mainChanges.get()}:${marketChanges?.get() ?? ''}`,
+    dashboardAssembler,
+    config.showFomo,
+  );
+  if (warmDashboard) {
+    const refresh = () => {
+      const warn = (error: unknown) => log.warn('[dashboard] snapshot rebuild failed', error);
+      void dashboard.refresh(false, warn);
+      if (dashboard.has(true) || getDebugAllFactors()) void dashboard.refresh(true, warn);
+    };
+    setImmediate(refresh).unref();
+    setInterval(refresh, 2_000).unref();
+  }
   const exportSignals = (): TokenSignal[] => {
     let before = dbRevision();
     if (
@@ -693,7 +726,13 @@ export function createApp(providerName: string, authDeps?: AuthDeps): Express {
       return;
     }
     res.once('finish', () => {
-      if (res.statusCode >= 200 && res.statusCode < 300) signalResponseCache.invalidate();
+      if (res.statusCode >= 200 && res.statusCode < 300) {
+        if (req.method === 'POST' && req.path === '/api/signals/page') return;
+        signalResponseCache.invalidate();
+        if (!warmDashboard || req.path === '/api/settings' || req.path === '/api/tier' || req.path.endsWith('/note')) {
+          dashboard.invalidate();
+        }
+      }
     });
     next();
   });
@@ -849,15 +888,28 @@ export function createApp(providerName: string, authDeps?: AuthDeps): Express {
     res.json(signalResponseCache.getStale(allFactors, () => assembleSignals(Date.now(), allFactors)));
   });
 
-  // Paged signals for the dashboard's infinite scroll. `view=dashboard` returns
-  // the active-signal set (score >= 1 or tiered), `view=rated` the tiered list.
-  // The cache is SWR: after the TTL the request is served from the last snapshot
-  // while the rebuild runs off the request path, so page fetches never queue
-  // behind the multi-second assemble pass. Body reads re-derive on demand.
-  app.get('/api/signals/page', (req, res) => {
+  // Snapshot metadata and pages serve the same materialized, globally ordered view.
+  app.get('/api/signals/page', async (req, res, next) => {
+    const targetCaRaw = req.query.targetCa;
+    const targetChainRaw = req.query.targetChain;
+    const hasTarget = targetCaRaw !== undefined || targetChainRaw !== undefined;
+    let target: { ca: string; chain: Chain } | undefined;
+    if (hasTarget) {
+      if (typeof targetCaRaw !== 'string' || typeof targetChainRaw !== 'string' ||
+          !(CHAINS as readonly string[]).includes(targetChainRaw)) {
+        res.status(400).json({ error: 'targetCa and targetChain must be provided together' });
+        return;
+      }
+      if (targetChainRaw === 'sol' ? !isSolanaAddress(targetCaRaw) : !EVM_ADDRESS.test(targetCaRaw)) {
+        res.status(400).json({ error: 'invalid target CA address' });
+        return;
+      }
+      target = { ca: canonicalCa(targetCaRaw, targetChainRaw as Chain), chain: targetChainRaw as Chain };
+    }
+
     const af = req.query.allFactors;
-    const allFactors = af === undefined ? getDebugAllFactors() : af === '1';
-    const view: SignalView = req.query.view === 'rated' ? 'rated' : 'dashboard';
+    const allFactors = target ? true : af === undefined ? getDebugAllFactors() : af === '1';
+    const view: SignalView = target ? 'dashboard' : req.query.view === 'rated' ? 'rated' : 'dashboard';
     const limitRaw = req.query.limit;
     const offsetRaw = req.query.offset;
     const limit = limitRaw === undefined ? 60 : Number(limitRaw);
@@ -867,8 +919,48 @@ export function createApp(providerName: string, authDeps?: AuthDeps): Express {
       res.status(400).json({ error: 'invalid pagination' });
       return;
     }
-    const signals = signalResponseCache.getStale(allFactors, () => assembleSignals(Date.now(), allFactors));
-    res.json(buildSignalPage(signals, { view, allFactors, limit, offset, showFomo: config.showFomo }));
+    const snapshot = await dashboard.get(allFactors).catch(next);
+    if (!snapshot) return;
+    res.set('Cache-Control', 'private, no-store');
+    if (!target && req.query.versionOnly === '1') {
+      res.json({ version: snapshot.version });
+      return;
+    }
+    const { rows, total, stats } = snapshot.view(view);
+    let start = offset;
+    let targetIndex: number | undefined;
+    if (target) {
+      targetIndex = rows.findIndex((row) => row.chain === target.chain && row.ca === target.ca);
+      if (targetIndex < 0) {
+        res.status(404).json({ error: 'CA is not in the dashboard inventory' });
+        return;
+      }
+      start = Math.max(0, Math.min(targetIndex - Math.floor(limit / 2), rows.length - limit));
+    }
+    const end = !target && req.query.full === '1' ? rows.length : start + limit;
+    res.json({
+      rows: rows.slice(start, end), total, stats: { ...stats, solWalletCount: solWalletCount.get() }, version: snapshot.version,
+      ...(targetIndex === undefined ? {} : { offset: start, targetIndex }),
+    });
+  });
+
+  app.post('/api/signals/page', async (req, res, next) => {
+    const { keys, append = 0, offset = 0 } = req.body ?? {};
+    if (!Array.isArray(keys) || keys.length > 25_000 ||
+        keys.some((key: unknown) => typeof key !== 'string' || key.length > 64) ||
+        !Number.isSafeInteger(append) || append < 0 || append > 500 ||
+        !Number.isSafeInteger(offset) || offset < 0) {
+      res.status(400).json({ error: 'invalid dashboard selection' });
+      return;
+    }
+    const snapshot = await dashboard.get(req.query.allFactors === '1').catch(next);
+    if (!snapshot) return;
+    const view = req.query.view === 'rated' ? 'rated' : 'dashboard';
+    const selection = snapshot.select(view, keys, append, offset, 60);
+    res.set('Cache-Control', 'private, no-store').json({
+      ...selection,
+      stats: { ...selection.stats, solWalletCount: solWalletCount.get() },
+    });
   });
   app.get('/api/periodic-scan-settings', (_req, res) => {
     res.json(getPeriodicScanSettings());
@@ -1289,9 +1381,8 @@ export function createApp(providerName: string, authDeps?: AuthDeps): Express {
       return;
     }
     const wallet = findWalletByAddress(parsed.wallet, parsed.chain);
-    if (!wallet) {
-      // Inserting would violate the wallets FK. The daemon only watches tracked
-      // wallets, so this means the wallet was deleted between watch and post.
+    if (!wallet || wallet.tracking_active === 0) {
+      // The watcher may still have this address cached after leaderboard sync.
       res.status(404).json({ error: 'wallet not tracked' });
       return;
     }
