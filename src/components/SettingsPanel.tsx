@@ -30,12 +30,15 @@ const FIELDS: FieldSpec[] = [
   { key: 'minUsd', label: 'Min USD' },
   { key: 'minMc', label: 'Min market cap', step: '1', grouped: true },
   { key: 'maxMc', label: 'Max market cap', min: -1, step: '1', grouped: true, hint: '-1 = no max' },
+  { key: 'minHolders', label: 'Min holders', step: '1', hint: '0 = no min' },
+  { key: 'maxHolders', label: 'Max holders', min: -1, step: '1', hint: '-1 or 0 = no max' },
 ];
 
 /** Field pairs rendered side by side inside one band box; a `hi` key is never rendered on its own. */
 const BANDS: { title: string; lo: ThresholdKey; hi: ThresholdKey }[] = [
   { title: 'Low float band', lo: 'lfMin', hi: 'lfMax' },
   { title: 'Market cap band (USD)', lo: 'minMc', hi: 'maxMc' },
+  { title: 'Holder count band', lo: 'minHolders', hi: 'maxHolders' },
 ];
 
 type Draft = Record<ThresholdKey, string>;
@@ -61,6 +64,8 @@ function toDraft(v: NansenThresholds): Draft {
     minUsd: String(v.minUsd),
     minMc: group(v.minMc),
     maxMc: group(v.maxMc),
+    minHolders: String(v.minHolders),
+    maxHolders: String(v.maxHolders),
   };
 }
 
@@ -75,6 +80,8 @@ function parse(d: Draft): { ok: true; values: NansenThresholds } | { ok: false; 
     minUsd: num('minUsd'),
     minMc: num('minMc'),
     maxMc: num('maxMc'),
+    minHolders: num('minHolders'),
+    maxHolders: d.maxHolders === '' ? -1 : num('maxHolders'),
   };
   for (const f of FIELDS) {
     const n = values[f.key];
@@ -88,6 +95,12 @@ function parse(d: Draft): { ok: true; values: NansenThresholds } | { ok: false; 
   // so the band is only inverted — and worth rejecting — once BOTH edges are armed (> 0).
   if (values.minMc > 0 && values.maxMc > 0 && values.minMc > values.maxMc) {
     return { ok: false, error: 'Min market cap must be ≤ max market cap.' };
+  }
+  if (!Number.isSafeInteger(values.minHolders) || !Number.isSafeInteger(values.maxHolders)) {
+    return { ok: false, error: 'Holder limits must be safe whole numbers.' };
+  }
+  if (values.maxHolders > 0 && values.minHolders > values.maxHolders) {
+    return { ok: false, error: 'Min holders must be ≤ max holders.' };
   }
   return { ok: true, values };
 }

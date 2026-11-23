@@ -973,8 +973,9 @@ export function assembleSignals(now: number = Date.now(), allFactors = getDebugA
     const st = tokenStates.get(`${c.chain}:${c.address}`);
     const symbol = st?.symbol != null ? sanitizeSymbol(st.symbol) : '';
     const tier = tierByCa.get(`${c.chain}:${c.address}`) ?? null;
-    // User-rated CAs (tier !== null) are explicitly tracked by the user and must never be hidden
-    // by minUsd or market-cap display gates. Unrated CAs respect the gates when allFactors is off.
+    // GMGN count wins; zero means no count yet, so fall back to Nansen.
+    const holders = st?.holders || st?.nansen_holders || 0;
+    // User-rated CAs stay visible regardless of the display thresholds.
     if (!allFactors && tier === null) {
       // NULL entry_usd = entry price UNKNOWN (pre-migration row, or scanner had no
       // price at track time) — fail-open so those rows are not silently dropped;
@@ -985,12 +986,9 @@ export function assembleSignals(now: number = Date.now(), allFactors = getDebugA
       // above: an UNKNOWN market_cap is not evidence of anything, so it passes; only a
       // value we actually measured can drop the row.
       if (st?.market_cap != null && (st.market_cap < th.minMc || (th.maxMc > 0 && st.market_cap > th.maxMc))) continue;
+      // As with MC, only a measured value can drop the row.
+      if (holders > 0 && (holders < th.minHolders || (th.maxHolders > 0 && holders > th.maxHolders))) continue;
     }
-    // `holders` is the live GMGN count (holder_count) — authoritative since
-    // 2026-09-24; nansen_holders is the Nansen gini figure, kept as fallback.
-    // `||` not `??`: a stored 0 means "no GMGN count yet", not "zero holders".
-    const baseHolders = st?.holders ?? 0;
-    const holders = st?.holders || st?.nansen_holders || baseHolders;
 
     const supply = st?.supply ?? 0;
     const t100Pct = st?.t100_pct ?? undefined;

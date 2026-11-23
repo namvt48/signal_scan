@@ -124,7 +124,10 @@ function writeTiers(map: Record<string, Tier>): void {
   }
 }
 
-const DEFAULT_THRESHOLDS: NansenThresholds = { freshMinPct: 10, t100MinMultiple: 1.2, lfMin: 1000000, lfMax: 300000000, minUsd: 50, minMc: 0, maxMc: 0 };
+const DEFAULT_THRESHOLDS: NansenThresholds = {
+  freshMinPct: 10, t100MinMultiple: 1.2, lfMin: 1000000, lfMax: 300000000, minUsd: 50, minMc: 0, maxMc: 0,
+  minHolders: 0, maxHolders: -1,
+};
 
 function num(v: unknown, fallback: number): number {
   return typeof v === 'number' && Number.isFinite(v) ? v : fallback;
@@ -155,6 +158,8 @@ function readThresholds(): NansenThresholds {
       minUsd: num(parsed.minUsd, DEFAULT_THRESHOLDS.minUsd),
       minMc: num(parsed.minMc, DEFAULT_THRESHOLDS.minMc),
       maxMc: num(parsed.maxMc, DEFAULT_THRESHOLDS.maxMc),
+      minHolders: num(parsed.minHolders, DEFAULT_THRESHOLDS.minHolders),
+      maxHolders: num(parsed.maxHolders, DEFAULT_THRESHOLDS.maxHolders),
     };
   } catch {
     return { ...DEFAULT_THRESHOLDS };

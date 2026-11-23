@@ -240,6 +240,10 @@ export interface NansenThresholds {
   minMc: number;
   /** Market-cap ceiling in USD; rows with a known marketCap above it are filtered out (-1 = no cap). */
   maxMc: number;
+  /** Holder count floor (0 = off). */
+  minHolders: number;
+  /** Holder count ceiling (-1 or 0 = off). */
+  maxHolders: number;
 }
 
 export interface Settings {

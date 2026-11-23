@@ -23,7 +23,7 @@ export function listTrackedCasSinceDeploy(includeInactive = false): TrackedCaRow
   return listTrackedCasSinceSystemDeploy(includeInactive);
 }
 
-/** Score gates: fresh % min, t100 genesis→trough multiple min, LF absolute band [lfMin, lfMax] — plus the minUsd entry-size gate and the [minMc, maxMc] market-cap band. */
+/** Nansen score thresholds and dashboard display gates (entry size, market cap, holder count). */
 export interface NansenThresholds {
   freshMinPct: number;
   t100MinMultiple: number;
@@ -34,21 +34,31 @@ export interface NansenThresholds {
   minMc: number;
   /** USD market-cap ceiling; above it drops the row. `-1` (or a legacy `0`) = no cap / unbounded above. */
   maxMc: number;
+  /** Holder count floor (0 = off). */
+  minHolders: number;
+  /** Holder count ceiling (-1 or 0 = off). */
+  maxHolders: number;
 }
 
-export const THRESHOLD_KEYS: readonly (keyof NansenThresholds)[] = ['freshMinPct', 't100MinMultiple', 'lfMin', 'lfMax', 'minUsd', 'minMc', 'maxMc'];
+export const THRESHOLD_KEYS: readonly (keyof NansenThresholds)[] = [
+  'freshMinPct', 't100MinMultiple', 'lfMin', 'lfMax', 'minUsd', 'minMc', 'maxMc', 'minHolders', 'maxHolders',
+];
 
 /**
  * Per-key PUT validation: freshMinPct stays 0..100; t100MinMultiple >= 1 (a
  * multiple below 1 means the top-100 cohort GREW — not a decrease); maxMc is
  * finite >= -1 (-1 = no cap sentinel); lfMin / lfMax / minUsd / minMc are
  * absolute values — finite >= 0, no upper bound.
+ * Holder limits are whole, safe integer counts; only the upper bound allows -1.
  */
 export function isThresholdValueFor(key: keyof NansenThresholds, v: unknown): v is number {
   if (typeof v !== 'number' || !Number.isFinite(v)) return false;
   if (key === 'freshMinPct') return v >= 0 && v <= 100;
   if (key === 't100MinMultiple') return v >= 1;
   if (key === 'maxMc') return v >= -1;
+  if (key === 'minHolders' || key === 'maxHolders') {
+    return Number.isSafeInteger(v) && v >= (key === 'maxHolders' ? -1 : 0);
+  }
   return v >= 0;
 }
 
@@ -57,6 +67,8 @@ export function thresholdValueError(key: keyof NansenThresholds): string {
   if (key === 'freshMinPct') return `${key} must be a finite number between 0 and 100`;
   if (key === 't100MinMultiple') return `${key} must be a finite number >= 1`;
   if (key === 'maxMc') return `${key} must be a finite number >= -1 (-1 = no cap)`;
+  if (key === 'minHolders') return `${key} must be a non-negative safe integer`;
+  if (key === 'maxHolders') return `${key} must be a non-negative safe integer or -1 (no max)`;
   return `${key} must be a finite number >= 0`;
 }
 
@@ -70,6 +82,8 @@ export function thresholdDefaults(): NansenThresholds {
     minUsd: MIN_USD,
     minMc: MIN_MC,
     maxMc: MAX_MC,
+    minHolders: 0,
+    maxHolders: -1,
   };
 }
 
@@ -111,6 +125,10 @@ export function updateThresholds(patch: Partial<NansenThresholds>): NansenThresh
   // real cap, so an inverted band is only an error once the ceiling is genuinely armed (> 0).
   if ((patch.minMc !== undefined || patch.maxMc !== undefined) && next.minMc > 0 && next.maxMc > 0 && next.minMc > next.maxMc) {
     return { error: `minMc (${next.minMc}) must be <= maxMc (${next.maxMc})` };
+  }
+  if ((patch.minHolders !== undefined || patch.maxHolders !== undefined) &&
+      next.maxHolders > 0 && next.minHolders > next.maxHolders) {
+    return { error: `minHolders (${next.minHolders}) must be <= maxHolders (${next.maxHolders})` };
   }
   for (const key of THRESHOLD_KEYS) {
     const v = patch[key];

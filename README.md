@@ -169,6 +169,7 @@ Their sources are `public/api-docs.html`, `public/feature-history.html`, and `pu
 - `make monitor-deploy` starts the gateway and initializes/migrates the shared database before starting A/B APIs, which attach it through read-only views. Do not start shared-mode APIs before the gateway has initialized `/market-data/market.db`.
 - API instances treat shared `token_state` as a gateway-owned read-only view; tier and prune cleanup only sweep per-instance data and never delete shared market rows.
 
+- Trong **Signal thresholds**, đặt **Min holders** và **Max holders** để lọc số holder, tính cả hai đầu. Để trống để tắt từng giới hạn. Giống bộ lọc MC, ngưỡng này không ẩn token chưa có số holder, token đã xếp tier, hoặc token khi bật **Show all factors (debug)**.
 ## Cache metric theo chu kỳ và provenance
 
 - SQLite `metric_poll_cache` lưu response thành công, thời điểm nhận response, lần thử gần nhất, thời điểm query kế tiếp và số lỗi liên tiếp theo `(chain, CA, dataset)`. Restart không reset giới hạn query.
