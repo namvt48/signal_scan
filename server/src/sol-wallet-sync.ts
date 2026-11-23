@@ -5,41 +5,54 @@ import { isSolanaAddress } from './shared/chain.js';
 import { refreshSolWalletHoldings, type SolWalletRefreshResult } from './sol-wallet-refresh.js';
 import { enqueueAllFomoDiscoveries } from './fomo-balance-discovery.js';
 
-export const DASH1_URL = 'https://oliver-cat-public.vercel.app/api/dash1';
-export interface DashSolWallet { address: string; name: string }
-export interface Dash1Snapshot { updated_at: string; count: number; wallets: string[] }
+const LEADERBOARD_URL = 'https://smartmoney-web-ashy.vercel.app/api/leaderboard';
+export interface LeaderboardWallet { address: string; name: string }
 export interface SolWalletSyncResult extends SolWalletRefreshResult { added: number; removed: number; total: number }
 
-export function parseDashWallets(input: unknown): DashSolWallet[] {
-  if (!input || typeof input !== 'object' || Array.isArray(input) || !('wallets' in input) || !('count' in input)) {
-    throw new Error('dash1 response is not an object with wallets/count');
+export function parseLeaderboardWallets(input: unknown): LeaderboardWallet[] {
+  if (!input || typeof input !== 'object' || !('wallets' in input) || !('count' in input) || !('total' in input)) {
+    throw new Error('leaderboard response is missing wallets/count/total');
   }
-  const { wallets, count } = input;
-  if (!Array.isArray(wallets) || typeof count !== 'number' || !Number.isSafeInteger(count) || count !== wallets.length || count < 1) {
-    throw new Error('dash1 wallet list is empty or incomplete');
+  const { wallets, count, total } = input;
+  // A partial or empty response must never remove tracked wallets.
+  if (!Array.isArray(wallets) || wallets.length === 0 || count !== wallets.length || total !== count) {
+    throw new Error('leaderboard wallet list is empty or incomplete');
   }
   const seen = new Set<string>();
-  const parsed: DashSolWallet[] = [];
-  for (const [index, candidate] of wallets.entries()) {
-    if (typeof candidate !== 'string' || !isSolanaAddress(candidate)) throw new Error(`dash1 wallet ${index + 1} is not a valid Solana address`);
-    if (seen.has(candidate)) continue;
-    seen.add(candidate);
-    parsed.push({ address: candidate, name: `W${index + 1}` });
+  const parsed: LeaderboardWallet[] = [];
+  for (const [index, row] of (wallets as unknown[]).entries()) {
+    if (!row || typeof row !== 'object' || !('address' in row) ||
+        typeof row.address !== 'string' || !isSolanaAddress(row.address)) {
+      throw new Error(`leaderboard wallet ${index + 1} is not a valid Solana address`);
+    }
+    const label = 'label' in row ? row.label : null;
+    const tag = 'tag' in row ? row.tag : null;
+    if ((label != null && typeof label !== 'string') || (tag != null && typeof tag !== 'string')) {
+      throw new Error(`leaderboard wallet ${index + 1} has an invalid label or tag`);
+    }
+    if (seen.has(row.address)) continue;
+    seen.add(row.address);
+    const cleanLabel = label?.trim();
+    const cleanTag = tag?.trim();
+    const name = cleanLabel && cleanTag ? `${cleanLabel} - ${cleanTag}` : cleanLabel || cleanTag || `W${index + 1}`;
+    parsed.push({ address: row.address, name });
   }
-  if (parsed.length === 0) throw new Error('dash1 contains no unique wallets');
   return parsed;
 }
 
-export async function fetchDashWallets(fetcher: typeof fetch = fetch): Promise<DashSolWallet[]> {
-  const response = await fetcher(DASH1_URL, { signal: AbortSignal.timeout(15_000) });
-  if (!response.ok) throw new Error(`dash1 returned HTTP ${response.status}`);
-  return parseDashWallets(await response.json() as unknown);
+export async function fetchLeaderboardWallets(fetcher: typeof fetch = fetch): Promise<LeaderboardWallet[]> {
+  const response = await fetcher(LEADERBOARD_URL, { redirect: 'error', signal: AbortSignal.timeout(15_000) });
+  if (!response.ok) throw new Error(`leaderboard returned HTTP ${response.status}`);
+  return parseLeaderboardWallets(await response.json() as unknown);
 }
 
-export function reconcileSolWallets(target: readonly DashSolWallet[]): { added: number; removed: number; total: number } {
-  if (target.length === 0 || target.some((wallet) => !isSolanaAddress(wallet.address))) throw new Error('refusing an empty or invalid dash1 wallet snapshot');
+export function reconcileSolWallets(target: readonly LeaderboardWallet[]): { added: number; removed: number; total: number } {
+  if (target.length === 0 || target.some((wallet) => !isSolanaAddress(wallet.address))) {
+    throw new Error('refusing an empty or invalid leaderboard wallet snapshot');
+  }
   const db = getDb();
   return db.transaction(() => {
+    const rename = db.prepare('UPDATE wallets SET name = ? WHERE id = ? AND name <> ?');
     const existing = listWallets().filter((wallet) => wallet.chain === 'sol');
     const byAddress = new Map(existing.map((wallet) => [wallet.address, wallet]));
     const desired = new Set(target.map((wallet) => wallet.address));
@@ -52,8 +65,11 @@ export function reconcileSolWallets(target: readonly DashSolWallet[]): { added: 
     }
     for (const item of target) {
       const prior = byAddress.get(item.address);
-      if (prior) continue;
-      insertWallet({ address: item.address, name: item.name, tags: [], chain: 'sol', source: 'dash1' });
+      if (prior) {
+        rename.run(item.name, prior.id, item.name);
+        continue;
+      }
+      insertWallet({ address: item.address, name: item.name, tags: [], chain: 'sol', source: 'leaderboard' });
       added++;
     }
     return { added, removed, total: target.length };
@@ -64,14 +80,13 @@ let running = false;
 export function solWalletSyncInProgress(): boolean { return running; }
 
 export async function runSolWalletSync(options: {
-  fetchSnapshot?: () => Promise<DashSolWallet[]>;
+  fetchSnapshot?: () => Promise<LeaderboardWallet[]>;
   refresh?: () => Promise<SolWalletRefreshResult>;
 } = {}): Promise<SolWalletSyncResult> {
   if (running) throw new Error('SOL wallet synchronization already running');
   running = true;
   try {
-    const target = await (options.fetchSnapshot ?? fetchDashWallets)();
-    if (target.length === 0 || target.some((w) => !isSolanaAddress(w.address))) throw new Error('dash1 wallet snapshot is empty or invalid');
+    const target = await (options.fetchSnapshot ?? fetchLeaderboardWallets)();
     const delta = reconcileSolWallets(target);
     log.info(`[sol-wallet-sync] reconciled added=${delta.added} removed=${delta.removed} total=${delta.total}`);
     if (delta.added > 0 || delta.removed > 0) enqueueAllFomoDiscoveries();

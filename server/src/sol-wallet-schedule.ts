@@ -1,10 +1,10 @@
 import { log } from './log.js';
 import { runSolWalletSync } from './sol-wallet-sync.js';
 
-export function msUntilNextUtcMidnight(now = Date.now()): number {
-  const date = new Date(now);
-  const next = Date.UTC(date.getUTCFullYear(), date.getUTCMonth(), date.getUTCDate() + 1);
-  return next - now;
+const SYNC_INTERVAL_MS = 4 * 60 * 60 * 1000;
+
+export function msUntilNextUtcSync(now = Date.now()): number {
+  return SYNC_INTERVAL_MS - now % SYNC_INTERVAL_MS;
 }
 
 export interface SolWalletScheduleOptions {
@@ -14,7 +14,7 @@ export interface SolWalletScheduleOptions {
   clearTimer?: (timer: ReturnType<typeof setTimeout>) => void;
 }
 
-/** Arms the first run for the next UTC midnight; returned stop function clears the timer. */
+/** Arms the next 4-hour UTC boundary; returned stop function clears the timer. */
 export function startSolWalletSync(options: SolWalletScheduleOptions = {}): () => void {
   const now = options.now ?? Date.now;
   const run = options.run ?? runSolWalletSync;
@@ -22,12 +22,12 @@ export function startSolWalletSync(options: SolWalletScheduleOptions = {}): () =
   const clearTimer = options.clearTimer ?? clearTimeout;
   let stopped = false;
   let timer: ReturnType<typeof setTimeout> | undefined;
-  const arm = (delay = msUntilNextUtcMidnight(now())) => {
+  const arm = () => {
     if (stopped) return;
     timer = setTimer(() => {
       timer = undefined;
       void run().catch((error: unknown) => log.error('[sol-wallet-sync] scheduled run failed', error)).finally(() => arm());
-    }, delay);
+    }, msUntilNextUtcSync(now()));
     timer.unref?.();
   };
   arm();

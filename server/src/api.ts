@@ -666,6 +666,9 @@ export function createApp(providerName: string, authDeps?: AuthDeps): Express {
     const dataVersion = db.pragma('data_version', { simple: true }) as number;
     return { local: row.revision, external: dataVersion };
   };
+  const solWalletCount = database.prepare(
+    "SELECT COUNT(*) FROM wallets WHERE chain = 'sol' AND address <> '' AND address NOT GLOB '0x*'",
+  ).pluck();
   const exportSignals = (): TokenSignal[] => {
     let before = dbRevision();
     if (

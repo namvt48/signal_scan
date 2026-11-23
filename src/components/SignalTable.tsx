@@ -853,7 +853,7 @@ export default function SignalTable({
           { label: 'Tokens tracked', value: '—' },
           { label: 'Active signal', value: '—', variant: 'hi' },
           { label: 'Watch signal', value: '—', variant: 'watch' },
-          { label: '24H volume, combined', value: '—' },
+          { label: 'SOL wallets tracked', value: '—' },
         ];
     return (
       <div className="w-full">
@@ -934,7 +934,7 @@ export default function SignalTable({
             { label: 'Tokens tracked', value: String(signals.length) },
             { label: 'Active signal', value: String(passing.length), variant: 'hi' },
             { label: 'Watch signal', value: String(signals.length - passing.length), variant: 'watch' },
-            { label: '24H volume, combined', value: usd(0) },
+            { label: 'SOL wallets tracked', value: pageStats ? fmtInt(pageStats.solWalletCount) : '—' },
           ]}
         />
         <EmptyState title="No signals yet" hint="Signals will appear once the alpha engine starts streaming tokens." />
@@ -993,7 +993,6 @@ export default function SignalTable({
     (width, signal) => Math.max(width, Math.min(signal.symbol?.length ?? 1, 16) * 12 + 64),
     128,
   );
-  const totalVolume = visible.reduce((acc, s) => acc + s.volume24h, 0);
 
   /* First click arms a column (desc for these magnitudes); clicking it again flips the direction. */
   const toggleSort = (key: SortKey) =>
@@ -1043,7 +1042,7 @@ export default function SignalTable({
         { label: 'Tokens tracked', value: pageStats ? String(pageStats.tracked) : String(signals.length) },
         { label: 'Active signal', value: pageStats ? String(pageStats.active) : String(passing.length), variant: 'hi' },
         { label: 'Watch signal', value: pageStats ? String(pageStats.watch) : String(signals.length - passing.length), variant: 'watch' },
-        { label: '24H volume, combined', value: pageStats ? usd(pageStats.volume24h) : usd(totalVolume) },
+        { label: 'SOL wallets tracked', value: pageStats ? fmtInt(pageStats.solWalletCount) : '—' },
       ];
 
   const ratedEmpty = mode === 'rated' && visible.length === 0;

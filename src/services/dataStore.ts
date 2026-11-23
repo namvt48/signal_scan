@@ -39,12 +39,13 @@ export interface ParsedFomoImportRow {
   data?: FomoImportRow;
   reason?: string;
 }
-/** Server-side stats for one page of signals (mirrors SignalPageStats in server/src/signal-page.ts). */
+/** Signal stats and the current Solana watchlist count returned by the dashboard API. */
 export interface SignalPageStats {
   tracked: number;
   active: number;
   watch: number;
   volume24h: number;
+  solWalletCount: number;
   tiers: { s: number; a: number; b: number };
 }
 
@@ -620,10 +621,12 @@ export const localDataStore: DataStore = {
       b: rated.filter((s) => s.tier === 'B+' || s.tier === 'B').length,
     };
     const viewRows = view === 'rated' ? rated : allFactors ? rows : passing;
+    const solWalletCount = read<Wallet>(WALLET_KEY, SEED_WALLETS)
+      .filter(({ chain, address }) => chain === 'sol' && address && !address.startsWith('0x')).length;
     return {
       rows: viewRows.slice(offset, offset + limit),
       total: viewRows.length,
-      stats: { tracked: rows.length, active: passing.length, watch: rows.length - passing.length, volume24h: viewRows.reduce((sum, s) => sum + s.volume24h, 0), tiers },
+      stats: { tracked: rows.length, active: passing.length, watch: rows.length - passing.length, volume24h: viewRows.reduce((sum, s) => sum + s.volume24h, 0), solWalletCount, tiers },
     };
   },
   async listSignals(allFactors?: boolean): Promise<TokenSignal[]> {

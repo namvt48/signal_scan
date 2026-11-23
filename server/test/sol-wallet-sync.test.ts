@@ -2,8 +2,8 @@ import { after, before, test } from 'node:test';
 import assert from 'node:assert/strict';
 import { getDb, getWallet, insertFomoUser, insertTrackedCa, insertWallet, listTrackedCas, listWallets, open } from '../src/db.js';
 import { insertTrades, replaceWalletBalances } from '../src/ingest.js';
-import { parseDashWallets, reconcileSolWallets, runSolWalletSync, solWalletSyncInProgress } from '../src/sol-wallet-sync.js';
-import { msUntilNextUtcMidnight, startSolWalletSync } from '../src/sol-wallet-schedule.js';
+import { fetchLeaderboardWallets, parseLeaderboardWallets, reconcileSolWallets, runSolWalletSync, solWalletSyncInProgress } from '../src/sol-wallet-sync.js';
+import { msUntilNextUtcSync, startSolWalletSync } from '../src/sol-wallet-schedule.js';
 import { refreshSolWalletHoldings } from '../src/sol-wallet-refresh.js';
 import { SPL_TOKEN_PROGRAM_ID, TOKEN_2022_PROGRAM_ID } from '../src/providers/solana.js';
 import { configureWalletDiscovery, walletDiscoveryIdle } from '../src/wallet-holdings-discovery.js';
@@ -13,20 +13,42 @@ const A = '3aR2xbqmWd8vxkFNraWMCYb6vUEgLvW4bJTo7bjWGdAu';
 const B = '3bzaJd5yZG73EVDz8xosQb7gfZm2LN5auFGh6wnP1n1f';
 const C = '8k1BPp8pCxq7RJxxBz3BUxvBjsfjhkHKnhr2WSQABGM9';
 const CA = 'mDR91ufq4S2uSHa9E2PYL7xg4LwcQXaQFP7YK864a1z';
-const snapshot = (wallets: string[]) => ({ updated_at: '2026-10-27T00:00:00Z', count: wallets.length, wallets });
+const snapshot = (wallets: (string | { address: string; label?: string | null; tag?: string | null })[]) => ({
+  count: wallets.length,
+  total: wallets.length,
+  wallets: wallets.map((item) => typeof item === 'string' ? { address: item } : item),
+});
 before(() => open(':memory:'));
 after(() => getDb().close());
 
-test('invalid or incomplete dash snapshots cannot replace wallets; duplicate positions retain first index', () => {
-  for (const bad of [null, [], {}, snapshot([]), { ...snapshot([A]), count: 2 }, snapshot([A, '0xabc']), snapshot([A, 'invalid'])]) {
-    assert.throws(() => parseDashWallets(bad), /dash1/);
+test('invalid or incomplete leaderboard snapshots cannot replace wallets; duplicates retain first position', () => {
+  for (const bad of [
+    null, [], {}, snapshot([]), { ...snapshot([A]), count: 2 }, { ...snapshot([A]), total: 2 },
+    snapshot([A, '0xabc']), snapshot([A, 'invalid']),
+    { ...snapshot([A]), wallets: [{ address: A, tag: {} }] },
+  ]) {
+    assert.throws(() => parseLeaderboardWallets(bad), /leaderboard/);
   }
-  assert.deepEqual(parseDashWallets(snapshot([A, A, B])), [
+  assert.deepEqual(parseLeaderboardWallets(snapshot([A, { address: A, label: 'Ignored' }, B])), [
     { address: A, name: 'W1' }, { address: B, name: 'W3' },
   ]);
 });
 
-test('replacement preserves retained metadata/ID and every EVM row while cascading removed SOL holdings/trades', () => {
+test('leaderboard fetch uses the public URL and formats missing name parts without dangling separators', async () => {
+  const fetcher: typeof fetch = async (url) => {
+    assert.equal(url, 'https://smartmoney-web-ashy.vercel.app/api/leaderboard');
+    return Response.json(snapshot([
+      { address: A, label: ' Alpha ', tag: 'SOL' },
+      { address: B, label: 'Beta', tag: '  ' },
+      { address: C, label: null, tag: ' Gamma ' },
+    ]));
+  };
+  assert.deepEqual(await fetchLeaderboardWallets(fetcher), [
+    { address: A, name: 'Alpha - SOL' }, { address: B, name: 'Beta' }, { address: C, name: 'Gamma' },
+  ]);
+});
+
+test('replacement renames retained SOL wallets without losing metadata or ID, and preserves EVM rows', () => {
   const kept = insertWallet({ address: A, name: 'custom', tags: ['alpha'], chain: 'sol', source: 'manual', clan: 'old' });
   const removed = insertWallet({ address: C, name: 'removed', tags: [], chain: 'sol', source: 'manual' });
   const evm = insertWallet({ address: '0xabc', name: 'EVM', tags: ['keep'], chain: 'base', source: 'manual' });
@@ -34,9 +56,9 @@ test('replacement preserves retained metadata/ID and every EVM row while cascadi
   insertTrades(removed.id, [{ ca: CA, chain: 'sol', ts: 1, side: 'buy', amountUsd: 7, price: 1, tx: 'removed-buy' }], 'watch');
   replaceWalletBalances(removed.id, 'sol', [{ ca: CA, amount: 7 }]);
   replaceWalletBalances(evm.id, 'base', [{ ca: CA, amount: 9 }]);
-  const outcome = reconcileSolWallets(parseDashWallets(snapshot([B, A])));
+  const outcome = reconcileSolWallets(parseLeaderboardWallets(snapshot([B, { address: A, label: 'Alpha', tag: 'SOL' }])));
   assert.deepEqual(outcome, { added: 1, removed: 1, total: 2 });
-  assert.deepEqual(getWallet(kept.id), kept);
+  assert.deepEqual(getWallet(kept.id), { ...kept, name: 'Alpha - SOL' });
   assert.deepEqual(getWallet(evm.id), evm);
   assert.equal(getWallet(removed.id), undefined);
   assert.equal(listWallets().find((w) => w.address === B)?.name, 'W1');
@@ -117,7 +139,9 @@ test('one failed token program preserves all previous holdings for that wallet; 
 test('invalid source aborts before changing wallets or querying RPC', async () => {
   const before = listWallets();
   let rpcCalls = 0;
-  await assert.rejects(runSolWalletSync({ fetchSnapshot: async () => parseDashWallets(snapshot([])), refresh: async () => { rpcCalls++; return { refreshed: 0, failed: 0 }; } }), /dash1/);
+  const refresh = async () => { rpcCalls++; return { refreshed: 0, failed: 0 }; };
+  await assert.rejects(runSolWalletSync({ fetchSnapshot: async () => parseLeaderboardWallets(snapshot([])), refresh }), /leaderboard/);
+  await assert.rejects(runSolWalletSync({ fetchSnapshot: () => fetchLeaderboardWallets(async () => new Response(null, { status: 503 })), refresh }), /HTTP 503/);
   assert.deepEqual(listWallets(), before);
   assert.equal(rpcCalls, 0);
   assert.equal(solWalletSyncInProgress(), false);
@@ -126,7 +150,7 @@ test('invalid source aborts before changing wallets or querying RPC', async () =
 test('overlapping synchronization is rejected until refresh finishes', async () => {
   let release!: () => void;
   const blocked = new Promise<void>((resolve) => { release = resolve; });
-  const first = runSolWalletSync({ fetchSnapshot: async () => parseDashWallets(snapshot([A, B])), refresh: async () => { await blocked; return { refreshed: 2, failed: 0 }; } });
+  const first = runSolWalletSync({ fetchSnapshot: async () => parseLeaderboardWallets(snapshot([A, B])), refresh: async () => { await blocked; return { refreshed: 2, failed: 0 }; } });
   try {
     assert.equal(solWalletSyncInProgress(), true);
     await assert.rejects(runSolWalletSync(), /already running/);
@@ -135,9 +159,9 @@ test('overlapping synchronization is rejected until refresh finishes', async () 
   assert.equal(solWalletSyncInProgress(), false);
 });
 
-test('scheduled synchronization composes dash reconciliation and the full SOL wallet snapshot refresh', async () => {
+test('scheduled synchronization composes leaderboard reconciliation and the full SOL wallet snapshot refresh', async () => {
   const result = await runSolWalletSync({
-    fetchSnapshot: async () => parseDashWallets(snapshot([B, A])),
+    fetchSnapshot: async () => parseLeaderboardWallets(snapshot([B, A])),
     refresh: () => refreshSolWalletHoldings(listTrackedCas(true), {
       rpc: { async getTokenAccountsByOwner(_wallet: string, program: string) {
         return new Map<string, number>(program === SPL_TOKEN_PROGRAM_ID ? [[CA, 2]] : [[C, 4]]);
@@ -158,10 +182,10 @@ test('scheduled synchronization composes dash reconciliation and the full SOL wa
   );
   assert.equal((getDb().prepare("SELECT count(*) AS n FROM wallet_trades WHERE source = 'watch'").get() as { n: number }).n, 0);
   assert.deepEqual(listWallets().filter((wallet) => wallet.chain === 'sol').map((wallet) => [wallet.address, wallet.name]).sort(),
-    [[A, 'custom'], [B, 'W1']].sort());
+    [[A, 'W2'], [B, 'W1']].sort());
 });
 
-test('dash1 RPC failures remain durably queued and retry after worker reconfiguration', async () => {
+test('leaderboard sync RPC failures remain durably queued and retry after worker reconfiguration', async () => {
   const evm = insertWallet({ address: `0x${'a'.repeat(40)}`, name: 'keep-evm', tags: ['stay'], chain: 'base', source: 'manual' });
   const evmCa = `0x${'e'.repeat(40)}`;
   insertTrackedCa({ address: evmCa, chain: 'base', note: '' });
@@ -174,7 +198,7 @@ test('dash1 RPC failures remain durably queued and retry after worker reconfigur
   const evmState = getDb().prepare('SELECT epoch,frontier,retry_at FROM wallet_discovery_wallets WHERE wallet_id=?').get(evm.id);
 
   const result = await runSolWalletSync({
-    fetchSnapshot: async () => parseDashWallets(snapshot([A, B, C])),
+    fetchSnapshot: async () => parseLeaderboardWallets(snapshot([A, B, C])),
     refresh: () => refreshSolWalletHoldings(listTrackedCas(true), {
       wallets: listWallets().filter((wallet) => wallet.chain === 'sol'),
       rpc: { async getTokenAccountsByOwner() { throw new Error('RPC unavailable'); } },
@@ -214,13 +238,17 @@ test('dash1 RPC failures remain durably queued and retry after worker reconfigur
   assert.equal((getDb().prepare("SELECT COUNT(*) AS n FROM wallet_discovery_exceptions WHERE chain='sol'").get() as {n:number}).n, 0);
 });
 
-test('schedule computes the next 00:00 UTC, never a local-midnight or immediate startup run', () => {
-  assert.equal(msUntilNextUtcMidnight(Date.parse('2026-10-27T23:59:59.500Z')), 500);
-  assert.equal(msUntilNextUtcMidnight(Date.parse('2026-10-28T00:00:00Z')), 86_400_000);
-  assert.equal(msUntilNextUtcMidnight(Date.parse('2026-10-28T07:00:00+07:00')), 86_400_000);
+test('schedule aligns to four-hour UTC boundaries, not startup time or local midnight', () => {
+  const interval = 14_400_000;
+  for (const hour of ['00', '04', '08', '12', '16', '20']) {
+    const boundary = Date.parse(`2026-10-28T${hour}:00:00Z`);
+    assert.equal(msUntilNextUtcSync(boundary - 500), 500);
+    assert.equal(msUntilNextUtcSync(boundary), interval);
+  }
+  assert.equal(msUntilNextUtcSync(Date.parse('2026-10-28T07:00:00+07:00')), interval);
 });
 
-test('scheduler fires the actual job once at midnight, rearms, and stops cleanly', async () => {
+test('scheduler fires once at midnight, rearms for 04:00 UTC, and stops cleanly', async () => {
   let now = Date.parse('2026-10-27T23:59:59Z');
   let callback: (() => void) | undefined;
   const delays: number[] = [];
@@ -241,7 +269,7 @@ test('scheduler fires the actual job once at midnight, rearms, and stops cleanly
   callback();
   await done;
   assert.equal(runs, 1);
-  assert.deepEqual(delays, [1000, 86_400_000]);
+  assert.deepEqual(delays, [1000, 14_400_000]);
   stop();
   assert.equal(clears, 1);
 });
