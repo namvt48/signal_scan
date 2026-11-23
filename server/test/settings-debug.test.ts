@@ -2,7 +2,8 @@ import { after, before, test } from 'node:test';
 import assert from 'node:assert/strict';
 import type { AddressInfo } from 'node:net';
 import type { Server } from 'node:http';
-import { getSetting, open } from '../src/db.js';
+import { getSetting, insertTrackedCa, open, setTier } from '../src/db.js';
+import { updateTokenMetrics } from '../src/ingest.js';
 import { DEBUG_ALL_FACTORS_KEY, getDebugAllFactors, getThresholds, setDebugAllFactors } from '../src/settings.js';
 import { createApp } from '../src/api.js';
 import { config } from '../src/config.js';
@@ -203,4 +204,35 @@ test('allFactors persists in the settings table as the string 1/0 getDebugAllFac
   setDebugAllFactors(false);
   assert.equal(getSetting(DEBUG_ALL_FACTORS_KEY), '0');
   assert.equal(getDebugAllFactors(), false);
+});
+
+test('saving Holder thresholds refreshes loaded dashboard rows, including rated CAs', async () => {
+  const over = 'rated-holder-over';
+  const edge = 'rated-holder-edge';
+  for (const [ca, holders] of [[over, 35_729], [edge, 800]] as const) {
+    insertTrackedCa({ address: ca, chain: 'sol', note: '' });
+    setTier(ca, 'sol', 'S+');
+    updateTokenMetrics(ca, 'sol', { holders });
+  }
+  const url = `${base}/api/signals/page?view=dashboard&allFactors=0`;
+  const headers = { ...JSON_HEADERS, authorization: adminAuth };
+  const initial = await fetch(url, { headers });
+  assert.equal(initial.status, 200);
+  const rows = (await initial.json() as { rows: { ca: string; chain: string }[] }).rows;
+  assert.deepEqual(rows.map((row) => row.ca).sort(), [edge, over]);
+
+  const { minHolders, maxHolders } = getThresholds();
+  try {
+    assert.equal((await put({ minHolders: 100, maxHolders: 800 })).status, 200);
+    const refreshed = await fetch(url, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ keys: rows.map(({ chain, ca }) => `${chain}:${ca}`) }),
+    });
+    assert.equal(refreshed.status, 200);
+    const page = await refreshed.json() as { rows: { ca: string }[] };
+    assert.deepEqual(page.rows.map((row) => row.ca), [edge]);
+  } finally {
+    assert.equal((await put({ minHolders, maxHolders })).status, 200);
+  }
 });
