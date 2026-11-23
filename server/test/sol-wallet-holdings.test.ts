@@ -18,7 +18,7 @@ const EVM_CA = '0x1111111111111111111111111111111111111111';
 
 beforeEach(() => open(':memory:'));
 
-test('discovered SOL holdings are members without trades; zero removes membership, metadata/EVM stay separate, delete cascades', () => {
+test('SOL holdings add membership without trades, and removing a wallet hides its retained snapshot', () => {
   insertTrackedCa({ address: SOL_CA, chain: 'sol', note: 'original-note' });
   insertTrackedCa({ address: EVM_CA, chain: 'base', note: 'evm-note' });
   const sol = insertWallet({ address: '11111111111111111111111111111111', name: 'SOL wallet', tags: ['kept'], chain: 'sol', source: 'manual', clan: 'kept clan' });
@@ -64,10 +64,8 @@ test('discovered SOL holdings are members without trades; zero removes membershi
 
   saveSolWalletHoldings(sol.id, [{ ca: SOL_CA, amount: 4 }]);
   deleteWallet(sol.id);
-  assert.equal(getDb().prepare('SELECT COUNT(*) AS n FROM sol_wallet_holding_membership WHERE wallet_id = ?').get(sol.id) &&
-    (getDb().prepare('SELECT COUNT(*) AS n FROM sol_wallet_holding_membership WHERE wallet_id = ?').get(sol.id) as { n: number }).n, 0);
-  assert.equal(getDb().prepare("SELECT COUNT(*) AS n FROM zero_holdings WHERE member_type = 'wallet' AND member_id = ?").get(sol.id) &&
-    (getDb().prepare("SELECT COUNT(*) AS n FROM zero_holdings WHERE member_type = 'wallet' AND member_id = ?").get(sol.id) as { n: number }).n, 0);
+  assert.deepEqual(getDb().prepare('SELECT ca FROM sol_wallet_holding_membership WHERE wallet_id = ?').all(sol.id), [{ ca: SOL_CA }]);
+  assert.equal(sumHoldingAmount(SOL_CA, 'sol'), 0);
   assert.equal(sumHoldingAmount(EVM_CA, 'base'), 7, 'EVM watch-trade membership remains unchanged');
 });
 test('positive EVM snapshots create holder membership without BUY history and stay chain-scoped', () => {

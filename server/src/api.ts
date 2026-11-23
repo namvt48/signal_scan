@@ -1179,7 +1179,6 @@ export function createApp(providerName: string, authDeps?: AuthDeps, warmDashboa
 
   app.delete('/api/wallets/:id', (req, res) => {
     if (!(config.showFomo && deleteEvmWalletGroupById(req.params.id))) {
-      // FK cascade cleans wallet_token_state + wallet_trades.
       deleteWallet(req.params.id);
     }
     res.status(204).end();

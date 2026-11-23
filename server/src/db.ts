@@ -979,6 +979,8 @@ export function updateWallet(id: string, next: WalletInput): WalletRow | undefin
 export function deleteWallet(id: string): void {
   const db = getDb();
   db.transaction(() => {
+    // Match already-hidden SOL rows too, so repeated removal cannot fall through to deletion.
+    if (db.prepare("UPDATE wallets SET tracking_active = 0 WHERE id = ? AND chain = 'sol'").run(id).changes) return;
     db.prepare('DELETE FROM wallets WHERE id = ?').run(id);
     db.prepare("DELETE FROM zero_holdings WHERE member_type = 'wallet' AND member_id = ?").run(id);
   })();

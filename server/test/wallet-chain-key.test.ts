@@ -97,6 +97,25 @@ test('PATCH /api/wallets/:id: moving a wallet onto an existing (address,chain) i
   assert.equal(findWalletByAddress(ADDR, 'sol')?.name, 'EVM-SOL'); // unchanged
 });
 
+test('DELETE /api/wallets/:id hides a SOL wallet without deleting its identity or trades', async () => {
+  const address = 'TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA';
+  const wallet = insertWallet({ address, name: 'Archive me', tags: ['keep'], chain: 'sol', source: 'manual' });
+  const trade = { tx: 'archive-api-trade', ts: 1_758_000_000_000, side: 'buy', ca: 'CA-X', chain: 'sol', amountUsd: 100, price: 1 } as const;
+  assert.equal(insertTrades(wallet.id, [trade], 'watch'), 1);
+  const tradeRows = getDb().prepare('SELECT * FROM wallet_trades WHERE wallet_id = ?');
+  const originalTrades = tradeRows.all(wallet.id);
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const res = await fetch(`${base}/api/wallets/${wallet.id}`, { method: 'DELETE', headers: jsonHeaders() });
+    assert.equal(res.status, 204);
+  }
+  assert.deepEqual(findWalletByAddress(address, 'sol'), { ...wallet, tracking_active: 0 });
+  assert.deepEqual(tradeRows.all(wallet.id), originalTrades);
+  const res = await fetch(`${base}/api/wallets`, { headers: jsonHeaders() });
+  assert.equal(res.status, 200);
+  const wallets = await res.json() as { id: string }[];
+  assert.ok(!wallets.some(({ id }) => id === wallet.id));
+});
+
 test('insertTrades writes chain; the same (wallet,ca,tx,side) on 2 chains stays 2 rows', () => {
   const w = insertWallet({ address: 'trade-chain-wallet', name: 'TW', tags: [], chain: 'base', source: 'test' });
   const act = (chain: 'sol' | 'base'): WalletActivity => ({
