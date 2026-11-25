@@ -16,8 +16,10 @@ import { cacheKey, loadSetupCache, pruneSetupCache } from './setup-cache.js';
 import { createApp } from './api.js';
 import { cohortLabelIndex } from './cohort-labels.js';
 import { startSolWalletSync } from './sol-wallet-schedule.js';
+import { getCaExportCache, stopCaExportCache } from './ca-export-cache.js';
 
 open(config.dbPath, config.marketDbPath);
+
 if (config.marketDbPath === '') seedIfEmpty();
 
 if (config.marketDbPath === '') {
@@ -25,6 +27,8 @@ if (config.marketDbPath === '') {
   const setupPruned = pruneSetupCache(Date.now(), new Set(listTrackedCas().map((r) => cacheKey(r.address, r.chain))));
   log.info(`[setup-cache] loaded ${setupCache.size} entries from ${config.setupCacheFile} (pruned ${setupPruned})`);
 }
+const caExportCache = getCaExportCache();
+caExportCache.start();
 
 // Provider egress (todo 14). The gateway client is built from config IFF
 // `GATEWAY_URL` is set (non-empty) — REGARDLESS of NANSEN_API_KEY / GMGN_API_KEY,
@@ -99,8 +103,12 @@ cohortLabelIndex.start(
 
 // Reconcile only the primary SOL wallet table; EVM wallet rows remain untouched.
 const stopSolWalletSyncSchedule = startSolWalletSync();
-process.once('SIGTERM', stopSolWalletSyncSchedule);
-process.once('SIGINT', stopSolWalletSyncSchedule);
+const stopBackgroundSchedules = () => {
+  stopSolWalletSyncSchedule();
+  void stopCaExportCache().catch((error: unknown) => log.warn('[ca-export] shutdown failed', error));
+};
+process.once('SIGTERM', stopBackgroundSchedules);
+process.once('SIGINT', stopBackgroundSchedules);
 
 createApp(provider.name, undefined, true).listen(config.port, () => {
   log.info(

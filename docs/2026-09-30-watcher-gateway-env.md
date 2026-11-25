@@ -16,7 +16,7 @@ This is the deploy/provisioning runbook for the two units. **Never commit the to
 
 | Unit | File | Form |
 |---|---|---|
-| `wallet-watch` | `/etc/systemd/system/wallet-watch.service.d/track.conf` | `Environment=GATEWAY_URL=…` + `Environment=GATEWAY_CALLER_TOKEN=…` |
+| `wallet-watch` | `/opt/wallet-watch/gateway.env` (EnvironmentFile, mode 600) + `/etc/systemd/system/wallet-watch.service.d/gateway.conf` | `GATEWAY_URL=…` + `GATEWAY_CALLER_TOKEN=…`; drop-in loads the file |
 | `fomo-watch` | `/opt/fomo-watch/fomo.env` (EnvironmentFile, mode 600) | `GATEWAY_URL=…` + `GATEWAY_CALLER_TOKEN=…` |
 | `fomo-watch` | `/etc/systemd/system/fomo-watch.service.d/gateway.conf` (drop-in) | same two `Environment=` lines |
 

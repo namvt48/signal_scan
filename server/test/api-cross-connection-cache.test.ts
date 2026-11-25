@@ -37,11 +37,18 @@ test('public token snapshot invalidates when a separate worker connection commit
   const initial = await first.json() as { data: Array<{ ca: string }> };
   assert.equal(initial.data.some((token) => token.ca === 'worker-added-ca'), false);
 
+  const capturedAt = Date.now();
   writer.prepare(`INSERT INTO tracked_cas(id,address,chain,added_at,status,entry_usd)
     VALUES('worker-added-id','worker-added-ca','sol',datetime('now'),'active',100)`).run();
+  writer.prepare(`INSERT INTO token_state(ca,chain,symbol,supply,price,t100_multiple,genesis_bal)
+    VALUES(?,?,?,?,?,?,?)`).run('worker-added-ca', 'sol', 'WORKER', 1_000_000, 1, 1, 0);
+  writer.prepare(`INSERT INTO metric_poll_cache
+    (ca,chain,kind,last_attempt_at,response_at,next_allowed_at,response_json)
+    VALUES(?,?,?,?,?,?,?)`).run('worker-added-ca', 'sol', 'gmgnFw', capturedAt, capturedAt, capturedAt,
+    JSON.stringify({ history: [{ t: capturedAt, value: 6.33 }] }));
 
   const second = await fetch(`${base}/api/internal/public-export?resource=tokens`, { headers });
   assert.equal(second.status, 200);
-  const updated = await second.json() as { data: Array<{ ca: string }> };
-  assert.equal(updated.data.some((token) => token.ca === 'worker-added-ca'), true);
+  const updated = await second.json() as { data: Array<{ ca: string; metrics: { fresh: number } }> };
+  assert.equal(updated.data.find((token) => token.ca === 'worker-added-ca')?.metrics.fresh, 6.33);
 });

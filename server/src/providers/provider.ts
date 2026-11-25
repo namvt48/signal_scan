@@ -24,6 +24,8 @@ export interface TokenInfo {
   deployedAt?: number;
   /** Ticker from essential-data (e.g. "MINI"), stored as-is — FE uppercases for display. */
   symbol?: string;
+  /** GMGN's reported FW rate as a percentage, not a Nansen supply share. */
+  gmgnFreshPct?: number;
   /** Optional wallet-count of fresh holders (mock only — Nansen gives supply %, not a count). */
   freshCount?: number;
   /** Optional; mock writes it, Nansen writes top10_rate from the holders-balances slot instead. */
@@ -56,8 +58,10 @@ export interface WalletActivity {
   side: 'buy' | 'sell';
   ca: string;
   chain: Chain;
-  amountUsd: number;
-  price: number;
+  amountUsd: number | null;
+  price: number | null;
+  valuationSource?: 'route' | 'cache' | null;
+  priceAt?: number | null;
 }
 
 export interface WalletTokenHolding {
@@ -88,6 +92,7 @@ export interface MetricPatch {
   xHandle?: string;
   /** Holders count for the `holders` column (GMGN token/info holder_count). */
   holders?: number;
+  gmgnFreshPct?: number;
   volume24h?: number;
   buyVol24h?: number;
   sellVol24h?: number;

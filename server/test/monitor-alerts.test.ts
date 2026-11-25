@@ -13,7 +13,7 @@ import { getDb, insertFomoUser, open, setSetting } from '../src/db.js';
 import { readMonitorConfig } from '../src/monitor/config.js';
 import { MonitorAlerts } from '../src/monitor/alerts.js';
 import { MonitorStore } from '../src/monitor/store.js';
-import { TelegramBot } from '../src/monitor/telegram.js';
+import { formatTelegramAlert, TelegramBot } from '../src/monitor/telegram.js';
 import { createTestAuth, TEST_SERVICE_TOKEN } from './auth-testkit.js';
 
 function observation(
@@ -80,7 +80,10 @@ test('Monitor processes every source observation, strict thresholds, replay and 
       observation(6, 't100', 4),
       observation(7, 'trackerBuy', 50_001, 'BUYER'),
     ],
-    B: [{ ...observation(1, 'fresh', 15), chain: 'base' }, { ...observation(2, 'fresh', 50, 'B-TOKEN'), chain: 'base' }],
+    B: [
+      { ...observation(1, 'fresh', 15), chain: 'base' },
+      { ...observation(2, 'fresh', 50, 'B-TOKEN', undefined, undefined, undefined, 0), chain: 'base' },
+    ],
   };
   let failedAckA = false;
   const messages: string[] = [];
@@ -120,9 +123,10 @@ test('Monitor processes every source observation, strict thresholds, replay and 
     assert.equal(messages.filter((text) => text.includes('Tracker Buying: BUYER (TrackerWallet111) bought $50,001.00')).length, 1);
     assert.equal(messages.filter((text) => text.includes('B-TOKEN')).length, 1);
     assert.ok(messages.every((text) => text.includes('MC: $25K')));
-    assert.ok(messages.every((text) => text.includes('Nansen: Top100')));
-    assert.ok(messages.every((text) => text.includes('Low Float')));
-    assert.ok(messages.every((text) => text.includes('Tracker holding: 3.75%')));
+    for (const text of messages) {
+      const holders = text.includes('B-TOKEN') ? '0' : '1,000';
+      assert.match(text, new RegExp(`Nansen: Top100 [^\\n]+ \\| Low Float [^\\n]+\\nHolders: ${holders}\\nTracker holding: 3\\.75%`));
+    }
     assert.ok(messages.every((text) => text.split(/\r?\n/).length >= 9));
     assert.ok(messages.every((text) => text.includes('Tracked in: 2')));
     assert.ok(messages.every((text) => text.includes('Tracked by: Tracked Wallet')));
@@ -140,6 +144,45 @@ test('Monitor processes every source observation, strict thresholds, replay and 
     assert.equal(store.alertCursor('A'), 7);
     assert.equal(store.alertCursor('B'), 2);
     assert.deepEqual(store.pendingTelegramAlerts(now, 10), []);
+  } finally {
+    store.close();
+  }
+});
+
+test('feed A catch-up acknowledges old observations without sending them', async () => {
+  const store = new MonitorStore(':memory:');
+  const configuration = readMonitorConfig({
+    MONITOR_API_TOKEN: 'feed-token',
+    MONITOR_ALERT_A_NOT_BEFORE_MS: '1700000000201',
+  });
+  const rows = [
+    observation(1, 't100', 2),
+    observation(2, 't100', 4),
+    ...Array.from({ length: 198 }, (_, i) => observation(i + 3, 'trackerBuy', 100_000, 'OLD')),
+    observation(201, 't100', 6),
+  ];
+  const acks: number[] = [];
+  const fetcher: typeof fetch = async (input, init) => {
+    const url = new URL(String(input));
+    if (url.pathname.endsWith('/ack')) {
+      acks.push(JSON.parse(String(init?.body)).throughId);
+      return new Response(null, { status: 204 });
+    }
+    const afterId = Number(url.searchParams.get('afterId'));
+    return Response.json({ observations: rows.filter((row) => row.id > afterId).slice(0, 200) });
+  };
+  const sent: string[] = [];
+  const bot = new TelegramBot('test-token', 'test-chat', async (_url, init) => {
+    const payload = telegramPayload(init);
+    sent.push(String(payload.caption ?? payload.text));
+    return Response.json({ ok: true });
+  });
+  try {
+    await new MonitorAlerts(store, configuration, bot, fetcher, () => 1_700_000_001_000).tick();
+    assert.deepEqual(acks, [200, 201]);
+    assert.equal(store.alertCursor('A'), 201);
+    assert.equal(sent.length, 1);
+    assert.match(sent[0]!, /Top100 increase: 4 → 6/);
   } finally {
     store.close();
   }
@@ -507,23 +550,30 @@ test('FW and T100 fall back to n-2 once and prefer a qualifying n-1 baseline on 
   }
 });
 
-test('Fresh rule uses strict relative growth and suppresses a zero baseline', () => {
+test('Fresh growth stays strict and counts a zero baseline when FW passes its gate', () => {
   const store = new MonitorStore(':memory:');
   const relativeCa = 'RelativeMint111111111111111111111111111111';
   const zeroCa = 'ZeroMint1111111111111111111111111111111111';
   try {
-    store.commitAlertObservations('A', [observation(1, 'fresh', 20)]);
-    store.commitAlertObservations('A', [observation(2, 'fresh', 26)]);
-    store.commitAlertObservations('A', [observation(3, 'fresh', 20, 'RELATIVE', relativeCa)]);
-    store.commitAlertObservations('A', [observation(4, 'fresh', 26.2, 'RELATIVE', relativeCa)]);
-    store.commitAlertObservations('A', [observation(5, 'fresh', 0, 'ZERO', zeroCa)]);
-    store.commitAlertObservations('A', [observation(6, 'fresh', 1, 'ZERO', zeroCa)]);
+    store.commitAlertObservations('A', [
+      observation(1, 'fresh', 20),
+      observation(2, 'fresh', 26),
+      observation(3, 'fresh', 20, 'RELATIVE', relativeCa),
+      observation(4, 'fresh', 26.2, 'RELATIVE', relativeCa),
+      observation(5, 'fresh', 37.7473672041, 'ZERO', zeroCa),
+      observation(6, 'fresh', 0, 'ZERO', zeroCa),
+      observation(7, 'fresh', 40.013408177, 'ZERO', zeroCa),
+    ]);
 
     const pending = store.pendingTelegramAlerts(Date.now(), 10);
-    assert.equal(pending.length, 1);
-    assert.equal(pending[0]?.alertId, 'A:4');
-    assert.equal(pending[0]?.payload.trigger.previous, 20);
-    assert.equal(pending[0]?.payload.trigger.current, 26.2);
+    assert.deepEqual(pending.map((alert) => alert.alertId), ['A:4', 'A:7']);
+    assert.deepEqual(
+      pending.map((alert) => [alert.payload.trigger.previous, alert.payload.trigger.current]),
+      [[20, 26.2], [0, 40.013408177]],
+    );
+    const zeroAlert = pending.find((alert) => alert.alertId === 'A:7');
+    assert.ok(zeroAlert);
+    assert.match(formatTelegramAlert(zeroAlert.payload), /Fresh wallet growth: 0% → 40\.013% \(from zero\)/);
   } finally {
     store.close();
   }
@@ -552,10 +602,10 @@ test('Fresh Min FW uses an inclusive current FW gate; baseline may be below the 
     ]);
 
     const pending = store.pendingTelegramAlerts(Date.now(), 10);
-    assert.deepEqual(pending.map((alert) => alert.alertId), ['A:4', 'A:6', 'A:11']);
+    assert.deepEqual(pending.map((alert) => alert.alertId), ['A:4', 'A:6', 'A:10', 'A:11']);
     assert.deepEqual(
       pending.map((alert) => [alert.payload.trigger.previous, alert.payload.trigger.current]),
-      [[5, 16], [5, 15], [16, 22]],
+      [[5, 16], [5, 15], [0, 16], [16, 22]],
     );
   } finally {
     store.close();
@@ -905,6 +955,19 @@ test('Tracker Buying alerts only on a single priced BUY strictly above configure
       trackerBuyingK: 50,
     });
     assert.deepEqual(store.pendingTelegramAlerts(Date.now(), 10).map((alert) => alert.alertId), ['A:2']);
+  } finally {
+    store.close();
+  }
+});
+test('Tracker Selling never fires a Telegram alert', () => {
+  const store = new MonitorStore(':memory:');
+  try {
+    store.commitAlertObservations('A', [
+      observation(1, 'trackerSell', 10, 'SELL1', 'TrackerSellMint11111111111111111111111111', 0),
+      observation(2, 'trackerSell', 50_000, 'SELL2', 'TrackerSellMint11111111111111111111111111', 0),
+    ], { fwGrowthPct: 30, minFwPct: 15, t100GrowthPct: 30, minMcK: -1, maxMcK: -1, trackerBuyingK: 1 });
+    const pending = store.pendingTelegramAlerts(Date.now(), 10);
+    assert.deepEqual(pending.map((alert) => alert.alertId), []);
   } finally {
     store.close();
   }

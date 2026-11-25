@@ -137,11 +137,19 @@ export const ROUTE_POLICY: readonly PolicyEntry[] = [
   { method: 'PATCH', path: '/api/wallets/:id', access: ADMIN_ONLY },
   { method: 'DELETE', path: '/api/wallets/:id', access: ADMIN_ONLY },
   { method: 'POST', path: '/api/wallets/import', access: ADMIN_ONLY },
+  { method: 'GET', path: '/api/tracked-cas/search', access: ALL_ROLES },
   { method: 'GET', path: '/api/tracked-cas', access: ALL_ROLES },
   { method: 'POST', path: '/api/tracked-cas', access: ADMIN_ONLY },
   { method: 'DELETE', path: '/api/tracked-cas/:id', access: ADMIN_ONLY },
-  { method: 'PUT', path: '/api/tokens/:chain/:ca/note', access: ADMIN_ONLY },
   { method: 'PUT', path: '/api/tier', access: ADMIN_ONLY },
+  { method: 'PUT', path: '/api/tokens/:chain/:ca/note', access: ADMIN_ONLY },
+  { method: 'PUT', path: '/api/tokens/:chain/:ca/description', access: ADMIN_SERVICE },
+  { method: 'GET', path: '/api/tokens/:chain/:ca/description/history', access: ALL_ROLES },
+  { method: 'GET', path: '/api/tokens/:chain/:ca/detail', access: ALL_ROLES },
+  { method: 'GET', path: '/api/tokens/:chain/:ca/balance-chart', access: ALL_ROLES },
+  { method: 'GET', path: '/api/tokens/:chain/:ca/signal', access: ALL_ROLES },
+  { method: 'GET', path: '/api/exports/cas.csv', access: ['admin', 'viewer'] },
+  { method: 'HEAD', path: '/api/exports/cas.csv', access: ['admin', 'viewer'] },
   { method: 'POST', path: '/api/wallet-watch/trades', access: ADMIN_SERVICE }, // wallet_watch daemon
   { method: 'GET', path: '/api/monitor/metrics', access: MONITOR_ONLY },
   { method: 'GET', path: '/api/internal/public-export', access: EXPORT_ONLY },
@@ -157,10 +165,10 @@ export const ROUTE_POLICY: readonly PolicyEntry[] = [
   { method: 'POST', path: '/api/fomo-watch/trades', access: ADMIN_SERVICE }, // fomo_watch daemon
 ];
 
-/** Route paths only contain `/`, word chars and `-`, so they embed into a
- * RegExp literally; `:param` segments become `[^/]+`. */
+/** Route literals are escaped before `:param` segments become `[^/]+`. */
 function policyRegExp(path: string): RegExp {
-  return new RegExp(`^${path.replace(/:[^/]+/g, '[^/]+')}$`);
+  const escaped = path.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  return new RegExp(`^${escaped.replace(/:[^/]+/g, '[^/]+')}$`);
 }
 
 const COMPILED_POLICY = ROUTE_POLICY.map((e) => ({

@@ -15,21 +15,21 @@
       <nav class="topnav" aria-label="Developer documentation">
         <a href="/api-docs.html">API reference</a>
         <a href="/feature-history.html" aria-current="page">Features &amp; releases</a>
-        <a href="https://signal-scan.duckdns.org" target="_blank" rel="noreferrer">Dashboard ↗</a>
+        <a href="/">Dashboard ↗</a>
       </nav>
     </header>
     <section class="hero" aria-labelledby="page-title">
-      <div><div class="eyebrow">Change record · Public API</div><h1 id="page-title">What shipped, and when.</h1><p>A dated record of public API milestones, separated from formal version labels. Dates below are source-control commit dates, not claims of production release dates.</p></div>
+      <div><div class="eyebrow">Change record · Public API</div><h1 id="page-title">What shipped, and when.</h1><p>A dated record of API milestones. Source-control commits and verified production rollouts are labelled separately; neither is a formal semantic-version release.</p></div>
       <div class="basebox"><span class="label">Current contract</span><code>Public API v1 · read-only</code><span class="privacy">Live contract: <a href="/api-docs.html">open endpoint reference ↗</a></span></div>
     </section>
     <main class="content" style="padding:34px 0 72px">
       <section class="section" aria-labelledby="release-title">
         <div class="section-head"><h2 id="release-title">Current published contract</h2><p>What external consumers can use</p></div>
-        <article class="release-card"><div class="release-version">v1<small>Current API contract<br>Read-only / public</small></div><div><h3>Signal Scan Public API</h3><p>Public unauthenticated REST data export and a server-to-client WebSocket for new tracker-buy inflows. The repository contains no Git release tags, so this page does not present commit milestones as formal versioned releases. See the <a href="/api-docs.html">API reference</a> for exact routes, parameters, limits, and data exposure notes.</p></div></article>
+        <article class="release-card"><div class="release-version">v1<small>Current API contract<br>Read-only / public</small></div><div><h3>Signal Scan Public API</h3><p>Public unauthenticated REST data export and server-to-client WebSocket streams for new tracker-buy inflows. The repository contains no Git release tags; this page labels production rollouts with their deployment release IDs instead of presenting them as formal versioned releases. See the <a href="/api-docs.html">API reference</a> for exact routes, parameters, limits, and data exposure notes.</p></div></article>
       </section>
       <section class="section" aria-labelledby="timeline-title">
-        <div class="section-head"><h2 id="timeline-title">Feature milestones</h2><p>Chronological · repository history and clearly marked unreleased work</p></div>
-        <p class="intro">These entries summarize API-related commits and the matching documentation/code changes, plus any clearly marked unreleased working-tree changes. Commit dates identify when changes entered source history; they do not independently verify when production deployment completed.</p>
+        <div class="section-head"><h2 id="timeline-title">Feature milestones</h2><p>Chronological · source commits and verified production rollouts</p></div>
+        <p class="intro">Commit entries summarize API-related source changes; their dates identify when those changes entered repository history, not when production deployment completed. Production entries are based on completed rollout records and include the deployment release ID.</p>
         <div class="timeline">
           <article class="event">
             <div class="event-meta"><time datetime="2026-10-20">2026-10-20</time><span>API foundation</span><span>Commit 7f6d758</span></div>
@@ -49,14 +49,26 @@
             <p>Extended the public API with a second private export upstream so the FOMO dashboard instance can be read without exposing its write routes.</p>
             <ul><li>Added the FOMO token table (token payload plus per-token <code>fomoUsers</code>) and single-token lookup.</li><li>Added FOMO watch-list, per-token FOMO user stats, per-user trades, and positions/holdings routes.</li><li>Added FOMO-instance alerts, wallets, wallet trades, and a dedicated <code>/api/v1/fomo/ws</code> tracker-buy stream.</li><li>Positions now include refresh <code>freshness</code> (complete, truncated, available, checked/captured times).</li><li>Kept non-FOMO token, alert, and wallet data on the existing instance-A upstream.</li><li>Documented that FOMO tokens, identities, alerts, wallets, trades, positions, and holdings are public to every caller.</li><li>FOMO routes return <code>502</code> when the second upstream is not configured.</li></ul>
           </article>
+          <article class="event">
+            <div class="event-meta"><time datetime="2026-10-30">2026-10-30</time><span>Production rollout</span><span>Release 20261030T180223Z</span></div>
+            <h3>Improved API request diagnostics and token 404 classification</h3>
+            <p>Deployed correlated request logging across the public API and its private export readers. Token 404s now distinguish untracked, incomplete, and stale catalog entries and report missing source fields in operator logs; the public response remains unchanged. Unused upstream error bodies are cancelled rather than left unread.</p>
+            <ul><li>Correlate API, upstream, and exporter timings with <code>X-Request-ID</code> and <code>sharedFetchId</code>.</li><li>Log token 404 <code>reason</code> and <code>missingFields</code> without copying response bodies.</li><li>Close unused non-success upstream response bodies, including WebSocket fetch failures.</li></ul>
+          </article>
+          <article class="event">
+            <div class="event-meta"><time datetime="2026-11-12">2026-11-12</time><span>API expansion</span></div>
+            <h3>Added tracked-wallet outflow streaming</h3>
+            <p>Extended the public WebSocket stream and alert feed with <code>trackerSell</code> observations. When a tracked wallet executes a SELL trade, the WebSocket emits an <code>outflow</code> event alongside the existing <code>inflow</code> event for buys.</p>
+            <ul><li>Added <code>outflow</code> event type (<code>{ type: "outflow", data: &lt;alert&gt; }</code>) to <code>/api/v1/ws</code>.</li><li>Added <code>trackerSell</code> metric to <code>alert_metric_observations</code> with backward-compatible schema migration.</li><li>Preserved existing <code>inflow</code> event schema and behavior for uninterrupted consumer compatibility.</li><li>Monitor service handles <code>trackerSell</code> gracefully without triggering Telegram alerts.</li></ul>
+          </article>
         </div>
       </section>
       <section class="section" aria-labelledby="boundaries-title">
         <div class="section-head"><h2 id="boundaries-title">Contract boundaries</h2><p>What stays private</p></div>
-        <div class="split"><article class="note-card"><h3>Public surface</h3><p>Read-only data only. No caller authentication, no dashboard login, and no write endpoints. Token, alert, and wallet data come from instance A; FOMO tokens, alerts, wallets, and watch-list data come from instance B through a second private export upstream.</p></article><article class="note-card"><h3>Private service boundary</h3><p>The public service uses a backend-only export credential to fetch data. That credential is not part of the public contract and must never be placed in this page or consumer requests.</p></article></div>
+        <div class="split"><article class="note-card"><h3>Public surface</h3><p>Read-only data only. No caller authentication, no dashboard login, and no write endpoints. Token, alert, and wallet data come from instance A; FOMO routes use a separate private export reader whose source is deployment-specific and currently points to the merged instance-A database in production.</p></article><article class="note-card"><h3>Private service boundary</h3><p>The public service uses a backend-only export credential to fetch data. That credential is not part of the public contract and must never be placed in this page or consumer requests.</p></article></div>
       </section>
     </main>
-    <footer class="footer"><span>Feature milestones from repository commits · not formal release announcements</span><span><a href="/api-docs.html">API reference ↗</a> · <a href="https://signal-scan.duckdns.org/api/v1/status">Live status ↗</a></span></footer>
+    <footer class="footer"><span>Repository milestones and verified deployment facts · not formal API release announcements</span><span><a href="/api-docs.html">API reference ↗</a> · <a href="/api/v1/status">Live status ↗</a></span></footer>
   </div>
 </body>
 </html>

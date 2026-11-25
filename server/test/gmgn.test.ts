@@ -63,6 +63,18 @@ test('parseTokenInfo: zero/absent readings are OMITTED so they cannot clobber a 
   assert.equal(p.volume1h, 0);
 });
 
+test('GMGN FW uses the explicit rate on indexed tokens, including true zero', () => {
+  const read = (rate: unknown, holder_count = 203) => parseTokenInfo({
+    code: 0, data: { holder_count, stat: { fresh_wallet_rate: rate } },
+  }).gmgnFreshPct;
+  assert.equal(read(0.0633), 6.33);
+  assert.equal(read('0'), 0);
+  assert.equal(read(0, 0), undefined);
+  for (const invalid of [undefined, null, false, '', ' ', NaN, -1, '1.01']) {
+    assert.equal(read(invalid), undefined);
+  }
+});
+
 test('parseTokenInfo: X handle is normalized and charset-validated, junk is omitted', () => {
   const withAt = parseTokenInfo({ code: 0, data: { symbol: 'X', link: { twitter_username: '@bonk_inu' } } });
   assert.equal(withAt.xHandle, 'bonk_inu');

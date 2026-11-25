@@ -51,7 +51,12 @@ function byActivity(a: TokenSignal, b: TokenSignal, showFomo: boolean): number {
  * page N+1 continues where page N stopped. Stats describe the full view, not
  * the slice, so the summary tiles stay correct while rows stream in.
  */
-export function buildSignalPage(signals: readonly TokenSignal[], options: SignalPageOptions): SignalPage {
+interface SignalPageData {
+  rows: TokenSignal[];
+  stats: SignalPageStats;
+}
+
+function signalPageData(signals: readonly TokenSignal[], options: SignalPageOptions): SignalPageData {
   const passing = signals.filter((signal) => signal.nansen.score >= 1 || signal.tier !== null);
   const rated = signals.filter((signal) => signal.tier !== null && signal.tier !== 'P');
   const tiers = {
@@ -70,8 +75,7 @@ export function buildSignalPage(signals: readonly TokenSignal[], options: Signal
 
   const volumeRows = options.view === 'rated' ? rated : options.allFactors ? signals : passing;
   return {
-    rows: rows.slice(options.offset, options.offset + options.limit),
-    total: rows.length,
+    rows,
     stats: {
       tracked: signals.length,
       active: passing.length,
@@ -79,5 +83,40 @@ export function buildSignalPage(signals: readonly TokenSignal[], options: Signal
       volume24h: volumeRows.reduce((sum, signal) => sum + signal.volume24h, 0),
       tiers,
     },
+  };
+}
+
+export function buildSignalPage(signals: readonly TokenSignal[], options: SignalPageOptions): SignalPage {
+  const { rows, stats } = signalPageData(signals, options);
+  return {
+    rows: rows.slice(options.offset, options.offset + options.limit),
+    total: rows.length,
+    stats,
+  };
+}
+
+export interface TargetSignalPage extends SignalPage {
+  offset: number;
+  targetIndex: number;
+}
+
+/** Return a bounded, globally sorted page centered on one row in the dashboard view. */
+export function buildTargetSignalPage(
+  signals: readonly TokenSignal[],
+  options: SignalPageOptions,
+  target: Pick<TokenSignal, 'ca' | 'chain'>,
+): TargetSignalPage | null {
+  const { rows, stats } = signalPageData(signals, options);
+  const targetIndex = rows.findIndex((signal) => signal.ca === target.ca && signal.chain === target.chain);
+  if (targetIndex < 0) return null;
+
+  const maxOffset = Math.max(0, rows.length - options.limit);
+  const offset = Math.max(0, Math.min(targetIndex - Math.floor(options.limit / 2), maxOffset));
+  return {
+    rows: rows.slice(offset, offset + options.limit),
+    total: rows.length,
+    stats,
+    offset,
+    targetIndex,
   };
 }

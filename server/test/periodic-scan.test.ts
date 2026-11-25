@@ -162,6 +162,12 @@ test('periodic scan formatter includes requested metrics and encoded links', () 
   });
   assert.equal(unknownTime.includes('stale'), false);
   assert.equal(unknownTime.includes('update time unknown'), false);
+  const unknownHolding = formatPeriodicScanAlert({
+    chain: 'sol', ca: 'CA1',
+    nansen: { freshCurrent: false },
+    volume24h: 0, trackedHolding: null,
+  });
+  assert.ok(unknownHolding.includes('Tracker holding: chưa có'));
   assert.ok(unknownTime.includes('Fresh Wallet 8%'));
 
 });

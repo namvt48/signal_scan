@@ -86,7 +86,7 @@ before(() => {
 
 // Settings are global per file — reset, else "at the defaults" tests assert the previous test's band.
 beforeEach(() => {
-  updateThresholds(thresholdDefaults());
+  updateThresholds({ ...thresholdDefaults(), minUsd: 0 });
   setDebugAllFactors(false);
 });
 
@@ -110,8 +110,8 @@ test('assembleSignals: fresh%, pass-based score, t100, lf for CA_A', () => {
 test('assembleSignals: holding% is the token-amount share of supply, inflow is 24h NET buys − sells', () => {
   const sig = assembleSignals(NOW).find((s) => s.ca === CA_A);
   assert.ok(sig);
-  // 1e7 / 1e9 * 100 = 1% — price cancelled out (amount×price / price×supply)
-  assert.ok(Math.abs(sig.trackedHolding - 1) < 1e-9, `holding expected 1, got ${sig.trackedHolding}`);
+  // CT02 is a visible member without a measured balance, so the complete total stays unknown.
+  assert.equal(sig.trackedHolding, null);
   // 24h window: tx1+tx2 buys (1000+2300) − tx3 sell (999) = 2301; tx4 (700) is 2 days old -> outside.
   assert.equal(sig.trackedInflow, 2301);
 });
@@ -138,7 +138,7 @@ test('assembleSignals: trackedWallets = watch-buy members only, per-wallet 24h s
   // lastTs 0. CT01's holding is NOT what qualifies it.
   assert.deepEqual(sig.trackedWallets.map((w) => w.name), ['CT01', 'CT02']);
   // CT02: balUsd key OMITTED (no wallet_token_state row) — deepStrictEqual fails on an undefined-valued key.
-  assert.deepEqual(sig.trackedWallets[1], { name: 'CT02', tags: [], inflow: 0, buys: 0, sells: 0, lastTs: 0 });
+  assert.deepEqual(sig.trackedWallets[1], { address: 'wallet-addr-2', name: 'CT02', tags: [], inflow: 0, buys: 0, sells: 0, lastTs: 0 });
   // CT01: net 1000+2300−999; lastTs = newest watch TRADE (the sell); balUsd = 1e7 tokens × price 0.001.
   const ct01 = sig.trackedWallets[0];
   assert.ok(ct01);
@@ -215,7 +215,7 @@ test('trackedWallets: sell subtracts from wallet AND token net, counts, balUsd p
   assert.equal(buyer.balUsd, 1500);
   // (c) ... and OMITTED (key absent, not undefined) when never measured
   assert.ok(!('balUsd' in noBal), 'unmeasured balUsd must be absent, not undefined');
-  assert.deepEqual(noBal, { name: 'CTNET2', tags: [], inflow: 250, buys: 1, sells: 0, lastTs: NOW - 600_000 });
+  assert.deepEqual(noBal, { address: 'wallet-addr-net-nobal', name: 'CTNET2', tags: [], inflow: 250, buys: 1, sells: 0, lastTs: NOW - 600_000 });
 
   // (a)+(d) token total = Σ rows; CTNET3's excluded 4000 sell moves nothing
   assert.equal(sig.trackedInflow, 1250);
@@ -386,7 +386,7 @@ test('trackedWalletStats: a watch buy OLDER than TRACKED_BY_WINDOW_MS still list
   assert.ok(sig);
   assert.deepEqual(sig.trackedWallets.map((w) => w.name), ['CTOLD']);
   // Zero 24h stats, but balUsd from the measured holding (5e6 × 0.002).
-  assert.deepEqual(sig.trackedWallets[0], { name: 'CTOLD', tags: [], inflow: 0, buys: 0, sells: 0, lastTs: 0, balUsd: 1e4, holdingAmount: 5e6, holdingPct: 0.5 });
+  assert.deepEqual(sig.trackedWallets[0], { address: 'wallet-addr-old', name: 'CTOLD', tags: [], inflow: 0, buys: 0, sells: 0, lastTs: 0, balUsd: 1e4, holdingAmount: 5e6, holdingPct: 0.5 });
   // The exported fn must agree with the assembled column.
   assert.deepEqual(trackedWalletStats(CA_Q, 'sol', NOW), sig.trackedWallets);
 });
@@ -438,8 +438,7 @@ test('trackedWallets: a positive wallet snapshot is visible without token metada
   assert.ok(sig);
   assert.deepEqual(sig.trackedWallets.map((w) => w.name), ['CT03']);
   assert.equal(sig.trackedWallets[0]?.holdingAmount, 2e6);
-  assert.equal(sig.trackedHolding, 0); // unknown supply still guards the aggregate to 0
-  assert.ok(Number.isFinite(sig.trackedHolding));
+  assert.equal(sig.trackedHolding, null); // supply is unknown; do not emit a fabricated zero
 });
 
 test('assembleSignals: rows order by NEWEST tracked inflow first — the amount is ignored', () => {
@@ -563,7 +562,7 @@ test('signals exist for tracked CAs without token_state as zeros', () => {
   assert.equal(sig.volume24h, 0);
   assert.equal(sig.volume1h, undefined); // never measured -> absent, so the FE renders '—' not $0
   assert.equal(sig.trackedInflow, 0);
-  assert.equal(sig.trackedHolding, 0);
+  assert.equal(sig.trackedHolding, null); // supply is unknown, not a measured zero
   assert.equal(sig.nansen.score, 0);
   assert.equal(sig.tier, null);
 });
@@ -805,4 +804,35 @@ test('assembleSignals: emits the SANITIZED symbol, not the raw emoji ticker', ()
   upsertTokenInfo(token(CA_E, { symbol: '⚠️ SMART' }));
   const sig = assembleSignals(NOW).find((s) => s.ca === CA_E);
   assert.equal(sig?.symbol, 'SMART');
+});
+test('unknown wallet trade USD makes per-wallet and token net inflow unknown, not zero/partial', () => {
+  const ca = 'caUnpriced-trade-flow-001';
+  const wallet = insertWallet({ address: 'wallet-unpriced-trade-flow', name: 'Unpriced', tags: [], chain: 'sol', source: 'test' });
+  insertTrackedCa({ address: ca, chain: 'sol', note: '' });
+  insertTrades(wallet.id, [
+    { tx: 'known-buy', ts: NOW - 2_000, side: 'buy', ca, chain: 'sol', amountUsd: 100, price: 0.5 },
+    { tx: 'unknown-sell', ts: NOW - 1_000, side: 'sell', ca, chain: 'sol', amountUsd: 0, price: 0 },
+  ], 'watch');
+
+  const walletStat = trackedWalletStats(ca, 'sol', NOW)[0];
+  assert.equal(walletStat?.sells, 1);
+  assert.equal(walletStat?.inflow, null);
+  const signal = assembleSignals(NOW).find((item) => item.ca === ca);
+  assert.ok(signal);
+  assert.equal(signal.trackedInflow, null);
+  assert.equal(signal.trackedWallets[0]?.inflow, null);
+});
+test('historical-price estimates are marked on per-wallet and token inflow', () => {
+  const ts = NOW - 500;
+  insertTrades(w1Id, [activity('estimated-caA-buy', 'buy', 75, ts, CA_A)], 'watch');
+  getDb().prepare('UPDATE wallet_trades SET valuation_source = ?, price_at = ? WHERE tx = ?')
+    .run('estimated', ts - 60_000, 'estimated-caA-buy');
+
+  const walletStat = trackedWalletStats(CA_A, 'sol', NOW).find((wallet) => wallet.name === 'CT01');
+  assert.equal(walletStat?.inflow, 2301 + 75);
+  assert.equal(walletStat?.inflowEstimated, true);
+  const signal = assembleSignals(NOW).find((item) => item.ca === CA_A);
+  assert.ok(signal);
+  assert.equal(signal.trackedInflow, 2301 + 75);
+  assert.equal(signal.trackedInflowEstimated, true);
 });

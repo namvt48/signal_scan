@@ -9,15 +9,16 @@ import { createServer } from 'node:http';
 import { pathToFileURL } from 'node:url';
 import { config, DEFAULT_GATEWAY_PORT } from '../config.js';
 import { log } from '../log.js';
-import { listTrackedCas, open, expireMarketSubscriptions } from '../db.js';
+import { listTrackedCas, open, expireMarketSubscriptions, getDb } from '../db.js';
 import { GatewayClient } from '../gateway-client.js';
 import { CompositeProvider } from '../providers/composite.js';
 import { GmgnMarketProvider } from '../providers/gmgn.js';
 import { NansenApiClient, NansenMarketProvider, NANSEN_HOLDERS_GINI_URL } from '../providers/nansen.js';
 import type { MarketDataProvider } from '../providers/provider.js';
-import { startPoller, kickCAs } from '../poller.js';
+import { startPoller, kickCAs, refreshSeries } from '../poller.js';
 import { mergeSetupCacheFiles } from '../setup-cache.js';
 import { migrateLegacyMarketDatabases } from '../market-data-migration.js';
+import { pruneT100Evidence } from '../t100-evidence.js';
 import { browserPostJson, freshWalletBrowserPostJson } from './door.js';
 import { createGatewayApp } from './app.js';
 
@@ -99,6 +100,8 @@ function startSharedMarketPoller(): void {
     expireMarketSubscriptions();
   }, 30_000);
   expiryTimer.unref();
+  const retentionTimer = setInterval(() => pruneT100Evidence(getDb()), 3_600_000);
+  retentionTimer.unref();
 }
 function main(): void {
   const missing = missingGatewayEnv(config);
@@ -115,6 +118,7 @@ function main(): void {
     process.exit(1);
   }
   open(config.dbPath);
+  pruneT100Evidence(getDb());
   migrateLegacyMarketDatabases([
     { id: 'a', path: process.env.MARKET_LEGACY_A_DB_PATH ?? '/legacy-a/signal_scan.db' },
     { id: 'b', path: process.env.MARKET_LEGACY_B_DB_PATH ?? '/legacy-b/signal_scan.db' },
@@ -125,7 +129,10 @@ function main(): void {
     config.setupCacheFile,
   );
 
-  const server = createServer(createGatewayApp({ onMarketTargetsAdded: kickCAs }));
+  const server = createServer(createGatewayApp({
+    onMarketTargetsAdded: kickCAs,
+    onT100Refresh: (ca, chain) => refreshSeries(ca, chain, 't100'),
+  }));
 
   server.listen(port, () => {
     log.info(`[gateway] listening on :${port}`);

@@ -1,4 +1,5 @@
 import { MAX_MARKET_CAP_OVERLAY_POINTS } from '../lib/chartHistory';
+import type { TokenSignal } from '../types';
 import { useAllFactors } from '../services/debugFlags';
 import { MetricHistoryChart } from './MetricHistoryChart';
 
@@ -7,27 +8,21 @@ type Point = { t: number; value: number };
 interface Props {
   ca: string;
   symbol?: string;
-  fresh?: number;
-  pass: boolean;
-  freshCurrent: boolean;
-  hasFreshTimestamp: boolean;
-  history?: Point[];
+  fw?: TokenSignal['gmgnFw'];
   marketCapHistory?: Point[];
-  updatedAt?: number;
 }
 
-export function FreshWalletChart({ ca, symbol, fresh, pass, freshCurrent, hasFreshTimestamp, history = [], marketCapHistory = [], updatedAt }: Props) {
+export function FreshWalletChart({ ca, symbol, fw, marketCapHistory = [] }: Props) {
   const allFactors = useAllFactors();
-  const staleLabel = freshCurrent ? undefined : hasFreshTimestamp ? 'Stale' : 'Time unknown';
+  const staleLabel = fw?.current ? undefined : fw ? 'Stale' : 'Time unknown';
   return <div className="flex flex-col items-center">
     <MetricHistoryChart
       ca={ca}
       symbol={symbol}
       label="Fresh wallets"
-      value={fresh}
-      positive={freshCurrent && pass}
+      value={fw?.pct}
       unit="percent"
-      history={history}
+      history={fw?.history ?? []}
       secondaryHistory={marketCapHistory}
       secondaryColor="#8b929a"
       secondaryDasharray="1 6"
@@ -38,10 +33,10 @@ export function FreshWalletChart({ ca, symbol, fresh, pass, freshCurrent, hasFre
       expanded
       popupWidthScale={0.85}
       pointDetailClassName="text-lg"
-      updatedAt={updatedAt}
+      updatedAt={fw?.updatedAt}
       showRefreshStatus={allFactors}
       emptyMessage="No successful fresh-wallet history is available yet."
-      ariaLabel={`Fresh wallet metric ${freshCurrent ? pass ? 'passes' : 'does not pass' : 'stale'}`}
+      ariaLabel={fw ? `Fresh wallet metric${fw.current ? '' : ' stale'}` : 'Fresh wallet metric unavailable'}
     />
     {allFactors && staleLabel && <span className="text-[9px] font-medium text-muted">{staleLabel}</span>}
   </div>;

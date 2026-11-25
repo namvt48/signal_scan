@@ -432,6 +432,46 @@ export class MonitorStore {
     );
   }
 
+  nansenUsageBetween(start: number, end: number): number {
+    const baseline = this.db.prepare(`
+      SELECT ts, remaining FROM metric_samples
+      WHERE provider = 'Nansen' AND metric_key = 'account-balance'
+        AND ts <= ? AND remaining IS NOT NULL
+      ORDER BY ts DESC, id DESC LIMIT 1
+    `).get(start) as { ts: number; remaining: number } | undefined;
+
+    const samples = this.db.prepare(`
+      SELECT ts, remaining FROM metric_samples
+      WHERE provider = 'Nansen' AND metric_key = 'account-balance'
+        AND ts >= ? AND ts < ? AND remaining IS NOT NULL
+      ORDER BY ts ASC, id ASC
+    `).all(start, end) as Array<{ ts: number; remaining: number }>;
+
+    let consumed = 0;
+    const isBaselineFresh = baseline !== undefined && (start - baseline.ts) <= 15 * 60_000;
+    let last = isBaselineFresh ? baseline.remaining : samples[0]?.remaining;
+
+    for (const sample of samples) {
+      if (last !== undefined && sample.remaining < last) {
+        consumed += (last - sample.remaining);
+      }
+      last = sample.remaining;
+    }
+
+    if (samples.length > 0) {
+      return consumed;
+    }
+
+    const shared = this.db.prepare(`
+      SELECT COALESCE(SUM(delta), 0) AS total
+      FROM metric_samples
+      WHERE provider = 'Nansen' AND metric_key = 'shared-daily'
+        AND ts >= ? AND ts < ?
+    `).get(start, end) as { total: number };
+
+    return Math.round(shared.total ?? 0);
+  }
+
 
   notificationState(key: string): { state: string; sentAt: number | null; error: string | null } | null {
     const row = this.db.prepare(
@@ -465,6 +505,7 @@ export class MonitorStore {
     rules: TelegramAlertRules = DEFAULT_TELEGRAM_ALERT_RULES,
     fomoRules: TelegramAlertRules = rules,
     throughId?: number,
+    notifyNotBeforeMs = 0,
   ): number {
     const transaction = this.db.transaction((rows: readonly AlertMetricObservation[]) => {
       let cursor = this.alertCursor(source);
@@ -490,8 +531,11 @@ export class MonitorStore {
       for (const observation of rows) {
         if (observation.id <= cursor) continue;
         const activeRules = observation.origin === 'fomo' ? fomoRules : rules;
-        const baseline = observation.metric === 'trackerBuy' ? undefined :
-          previousValue.get(source, observation.chain, observation.ca, observation.metric) as
+        const gmgnFresh = observation.metric === 'fresh' && observation.snapshot.freshSource === 'gmgn';
+        // Keep GMGN growth independent of any Nansen values already persisted.
+        const baselineMetric = gmgnFresh ? 'fresh:gmgn' : observation.metric;
+        const baseline = (observation.metric === 'trackerBuy' || observation.metric === 'trackerSell') ? undefined :
+          previousValue.get(source, observation.chain, observation.ca, baselineMetric) as
             | { value: number; previous_value: number | null }
             | undefined;
         const current = observation.value;
@@ -519,21 +563,26 @@ export class MonitorStore {
           observation.snapshot.t100First > 0
           ? observation.snapshot.t100First
           : undefined;
-        const qualifyingBaseline = observation.metric === 'trackerBuy' || !freshAllowed
+        // Relative growth is undefined from zero; a positive FW recovery still qualifies.
+        const qualifyingBaseline = (observation.metric === 'trackerBuy' || observation.metric === 'trackerSell') || !freshAllowed
           ? undefined
           : observation.metric === 't100' && firstT100 !== undefined
             ? current > firstT100 * (1 + growthThreshold / 100) ? firstT100 : undefined
-            : [baseline?.value, baseline?.previous_value].find((candidate) =>
-              candidate !== undefined &&
-              candidate !== null &&
-              candidate > 0 &&
-              current > candidate * (1 + growthThreshold / 100));
-        const shouldAlert = marketCapAllowed && holdersAllowed && (observation.metric === 'trackerBuy'
-          ? activeRules.trackerBuyingK > 0 &&
-            observation.snapshot.trackerBuyer !== undefined &&
-            current > activeRules.trackerBuyingK * 1000
-          : qualifyingBaseline !== undefined);
-        if (shouldAlert) {
+            : [baseline?.value, baseline?.previous_value].find((candidate) => {
+              if (candidate === undefined || candidate === null) return false;
+              if (observation.metric === 'fresh' && candidate === 0) return current > 0;
+              return candidate > 0 && current > candidate * (1 + growthThreshold / 100);
+            });
+        const shouldAlert = marketCapAllowed && holdersAllowed && (
+          observation.metric === 'trackerBuy'
+            ? activeRules.trackerBuyingK > 0 &&
+              observation.snapshot.trackerBuyer !== undefined &&
+              current > activeRules.trackerBuyingK * 1000
+            : observation.metric === 'trackerSell'
+              ? false
+              : qualifyingBaseline !== undefined
+        );
+        if (shouldAlert && observation.responseAt >= notifyNotBeforeMs) {
           const snapshot = observation.snapshot;
           const alert: TelegramAlert = {
             alertId: `${source}:${observation.id}`,
@@ -547,15 +596,17 @@ export class MonitorStore {
               previous: qualifyingBaseline ?? 0,
               current,
               responseAt: observation.responseAt,
+              ...(gmgnFresh ? { freshSource: 'gmgn' } : {}),
               ...(observation.metric === 'trackerBuy' && observation.snapshot.trackerBuyer
                 ? { buyer: observation.snapshot.trackerBuyer }
                 : {}),
             },
             nansen: {
-              ...(snapshot.freshPct !== null ? { freshPct: snapshot.freshPct } : {}),
+              ...(!gmgnFresh && snapshot.freshPct !== null ? { freshPct: snapshot.freshPct } : {}),
               ...(snapshot.t100Multiple !== null ? { t100Multiple: snapshot.t100Multiple } : {}),
               ...(snapshot.lf !== null ? { lf: snapshot.lf } : {}),
             },
+            ...(holders != null ? { holders } : {}),
             ...(snapshot.trackedHoldingPct !== null ? { trackedHoldingPct: snapshot.trackedHoldingPct } : {}),
             ...(snapshot.iconUrl ? { iconUrl: snapshot.iconUrl } : {}),
             ...(snapshot.xHandle ? { xHandle: snapshot.xHandle } : {}),
@@ -564,9 +615,9 @@ export class MonitorStore {
           };
           enqueue.run(alert.alertId, JSON.stringify(alert), snapshot.capturedAt, snapshot.capturedAt);
         }
-        if (observation.metric !== 'trackerBuy') {
+        if (observation.metric !== 'trackerBuy' && observation.metric !== 'trackerSell') {
           // Advance even outside the MC range; otherwise entering range could replay old growth.
-          saveBaseline.run(source, observation.chain, observation.ca, observation.metric, current);
+          saveBaseline.run(source, observation.chain, observation.ca, baselineMetric, current);
         }
         cursor = observation.id;
       }
@@ -607,12 +658,12 @@ export class MonitorStore {
     `).run(alertId);
     return result.changes === 1;
   }
-  markTelegramAlertSuppressed(alertId: string): void {
+  markTelegramAlertSuppressed(alertId: string, reason = 'source_b_sol_suppressed'): void {
     this.db.prepare(`
       UPDATE telegram_alert_outbox
-      SET delivery_state = 'suppressed', last_error = 'source_b_sol_suppressed'
+      SET delivery_state = 'suppressed', last_error = ?
       WHERE alert_id = ? AND sent_at IS NULL AND delivery_state = 'pending'
-    `).run(alertId);
+    `).run(reason, alertId);
   }
   markTelegramAlertPartSent(alertId: string, sentParts: number, deliveryMode: 'photo' | 'text'): boolean {
     if (!Number.isSafeInteger(sentParts) || sentParts < 1) return false;

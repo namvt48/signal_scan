@@ -55,10 +55,12 @@ export class CompositeProvider implements MarketDataProvider {
     const gini: MetricPatch = giniR.status === 'fulfilled' ? giniR.value : {};
     const fresh = gini.nansenFreshPct;
     const holders = ess.holders ?? 0;
+    const gmgnFreshPct = ess.gmgnFreshPct ?? vol.gmgnFreshPct;
     const nansenHolders = gini.nansenHolders ?? 0;
     return {
       ca,
       chain,
+      ...(gmgnFreshPct !== undefined ? { gmgnFreshPct } : {}),
       ...(ess.price !== undefined ? { price: ess.price } : {}),
       holders,
       volume24h: vol.volume24h ?? 0,

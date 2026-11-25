@@ -114,9 +114,9 @@ export function formatTime(value: number | string): string {
   return date ? timeFormatter.format(date) : '—';
 }
 
-/** Date portion of an ISO timestamp, formatted in UTC+7. */
-export function fmtDate(iso: string): string {
-  const date = displayDate(iso);
+/** Date portion of a timestamp, formatted in UTC+7. */
+export function fmtDate(value: number | string): string {
+  const date = displayDate(value);
   return date ? dateFormatter.format(date) : '—';
 }
 

@@ -9,6 +9,7 @@ import { updateTokenAnalytics, updateTokenMetrics } from '../src/ingest.js';
 import { updateThresholds } from '../src/settings.js';
 import { assembleSignals, type TokenSignal } from '../src/signals.js';
 import { config } from '../src/config.js';
+import { cacheGmgnFw } from '../src/gmgn-fw.js';
 import { freshPercentageInRange } from '../../src/lib/signalMetrics.js';
 import { createTestAuth } from './auth-testkit.js';
 
@@ -23,6 +24,9 @@ before(async () => {
     updateTokenMetrics(ca, 'sol', { nansenFreshPct: fresh });
     updateTokenAnalytics(ca, 'sol', { t100Pct: 50, t100Multiple: 2 });
   }
+  cacheGmgnFw('fresh-below-gate', 'sol', Date.now(), 7);
+  cacheGmgnFw('fresh-zero', 'sol', Date.now(), 0);
+  updateTokenMetrics('fresh-unknown', 'sol', { nansenFreshPct: 25 });
   insertTrackedCa({ address: 'fresh-unknown', chain: 'sol', note: '' });
   const auth = await createTestAuth();
   viewer = await auth.bearer(auth.viewerEmail);
@@ -32,7 +36,7 @@ before(async () => {
 });
 after(() => server.close());
 
-test('normal API response preserves known below-gate Fresh for explicit inclusive ranges', async () => {
+test('dashboard FW ranges use GMGN independently of the Nansen gate and accept true zero', async () => {
   const response = await fetch(`${base}/api/signals?allFactors=0`, { headers: { authorization: viewer } });
   assert.equal(response.status, 200);
   const rows = await response.json() as TokenSignal[];
@@ -42,16 +46,16 @@ test('normal API response preserves known below-gate Fresh for explicit inclusiv
   assert.equal(row.nansen.freshCurrent, true);
   assert.equal(row.nansen.pass.t100, true);
   assert.equal(row.nansen.fresh, undefined, 'normal setup display remains gated');
-  assert.equal(freshPercentageInRange(row.nansen, '0', '10'), true);
-  assert.equal(freshPercentageInRange(row.nansen, '5', '5'), true);
-  assert.equal(freshPercentageInRange(row.nansen, '6', '10'), false);
+  assert.equal(freshPercentageInRange(row.gmgnFw, '0', '10'), true);
+  assert.equal(freshPercentageInRange(row.gmgnFw, '7', '7'), true);
+  assert.equal(freshPercentageInRange(row.gmgnFw, '0', '5'), false);
   const zero = rows.find((s) => s.ca === 'fresh-zero');
   assert.ok(zero);
-  assert.equal(freshPercentageInRange(zero.nansen, '0', '0'), true);
+  assert.equal(freshPercentageInRange(zero.gmgnFw, '0', '0'), true);
   const unknown = rows.find((s) => s.ca === 'fresh-unknown');
   assert.ok(unknown);
-  assert.equal(unknown.nansen.freshCurrent, false);
-  assert.equal(freshPercentageInRange(unknown.nansen, '0', '10'), false);
+  assert.equal(unknown.nansen.rawFresh, 25);
+  assert.equal(freshPercentageInRange(unknown.gmgnFw, '0', '100'), false);
 });
 
 test('stale, unknown-time, and future Fresh remain historical without qualifying current signals', async () => {
@@ -66,6 +70,7 @@ test('stale, unknown-time, and future Fresh remain historical without qualifying
     updateTokenAnalytics(ca, 'sol', { t100Pct: 50, t100Multiple: 2 });
   }
   getDb().prepare("UPDATE token_state SET fresh_updated_at = NULL WHERE ca = 'fresh-no-time'").run();
+  cacheGmgnFw('fresh-stale', 'sol', now - config.pollSetupMs, 42);
 
   const response = await fetch(`${base}/api/signals?allFactors=1`, { headers: { authorization: viewer } });
   assert.equal(response.status, 200);
@@ -76,9 +81,10 @@ test('stale, unknown-time, and future Fresh remain historical without qualifying
     assert.equal(row.nansen.pass.fresh, false, ca);
     assert.equal(row.nansen.score, 1, `${ca}: only T100 still passes`);
     assert.equal(row.nansen.fresh, 50, `${ca}: historical reading stays visible`);
-    assert.equal(freshPercentageInRange(row.nansen, '10', '100'), false, ca);
-    assert.equal(freshPercentageInRange(row.nansen, '', ''), true, ca);
+    assert.equal(freshPercentageInRange(row.gmgnFw, '10', '100'), false, ca);
+    assert.equal(freshPercentageInRange(row.gmgnFw, '', ''), true, ca);
   }
+  assert.equal(rows.find((row) => row.ca === 'fresh-stale')?.gmgnFw?.pct, 42);
 });
 
 test('Fresh expires exactly at its TTL and unrelated market updates cannot refresh it', () => {

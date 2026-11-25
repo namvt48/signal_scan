@@ -142,12 +142,14 @@ test('t100Mdd: no drawdown anywhere → pct 0, multiple exactly 1, peak = the gl
     { t: '2026-09-10T00:00:00Z', total: 200 },
     { t: '2026-09-11T00:00:00Z', total: 300 },
   ]);
-  assert.deepEqual(g, { pct: 0, multiple: 1, peak: 300, trough: 300, peakAt: Date.parse('2026-09-11T00:00:00Z') });
+  const at = Date.parse('2026-09-11T00:00:00Z');
+  assert.deepEqual(g, { pct: 0, multiple: 1, peak: 300, trough: 300, peakAt: at, troughAt: at });
 });
 
 test('t100Mdd: single point → pct 0, multiple 1 (hasn\'t leaked yet)', () => {
   const g = t100Mdd([{ t: '2026-09-09T00:00:00Z', total: 500 }]);
-  assert.deepEqual(g, { pct: 0, multiple: 1, peak: 500, trough: 500, peakAt: Date.parse('2026-09-09T00:00:00Z') });
+  const at = Date.parse('2026-09-09T00:00:00Z');
+  assert.deepEqual(g, { pct: 0, multiple: 1, peak: 500, trough: 500, peakAt: at, troughAt: at });
 });
 
 test('t100Mdd guards: zero rows / zero-balance rows / junk timestamps', () => {

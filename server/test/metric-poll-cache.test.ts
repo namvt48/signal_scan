@@ -24,6 +24,7 @@ import type { MarketDataProvider, MetricKind, TokenInfo } from '../src/providers
 import type { Chain } from '../src/shared/chain.js';
 import { NansenDoorError } from '../src/shared/nansen-door.js';
 import { config } from '../src/config.js';
+import { GMGN_FW_CACHE_KIND } from '../src/gmgn-fw.js';
 
 const MC_INTERVAL_MS = 30 * 60_000;
 
@@ -41,6 +42,7 @@ function tokenInfo(ca: string, chain: Chain = 'sol'): TokenInfo {
     liquidity: 100,
     supply: 1_000,
     symbol: 'TEST',
+    gmgnFreshPct: 6.33,
     nansenStats: { holders: 20, freshSupplyPct: 12.5, t100SupplyPct: 30, medianBalanceUsd: 40 },
   };
 }
@@ -58,6 +60,7 @@ function providerWithCalls(
       if (options.failMetric) throw Object.assign(new Error('upstream HTTP 429'), { status: 429 });
       if (kind === 'essential') return {
         price: 2, supply: 1_000, marketCap: 2_000, holders: 25, symbol: 'TEST',
+        gmgnFreshPct: 0,
         volume24h: 600, buyVol24h: 350, sellVol24h: 250, volume1h: 40,
       };
       if (kind === 'volume') return { volume24h: 600, buyVol24h: 350, sellVol24h: 250, volume1h: 40 };
@@ -250,12 +253,14 @@ test('MC metric sweep enforces the 30-minute floor and retains the last success 
   assert.ok((successful?.next_allowed_at ?? 0) >= (successful?.response_at ?? 0) + MC_INTERVAL_MS);
 
   if (config.mode === 'gmgn') {
+    assert.equal(assembleSignals().find((row) => row.ca === ca)?.gmgnFw?.pct, 0);
     const sharedVolume = getMetricPollCache(ca, 'sol', 'volume');
     assert.equal(sharedVolume?.response_at, successful?.response_at);
     getDb().prepare('UPDATE metric_poll_cache SET next_allowed_at = ? WHERE ca = ? AND chain = ? AND kind = ?')
       .run(Date.now() - 1, ca, 'sol', 'volume');
     await metricSweep(providerWithCalls(calls), 'volume', 1_000, [{ address: ca, chain: 'sol' }]);
     assert.equal(calls.length, 1, 'the shared GMGN endpoint was queried again before its 30-minute gate');
+    assert.equal(assembleSignals().find((row) => row.ca === ca)?.gmgnFw?.history.length, 1);
   }
 
   getDb().prepare('UPDATE metric_poll_cache SET next_allowed_at = ? WHERE ca = ? AND chain = ? AND kind IN (?, ?)')
@@ -272,6 +277,9 @@ test('MC metric sweep enforces the 30-minute floor and retains the last success 
   assert.equal(afterFailure?.response_json, successful?.response_json);
   assert.ok((afterFailure?.next_allowed_at ?? 0) > Date.now());
   const state = getDb().prepare('SELECT market_cap FROM token_state WHERE ca = ? AND chain = ?').get(ca, 'sol') as { market_cap: number } | undefined;
+  if (config.mode === 'gmgn') {
+    assert.equal(getMetricPollCache(ca, 'sol', GMGN_FW_CACHE_KIND)?.response_at, successful?.response_at);
+  }
   assert.equal(state?.market_cap, 2_000);
 });
 test('metric sweep skips a cached target that became inactive and retains its prior cache', async () => {
@@ -316,7 +324,12 @@ test('first add seeds metric caches and a fresh repeated add makes no provider c
   assert.ok(getMetricPollCache(ca, 'sol', 'essential')?.response_at);
   assert.ok(getMetricPollCache(ca, 'sol', 'volume')?.response_at);
   assert.ok(getMetricPollCache(ca, 'sol', 'gini')?.response_at);
-  assert.equal(getAlertMetricObservations(0, 10).length, 1, 'first successful Fresh response is captured once');
+  if (config.mode === 'gmgn') {
+    assert.equal(assembleSignals().find((row) => row.ca === ca)?.gmgnFw?.pct, 6.33);
+    assert.deepEqual(getAlertMetricObservations(0, 10).map(({ value, snapshot }) => [value, snapshot.freshSource]), [[6.33, 'gmgn']]);
+  } else {
+    assert.deepEqual(getAlertMetricObservations(0, 10), []);
+  }
 });
 
 test('re-add rehydrates cached metric values at source timestamps without fresh samples', async () => {

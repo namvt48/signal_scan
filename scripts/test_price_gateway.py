@@ -169,6 +169,71 @@ def main() -> int:
         "không đụng GMGN"
     )
 
+    # Expired successful quotes survive bad refreshes; cold misses retry after 60s.
+    old_time, old_sleep, old_gateway = price.time.time, price.time.sleep, config.gateway_json
+    try:
+        now = [10_000.0]
+        price.time.time = lambda: now[0]
+        price.time.sleep = lambda _seconds: None
+        price._info.clear()
+        price._info_at.clear()
+        price._info_miss.clear()
+        responses = [
+            {"pairs": [{"baseToken": {"address": "ValueCacheMint", "symbol": "VALUED"}, "priceUsd": "2.5"}]},
+        ]
+        config.gateway_json = lambda *_args, **_kwargs: responses[0]
+        assert price.token_info("ValueCacheMint") == ("VALUED", 2.5)
+        good_at = price._info_at["ValueCacheMint"]
+        now[0] += price._INFO_TTL_S + 1
+        for index, response in enumerate((
+            {"pairs": []},
+            {"pairs": [{"baseToken": {"address": "ValueCacheMint", "symbol": "VALUED"}, "priceUsd": "0"}]},
+            {"pairs": [{"baseToken": {"address": "ValueCacheMint", "symbol": "VALUED"}, "priceUsd": "invalid"}]},
+        )):
+            config.gateway_json = lambda *_args, _response=response, **_kwargs: _response
+            assert price.token_info("ValueCacheMint") == ("VALUED", 2.5)
+            assert price._info_at["ValueCacheMint"] == good_at
+            if index < 2:
+                now[0] += price._INFO_RETRY_S
+        retry_calls = []
+        config.gateway_json = lambda *args, **kwargs: retry_calls.append(args) or {"pairs": []}
+        assert price.token_info("ValueCacheMint") == ("VALUED", 2.5)
+        assert retry_calls == []
+        now[0] += price._INFO_RETRY_S - 1
+        assert price.token_info("ValueCacheMint") == ("VALUED", 2.5)
+        assert retry_calls == []
+        now[0] += 1
+        assert price.token_info("ValueCacheMint") == ("VALUED", 2.5)
+        assert len(retry_calls) == 1
+        price._info.clear()
+        price._info_at.clear()
+        price._info_miss.clear()
+        config.gateway_json = lambda *_args, **_kwargs: {
+            "pairs": [{"baseToken": {"address": "0xAbC", "symbol": "BASE"}, "priceUsd": "2.0"}]
+        }
+        assert price.token_info("0xAbC", "base") == ("BASE", 2.0)
+        assert price.token_info("0xAbC", "bsc") == ("BASE", 2.0)
+        assert "base:0xAbC" in price._info and "bsc:0xAbC" in price._info
+        price._info.clear()
+        price._info_at.clear()
+        price._info_miss.clear()
+        cold_calls = []
+        config.gateway_json = lambda *args, **kwargs: cold_calls.append(args) or {"pairs": []}
+        assert price.token_info("ColdMissing") == ("ColdMi…", 0.0)
+        now[0] += price._INFO_RETRY_S - 1
+        assert price.token_info("ColdMissing") == ("ColdMi…", 0.0)
+        assert len(cold_calls) == 1
+        now[0] += 1
+        assert price.token_info("ColdMissing") == ("ColdMi…", 0.0)
+        assert len(cold_calls) == 2
+    finally:
+        price.time.time, price.time.sleep = old_time, old_sleep
+        config.gateway_json = old_gateway
+        price._info.clear()
+        price._info_at.clear()
+        price._info_miss.clear()
+    print("OK: good quote retained across missing/zero/invalid refresh; retries at 60s; chain-isolated")
+
     # (c) không còn gap timer GMGN phía client
     for name in ("_GMGN_GAP_S", "_GMGN_BAN_S", "_gmgn_next_ok"):
         assert not hasattr(price, name), f"còn gate GMGN phía client: {name}"

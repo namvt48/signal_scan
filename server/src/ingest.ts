@@ -11,7 +11,8 @@ import type {
   WalletActivity,
   WalletTokenHolding,
 } from './providers/provider.js';
-import { appendAlertMetricObservation, clearZeroHolding, getDb, getTokenState, recordZeroHolding } from './db.js';
+import { appendAlertMetricObservation, clearZeroHolding, getDb, getTokenState, recordZeroHolding, pruneOverpricedTrackedCas } from './db.js';
+import { recordT100Evidence, type T100Evidence, type T100EvidenceStatus } from './t100-evidence.js';
 
 export interface UpsertTokenOptions {
   /** Precomputed top-100 decrease percent (undefined -> stored as NULL). */
@@ -24,8 +25,6 @@ export interface UpsertTokenOptions {
   };
 }
 
-const MARKET_CAP_HISTORY_LIMIT = 96;
-const HOLDER_HISTORY_LIMIT = 256;
 
 function recordHolderSnapshot(ca: string, chain: Chain, sampledAt: number, holderCountUpdated: boolean): void {
   const db = getDb();
@@ -40,7 +39,7 @@ function recordHolderSnapshot(ca: string, chain: Chain, sampledAt: number, holde
   const history = state.holders_history_json
     ? JSON.parse(state.holders_history_json) as { t: number; value: number }[]
     : [];
-  const next = [...history, { t: sampledAt, value: Math.round(visibleCount) }].slice(-HOLDER_HISTORY_LIMIT);
+  const next = [...history, { t: sampledAt, value: Math.round(visibleCount) }];
   db.prepare('UPDATE token_state SET holders_history_json = ? WHERE ca = ? AND chain = ?')
     .run(JSON.stringify(next), ca, chain);
 }
@@ -57,10 +56,7 @@ export function recordMarketCapSnapshot(ca: string, chain: Chain, sampledAt = Da
   const history = state.market_cap_history_json
     ? JSON.parse(state.market_cap_history_json) as { t: number; value: number }[]
     : [];
-  const last = history[history.length - 1];
-  const next = last && last.value === state.market_cap && sampledAt - last.t < 1_000
-    ? [...history.slice(0, -1), { t: sampledAt, value: state.market_cap }]
-    : [...history, { t: sampledAt, value: state.market_cap }].slice(-MARKET_CAP_HISTORY_LIMIT);
+  const next = [...history, { t: sampledAt, value: state.market_cap }];
   db.prepare('UPDATE token_state SET market_cap_history_json = ? WHERE ca = ? AND chain = ?')
     .run(JSON.stringify(next), ca, chain);
 }
@@ -83,18 +79,18 @@ export function upsertTokenInfo(info: TokenInfo, opts: UpsertTokenOptions = {}):
   getDb()
     .prepare(
       `INSERT INTO token_state
-         (ca, chain, price, holders, volume24h, buy_vol24h, sell_vol24h, vol_1h,
+         (ca, chain, price, price_updated_at, holders, volume24h, buy_vol24h, sell_vol24h, vol_1h,
           market_cap, liquidity, supply, fresh_count, fresh_rate, top10_rate, t100_pct,
           bal_peak_24h, bal_trough_24h, bal_peak_7d, bal_trough_7d, bal_peak_30d, bal_trough_30d,
           deployed_at, fetched_at, genesis_bal, symbol)
        VALUES
-         (@ca, @chain, @price, @holders, @volume24h, @buyVol24h, @sellVol24h, @volume1h,
+         (@ca, @chain, @price, @priceUpdatedAt, @holders, @volume24h, @buyVol24h, @sellVol24h, @volume1h,
           @marketCap, @liquidity, @supply, @freshCount, @freshRate, @top10Rate, @t100Pct,
           @balPeak24h, @balTrough24h, @balPeak7d, @balTrough7d, @balPeak30d, @balTrough30d,
           @deployedAt, @fetchedAt, @genesisBal, @symbol)
        ON CONFLICT(ca, chain) DO UPDATE SET
-         price = excluded.price,
-         holders = excluded.holders,
+         price = COALESCE(excluded.price, token_state.price),
+         price_updated_at = COALESCE(excluded.price_updated_at, token_state.price_updated_at),
          volume24h = excluded.volume24h,
          buy_vol24h = excluded.buy_vol24h,
          sell_vol24h = excluded.sell_vol24h,
@@ -126,7 +122,8 @@ export function upsertTokenInfo(info: TokenInfo, opts: UpsertTokenOptions = {}):
     .run({
       ca: info.ca,
       chain: info.chain,
-      price: info.price ?? null,
+      price: usablePrice(info.price) ? info.price : null,
+      priceUpdatedAt: usablePrice(info.price) ? fetchedAt : null,
       holders: info.holders,
       volume24h: info.volume24h,
       buyVol24h: info.buyVol24h,
@@ -152,6 +149,7 @@ export function upsertTokenInfo(info: TokenInfo, opts: UpsertTokenOptions = {}):
       symbol: info.symbol ?? null,
       fetchedAt,
     });
+  if (usablePrice(info.price)) pruneOverpricedTrackedCas();
   repriceStoredWalletBalances(info.ca, info.chain, info.price);
   recordMarketCapSnapshot(info.ca, info.chain, fetchedAt);
   recordHolderSnapshot(info.ca, info.chain, fetchedAt, true);
@@ -195,6 +193,17 @@ export function updateTokenMetrics(ca: string, chain: Chain, patch: MetricPatch,
   for (const [key, col, coalesce] of METRIC_WRITERS) {
     const v = patch[key];
     if (v === undefined) continue;
+    if (key === 'price') {
+      const price = typeof v === 'number' ? v : undefined;
+      const valid = usablePrice(price);
+      cols.push('price', 'price_updated_at');
+      vals.push(valid ? price : null, valid ? sampledAt : null);
+      sets.push(
+        'price = COALESCE(excluded.price, token_state.price)',
+        'price_updated_at = COALESCE(excluded.price_updated_at, token_state.price_updated_at)',
+      );
+      continue;
+    }
     cols.push(col);
     vals.push(v);
     sets.push(coalesce ? `${col} = COALESCE(excluded.${col}, token_state.${col})` : `${col} = excluded.${col}`);
@@ -214,7 +223,7 @@ export function updateTokenMetrics(ca: string, chain: Chain, patch: MetricPatch,
       const history = current?.fresh_history_json ? JSON.parse(current.fresh_history_json) as { t: number; value: number }[] : [];
       history.push({ t: sampledAt, value: next });
       cols.push('fresh_history_json', 'fresh_updated_at');
-      vals.push(JSON.stringify(history.slice(-256)), sampledAt);
+      vals.push(JSON.stringify(history), sampledAt);
       sets.push('fresh_history_json = excluded.fresh_history_json', 'fresh_updated_at = excluded.fresh_updated_at');
       sets.push('fetched_at = excluded.fetched_at');
       const placeholders = cols.map(() => '?').join(', ');
@@ -224,6 +233,7 @@ export function updateTokenMetrics(ca: string, chain: Chain, patch: MetricPatch,
       ).run(ca, chain, ...vals, sampledAt);
     });
     tx();
+    if (usablePrice(patch.price)) pruneOverpricedTrackedCas();
     repriceStoredWalletBalances(ca, chain, patch.price);
     if (patch.holders !== undefined || patch.nansenHolders !== undefined) {
       recordHolderSnapshot(ca, chain, sampledAt, patch.holders !== undefined);
@@ -239,6 +249,7 @@ export function updateTokenMetrics(ca: string, chain: Chain, patch: MetricPatch,
        ON CONFLICT(ca, chain) DO UPDATE SET ${sets.join(', ')}`,
     )
     .run(ca, chain, ...vals, sampledAt);
+  if (usablePrice(patch.price)) pruneOverpricedTrackedCas();
   repriceStoredWalletBalances(ca, chain, patch.price);
   if (patch.holders !== undefined || patch.nansenHolders !== undefined) {
     recordHolderSnapshot(ca, chain, sampledAt, patch.holders !== undefined);
@@ -279,6 +290,17 @@ export function fillTokenMetrics(ca: string, chain: Chain, patch: MetricPatch): 
   for (const [key, col] of METRIC_WRITERS) {
     const v = patch[key];
     if (v === undefined) continue;
+    if (key === 'price') {
+      const price = typeof v === 'number' ? v : undefined;
+      if (!usablePrice(price)) continue;
+      cols.push('price', 'price_updated_at');
+      vals.push(price, Date.now());
+      sets.push(
+        'price = COALESCE(token_state.price, excluded.price)',
+        'price_updated_at = COALESCE(token_state.price_updated_at, excluded.price_updated_at)',
+      );
+      continue;
+    }
     cols.push(col);
     vals.push(v);
     sets.push(`${col} = COALESCE(token_state.${col}, excluded.${col})`);
@@ -339,9 +361,10 @@ export function updateTokenAnalytics(
   chain: Chain,
   analytics: { t100Pct?: number; t100Multiple?: number; t100BalanceDrawdown?: { peak: number; trough: number }; genesisBal?: number; anchorAt?: number; bal?: { d1?: { peak: number; trough: number }; d7?: { peak: number; trough: number }; d30?: { peak: number; trough: number } } },
   observationAt?: number,
-): void {
+  evidence?: T100Evidence,
+): T100EvidenceStatus | undefined {
   const db = getDb();
-  db.transaction(() => {
+  return db.transaction(() => {
     db.prepare(
       `UPDATE token_state SET
          t100_pct = ?,
@@ -376,17 +399,23 @@ export function updateTokenAnalytics(
         ? JSON.parse(current.t100_history_json) as { t: number; value: number; peakBalance?: number; troughBalance?: number }[]
         : [];
       const drawdown = analytics.t100BalanceDrawdown;
+      const dates = evidence?.drawdown;
       const point = {
         t: observationAt,
         value: analytics.t100Multiple,
         ...(drawdown && Number.isFinite(drawdown.peak) && Number.isFinite(drawdown.trough)
           ? { peakBalance: drawdown.peak, troughBalance: drawdown.trough }
           : {}),
+        ...(dates && { peakAt: dates.peakAt, troughAt: dates.troughAt }),
       };
-      const next = [...history, point].slice(-256);
+      const next = [...history, point];
       db.prepare('UPDATE token_state SET t100_history_json = ? WHERE ca = ? AND chain = ?')
         .run(JSON.stringify(next), ca, chain);
-      appendAlertMetricObservation(db, ca, chain, 't100', analytics.t100Multiple, observationAt);
+      const status = evidence && recordT100Evidence(db, ca, chain, evidence);
+      if (status === undefined || status === 'eligible') {
+        appendAlertMetricObservation(db, ca, chain, 't100', analytics.t100Multiple, observationAt);
+      }
+      return status;
     }
   })();
 }
@@ -473,16 +502,32 @@ export function insertTrades(
   // The WHERE keeps a no-op conflict at 0 changes, so `inserted` still means
   // "newly inserted" for callers that assert idempotency.
   const ins = db.prepare(
-    `INSERT INTO wallet_trades (wallet_id, ca, ts, side, amount_usd, price, tx, source, chain)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `INSERT INTO wallet_trades (wallet_id, ca, ts, side, amount_usd, price, valuation_source, price_at, tx, source, chain)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
      ON CONFLICT(wallet_id, ca, chain, tx, side)
-     DO UPDATE SET source = 'watch'
+     DO UPDATE SET source = 'watch',
+       amount_usd = COALESCE(wallet_trades.amount_usd, excluded.amount_usd),
+       price = COALESCE(wallet_trades.price, excluded.price),
+       valuation_source = COALESCE(wallet_trades.valuation_source, excluded.valuation_source),
+       price_at = COALESCE(wallet_trades.price_at, excluded.price_at)
        WHERE wallet_trades.source = 'nansen' AND excluded.source = 'watch'`,
   );
   let inserted = 0;
   const run = db.transaction((rows: WalletActivity[]) => {
     for (const a of rows) {
-      inserted += ins.run(walletId, canonicalCa(a.ca, a.chain), a.ts, a.side, a.amountUsd, a.price, a.tx, source, a.chain).changes;
+      inserted += ins.run(
+        walletId,
+        canonicalCa(a.ca, a.chain),
+        a.ts,
+        a.side,
+        a.amountUsd,
+        a.price,
+        a.valuationSource ?? null,
+        a.priceAt ?? null,
+        a.tx,
+        source,
+        a.chain,
+      ).changes;
     }
   });
   run(activities);

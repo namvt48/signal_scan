@@ -51,9 +51,16 @@ export function t100Decrease(
  * "chua xa" signal). Timestamps arrive mixed-shape, so parse defensively and
  * sort ascending. Granularity-agnostic, so the caller need not force DAILY.
  */
-export function t100Mdd(
-  points: { t: number | string; total: number }[],
-): { pct: number; multiple: number; peak: number; trough: number; peakAt: number } | undefined {
+export interface T100Drawdown {
+  pct: number;
+  multiple: number;
+  peak: number;
+  trough: number;
+  peakAt: number;
+  troughAt: number;
+}
+
+export function t100Mdd(points: { t: number | string; total: number }[]): T100Drawdown | undefined {
   const rows = points
     .map((p) => ({ at: typeof p.t === 'number' ? p.t : Date.parse(String(p.t)), total: p.total }))
     .filter((p) => Number.isFinite(p.at) && p.total > 0)
@@ -66,6 +73,7 @@ export function t100Mdd(
   let bestPeak = peak;
   let bestPeakAt = peakAt;
   let bestTrough = peak;
+  let bestTroughAt = peakAt;
   for (const r of rows) {
     // Raise the peak BEFORE measuring, so a point that is itself a new high can
     // never be read as its own trough (dd >= 0 by construction).
@@ -81,12 +89,13 @@ export function t100Mdd(
       bestPeak = peak;
       bestPeakAt = peakAt;
       bestTrough = r.total;
+      bestTroughAt = r.at;
     }
   }
   // No drawdown anywhere: `peak` now holds the global max — return it as both ends
   // so `multiple` stays exactly 1 and the column keeps its "chua xa" meaning.
-  if (bestPct === 0) return { pct: 0, multiple: 1, peak, trough: peak, peakAt };
-  return { pct: bestPct, multiple: bestMultiple, peak: bestPeak, trough: bestTrough, peakAt: bestPeakAt };
+  if (bestPct === 0) return { pct: 0, multiple: 1, peak, trough: peak, peakAt, troughAt: peakAt };
+  return { pct: bestPct, multiple: bestMultiple, peak: bestPeak, trough: bestTrough, peakAt: bestPeakAt, troughAt: bestTroughAt };
 }
 
 /**

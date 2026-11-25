@@ -28,7 +28,7 @@ async function getSignals(query: string): Promise<TokenSignal[]> {
 /** The default (flag off) view: gate-failing value hidden, gate-dropped row absent, passer shown. */
 function assertHidden(rows: TokenSignal[]): void {
   const fail = rows.find((r) => r.ca === CA_FAIL);
-  assert.ok(fail, 'CA_FAIL clears minUsd/MC gates, so its row is listed even with the flag off');
+  assert.ok(fail, 'CA_FAIL clears minUsd=120/MC gates, so its row is listed even with the flag off');
   assert.equal(fail.nansen.fresh, undefined, 'a gate-FAILING factor value must be hidden');
   assert.equal(fail.nansen.pass.fresh, false);
   const pass = rows.find((r) => r.ca === CA_PASS);
@@ -40,11 +40,11 @@ function assertHidden(rows: TokenSignal[]): void {
 before(async () => {
   open(':memory:');
   updateThresholds(thresholdDefaults());
-  insertTrackedCa({ address: CA_FAIL, chain: 'sol', note: '', entryUsd: 60 });
-  insertTrackedCa({ address: CA_PASS, chain: 'sol', note: '', entryUsd: 60 });
-  // entryUsd 10 < minUsd default 50 → the display gate drops this row unless allFactors=1.
+  insertTrackedCa({ address: CA_FAIL, chain: 'sol', note: '', entryUsd: 120 });
+  insertTrackedCa({ address: CA_PASS, chain: 'sol', note: '', entryUsd: 120 });
+  // entryUsd 10 < minUsd 120 → the display gate drops this row unless allFactors=1.
   insertTrackedCa({ address: CA_CHEAP, chain: 'sol', note: '', entryUsd: 10 });
-  insertTrackedCa({ address: CA_ACTIVITY, chain: 'sol', note: '', entryUsd: 60 });
+  insertTrackedCa({ address: CA_ACTIVITY, chain: 'sol', note: '', entryUsd: 120 });
   const activityBaseTs = Date.now();
   for (let index = 0; index < 5; index += 1) {
     const wallet = insertWallet({

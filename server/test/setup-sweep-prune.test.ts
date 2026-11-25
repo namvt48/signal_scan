@@ -1,11 +1,5 @@
-// F2 fix regression (plan setup-fill-on-add): the setupSweep file-cache prune must
-// read the tracked-CA set FRESH at prune time. The sweep is paced across ~0.8 ×
-// POLL_SETUP_MS (~2.4h in prod), so a CA added mid-sweep (POST /api/tracked-cas →
-// kickCAs → early kick → refreshSeries → putSetupCacheEntry) writes a legitimate
-// fresh entry whose key is absent from the sweep-start snapshot — pruning against
-// that stale snapshot deletes it, voiding the wipe-resilience guarantee.
-// Test: run the real setupSweep, add a CA through the real kickCAs path while the
-// sweep is paced mid-queue, and assert the entry SURVIVES the closing prune.
+// The closing setupSweep prune must preserve fresh setup data written by an
+// early kick for a CA added while a pass is already in progress.
 // Env BEFORE the src imports (node:test = one process per file): crawl gate on,
 // POLL_SETUP_MS/NEW_CA_PRIORITY_MS shrunk so pacedFor slots are test-sized —
 // assertions are on cache/DB state, never on wall-clock.
@@ -110,7 +104,7 @@ async function awaitRow(ca: string): Promise<void> {
   }
 }
 
-test('setupSweep prune: a CA added mid-sweep keeps its fresh cache entry (stale snapshot must not prune it)', async () => {
+test('setupSweep prune preserves a fresh cache entry written by a mid-sweep add', async () => {
   open(':memory:');
   loadSetupCache(join(mkdtempSync(join(tmpdir(), 'setup-sweep-prune-')), 'nansen-cache.json'));
   const now = Date.now();
@@ -142,11 +136,9 @@ test('setupSweep prune: a CA added mid-sweep keeps its fresh cache entry (stale 
 
   await sweep; // closing prune runs here
 
-  // THE regression assertion: prune must read the tracked set fresh — NEW is
-  // tracked and its entry is seconds old, so it survives. Against the stale
-  // sweep-start snapshot the entry is deleted and this fails.
+  // The next pass must still be able to reuse the newly cached data.
   assert.ok(
     getSetupCacheEntry(NEW, CHAIN),
-    'mid-sweep add: the fresh cache entry must SURVIVE the setupSweep prune (stale snapshot deletes it)',
+    'mid-sweep add: the fresh cache entry must survive the setupSweep prune',
   );
 });

@@ -79,7 +79,7 @@ export default function TokenDetailPage({ chain, ca, onBack }: { chain: string; 
     const load = (first: boolean) => {
       getTokenDetail(chain, ca)
         .then((d) => {
-          if (alive) setDetail(d);
+          if (alive) setDetail(d ?? 'error');
         })
         .catch((e: unknown) => {
           if (alive && first) setError(e instanceof Error ? e.message : String(e));
@@ -115,15 +115,14 @@ export default function TokenDetailPage({ chain, ca, onBack }: { chain: string; 
         <CopyButton value={ca} label="Copy CA" />
       </div>
 
-      {/* 5 Nansen distribution metrics */}
       <div className="grid grid-cols-2 gap-4 lg:grid-cols-4">
         <div className={METRIC_CARD}>
           <p className="text-xs text-muted">Supply held by Top 100 Holders</p>
           <p className="mt-1 font-mono text-xl text-ink">{loading ? '…' : d?.top100SupplyPct != null ? pct(d.top100SupplyPct) : '—'}</p>
         </div>
         <div className={METRIC_CARD}>
-          <p className="text-xs text-muted">Supply held by Fresh Wallets</p>
-          <p className="mt-1 font-mono text-xl text-ink">{loading ? '…' : d?.freshSupplyPct != null ? pct(d.freshSupplyPct) : '—'}</p>
+          <p className="text-xs text-muted">Fresh wallets</p>
+          <p className="mt-1 font-mono text-xl text-ink">{loading ? '…' : d?.gmgnFreshPct != null ? pct(d.gmgnFreshPct) : '—'}</p>
         </div>
         <div className={METRIC_CARD}>
           <p className="text-xs text-muted">Amount held by Median Holder</p>
@@ -150,7 +149,7 @@ export default function TokenDetailPage({ chain, ca, onBack }: { chain: string; 
           <BalanceChartSvg points={chart.points} />
         ) : (
           <p className="py-10 text-center text-sm text-muted">
-            {chart && chart.points.length <= 1 ? 'Chưa đủ điểm dữ liệu cho chart.' : 'Đang tải chart…'}
+            {chart && chart.points.length <= 1 ? 'Chưa đủ điểm dữ liệu cho chart.' : loading ? 'Đang tải chart…' : 'Chưa có dữ liệu chart.'}
           </p>
         )}
       </div>

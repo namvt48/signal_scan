@@ -105,6 +105,33 @@ test('POST /api/wallet-watch/trades: unpriced buy still lands (amountUsd/price o
   assert.equal(getAlertMetricObservations(0, 10).some((row) => row.responseAt === body.ts), false);
 });
 
+test('historical OHLCV estimates are not reused as exact live-trade cache prices', async () => {
+  const estimatedTs = RECENT_TRADE_TS - 60_000;
+  const estimatedCa = 'watchCa-estimated-cache-002';
+  insertTrades(walletId, [{
+    tx: 'estimated-historical-trade',
+    ts: estimatedTs,
+    side: 'buy',
+    ca: estimatedCa,
+    chain: 'sol',
+    amountUsd: 50,
+    price: 0.01,
+  }], 'watch');
+  getDb().prepare('UPDATE wallet_trades SET valuation_source = ?, price_at = ? WHERE tx = ?')
+    .run('estimated', estimatedTs - 60_000, 'estimated-historical-trade');
+
+  const body = trade({ ca: estimatedCa, tx: 'sig-no-estimated-fallback', ts: RECENT_TRADE_TS, tokenAmount: 1_000 });
+  delete body.amountUsd;
+  delete body.price;
+  const result = await post(body);
+  assert.equal(result.status, 200);
+  const row = getDb().prepare('SELECT amount_usd, price, valuation_source, price_at FROM wallet_trades WHERE tx = ?')
+    .get('sig-no-estimated-fallback') as {
+      amount_usd: number | null; price: number | null; valuation_source: string | null; price_at: number | null;
+    };
+  assert.deepEqual(row, { amount_usd: null, price: null, valuation_source: null, price_at: null });
+});
+
 test('POST /api/wallet-watch/trades: 404 for an address that is not a tracked wallet', async () => {
   const res = await post(trade({ wallet: 'not-a-tracked-wallet' }));
   assert.equal(res.status, 404);
@@ -144,7 +171,9 @@ test('POST /api/wallet-watch/trades: side=sell lands as a trade row, side=transf
   assert.equal(xfer.json.inserted, 0);
   assert.equal(sourceOf('sig-watch-xfer'), undefined);
   const observations = getAlertMetricObservations(0, 10);
-  assert.equal(observations.some((event) => event.responseAt === 1_758_000_003_000), false);
+  const sellObs = observations.find((event) => event.responseAt === 1_758_000_003_000);
+  assert.ok(sellObs);
+  assert.equal(sellObs?.metric, 'trackerSell');
   assert.equal(observations.some((event) => event.responseAt === 1_758_000_004_000), false);
 });
 
@@ -265,4 +294,44 @@ test('a transfer refreshes active-CA balance without creating a BUY or admitting
   assert.equal(balance.token_amount, 7);
   assert.equal(reads, 1);
   assert.equal(tradeRowOf('transfer-only'), undefined);
+});
+test('unpriced wallet trade uses the latest token-state price cached before the event', async () => {
+  const ca = 'watchCa-cached-trade-price';
+  const ts = Date.now() - 10_000;
+  insertTrackedCa({ address: ca, chain: 'sol', note: 'manual' });
+  getDb().prepare('INSERT INTO token_state(ca, chain, price, fetched_at, price_updated_at) VALUES (?, ?, ?, ?, ?)')
+    .run(ca, 'sol', 0.25, ts - 1_000, ts - 1_000);
+
+  const response = await post(trade({
+    ca, tx: 'sig-watch-cached-price', side: 'sell', ts,
+    tokenAmount: 800,
+    amountUsd: undefined,
+    price: undefined,
+  }));
+  assert.equal(response.status, 200);
+  const row = getDb().prepare('SELECT amount_usd, price FROM wallet_trades WHERE tx = ?')
+    .get('sig-watch-cached-price') as { amount_usd: number | null; price: number | null };
+  assert.equal(row.amount_usd, 200);
+  assert.equal(row.price, 0.25);
+});
+
+test('unpriced wallet trade remains NULL instead of persisting a fake zero', async () => {
+  const response = await post(trade({
+    ca: 'watchCa-no-cached-price', tx: 'sig-watch-no-cached-price', side: 'sell',
+    tokenAmount: 800, amountUsd: undefined, price: undefined,
+  }));
+  assert.equal(response.status, 200);
+  const row = getDb().prepare('SELECT amount_usd, price FROM wallet_trades WHERE tx = ?')
+    .get('sig-watch-no-cached-price') as { amount_usd: number | null; price: number | null };
+  assert.equal(row.amount_usd, null);
+  assert.equal(row.price, null);
+  const legacyZero = await post(trade({
+    ca: 'watchCa-legacy-zero', tx: 'sig-watch-legacy-zero', side: 'sell',
+    amountUsd: 0, price: 0,
+  }));
+  assert.equal(legacyZero.status, 200);
+  const legacyRow = getDb().prepare('SELECT amount_usd, price FROM wallet_trades WHERE tx = ?')
+    .get('sig-watch-legacy-zero') as { amount_usd: number | null; price: number | null };
+  assert.equal(legacyRow.amount_usd, null);
+  assert.equal(legacyRow.price, null);
 });

@@ -1,4 +1,4 @@
-import { EVM_CHAINS, CHAINS, type Chain, type FomoUser, type NansenThresholds, type PeriodicScanSettings, type Settings, type SettingsPatch, type TelegramAlertRules, type Tier, type TokenSignal, type Wallet, type WalletScope } from '../types';
+import { EVM_CHAINS, CHAINS, type CaSearchResult, type Chain, type FomoUser, type NansenThresholds, type PeriodicScanSettings, type Settings, type SettingsPatch, type TelegramAlertRules, type Tier, type TokenDescription, type TokenSignal, type Wallet, type WalletScope } from '../types';
 import { SHOW_FOMO } from '../config';
 import { restDataStore } from './restDataStore';
 import { byHandle, byName } from './sort';
@@ -54,6 +54,34 @@ export interface SignalPage {
   rows: TokenSignal[];
   total: number;
   stats: SignalPageStats;
+  version?: string;
+}
+
+export const SIGNAL_PAGE_SIZE = 60;
+
+export interface SignalSelection extends SignalPage {
+  head: TokenSignal[];
+  next: TokenSignal[];
+}
+
+export interface SignalSelectionQuery {
+  view: SignalView;
+  allFactors: boolean;
+  keys: string[];
+  offset: number;
+  append: number;
+}
+
+export interface InitialSignalPage {
+  allFactors: boolean;
+  controller: AbortController;
+  request: Promise<SignalPage>;
+}
+
+/** A bounded dashboard slice containing the selected CA and its global position. */
+export interface DashboardCaPage extends SignalPage {
+  offset: number;
+  targetIndex: number;
 }
 
 /** Which table is asking: 'rated' always requests the tiered view server-side. */
@@ -74,7 +102,12 @@ export interface DataStore {
   updateFomoUser(id: string, patch: Partial<Omit<FomoUser, 'id'>>): Promise<FomoUser>;
   deleteFomoUser(id: string): Promise<void>;
   importFomoUsers(rows: FomoImportRow[]): Promise<ImportResult>;
-  listSignalsPage(view: SignalView, allFactors: boolean, offset: number, limit: number, signal?: AbortSignal): Promise<SignalPage>;
+  searchTrackedCas(query: string, signal?: AbortSignal): Promise<CaSearchResult[]>;
+  getCaDashboardSignal(ca: string, chain: Chain, signal?: AbortSignal): Promise<TokenSignal | null>;
+  getDashboardCaPage(ca: string, chain: Chain, limit: number, signal?: AbortSignal): Promise<DashboardCaPage | null>;
+  listSignalsPage(view: SignalView, allFactors: boolean, offset: number, limit: number | 'all', signal?: AbortSignal): Promise<SignalPage>;
+  getSignalVersion(allFactors: boolean, signal: AbortSignal): Promise<string | undefined>;
+  selectSignals(query: SignalSelectionQuery, signal: AbortSignal): Promise<SignalSelection>;
   listSignals(allFactors?: boolean, signal?: AbortSignal): Promise<TokenSignal[]>;
   getSettings(): Promise<Settings>;
   updateSettings(patch: SettingsPatch): Promise<Settings>;
@@ -86,6 +119,7 @@ export interface DataStore {
   updatePeriodicScanSettings(settings: PeriodicScanSettings): Promise<PeriodicScanSettings>;
   setTier(ca: string, chain: Chain, tier: Tier | null): Promise<void>;
   setNote(ca: string, chain: Chain, note: string): Promise<void>;
+  getTokenDescription(ca: string, chain: Chain): Promise<TokenDescription | null>;
 }
 
 // ---------------------------------------------------------------------------
@@ -365,6 +399,7 @@ const SEED_RAW: Omit<TokenSignal, 'trackedActivityAt' | 'fomoUsers'>[] = [
     id: 'sig-1',
     ca: '0x9aF2cB47dE81a3F6b5C04d9E17f2A83b6C5d1E7c2',
     chain: 'sol',
+    symbol: 'NOVA',
     trackedWallets: [
       { name: 'CT01', tags: ['sniper', 'fresh-wallet', 'Unicon'], inflow: 52000, buys: 4, sells: 1, balUsd: 18500, lastTs: SEED_TS - 1_800_000 },
       { name: 'CT02', inflow: 6000, buys: 1, sells: 0, balUsd: 2800, lastTs: SEED_TS - 3_600_000 },
@@ -383,6 +418,7 @@ const SEED_RAW: Omit<TokenSignal, 'trackedActivityAt' | 'fomoUsers'>[] = [
     id: 'sig-2',
     ca: '7KpQm2VxRn9dJfLsB4tGcA8wEuYhZ3NkXvT6DgMyHqU',
     chain: 'sol',
+    symbol: 'SOLACE',
     trackedWallets: [
       { name: 'CT03', inflow: 98000, buys: 5, sells: 1, balUsd: 41000, lastTs: SEED_TS - 10_800_000 },
       { name: 'CT06', inflow: 47000, buys: 3, sells: 0, lastTs: SEED_TS - 21_600_000 },
@@ -490,6 +526,21 @@ const SEED_RAW: Omit<TokenSignal, 'trackedActivityAt' | 'fomoUsers'>[] = [
 // Mock mirror of the server payload: descending activity timestamps keep the seed order
 // above identical under the default newest-activity-first sort.
 const SEED_SIGNALS: TokenSignal[] = SEED_RAW.map((s, i) => ({ ...s, fomoUsers: [], trackedActivityAt: SEED_TS - i * 600_000 }));
+
+const SEED_TOKEN_DESCRIPTIONS: ReadonlyMap<string, TokenDescription> = new Map([
+  ['sol:0x9aF2cB47dE81a3F6b5C04d9E17f2A83b6C5d1E7c2', {
+    chain: 'sol',
+    ca: '0x9aF2cB47dE81a3F6b5C04d9E17f2A83b6C5d1E7c2',
+    summary: 'Community-launched token focused on creator rewards and on-chain membership.',
+    details: 'NOVA is a community-led token built around creator rewards and lightweight on-chain membership.\n\nThe project routes a share of protocol activity back to participating creators. The current launch is early, so liquidity depth and distribution remain important risks to monitor.\n\nThis is sample description data for the local dashboard preview.',
+  }],
+  ['sol:7KpQm2VxRn9dJfLsB4tGcA8wEuYhZ3NkXvT6DgMyHqU', {
+    chain: 'sol',
+    ca: '7KpQm2VxRn9dJfLsB4tGcA8wEuYhZ3NkXvT6DgMyHqU',
+    summary: 'A Solana liquidity protocol with a long sample summary to show the table’s truncation behavior.',
+    details: 'SOLACE coordinates liquidity incentives across Solana pools.\n\nThe protocol description is intentionally multi-paragraph in the mock dataset so the hover card can be reviewed for line wrapping, whitespace preservation, and scrolling.',
+  }],
+]);
 
 // --- Implementation ----------------------------------------------------------
 
@@ -611,7 +662,7 @@ export const localDataStore: DataStore = {
 
   // Local dev has ~40 seed rows; reuse the same page math as the server so the
   // UI behaves identically without VITE_API_BASE.
-  async listSignalsPage(view: SignalView, allFactors: boolean, offset: number, limit: number): Promise<SignalPage> {
+  async listSignalsPage(view: SignalView, allFactors: boolean, offset: number, limit: number | 'all'): Promise<SignalPage> {
     const rows = await this.listSignals(allFactors ? true : false);
     const passing = rows.filter((s) => s.nansen.score >= 1 || s.tier !== null);
     const rated = rows.filter((s) => s.tier !== null && s.tier !== 'P');
@@ -624,16 +675,66 @@ export const localDataStore: DataStore = {
     const solWalletCount = read<Wallet>(WALLET_KEY, SEED_WALLETS)
       .filter(({ chain, address }) => chain === 'sol' && address && !address.startsWith('0x')).length;
     return {
-      rows: viewRows.slice(offset, offset + limit),
+      rows: viewRows.slice(offset, limit === 'all' ? undefined : offset + limit),
       total: viewRows.length,
       stats: { tracked: rows.length, active: passing.length, watch: rows.length - passing.length, volume24h: viewRows.reduce((sum, s) => sum + s.volume24h, 0), solWalletCount, tiers },
     };
+  },
+  async getSignalVersion() {
+    // Seed mode has no background writer; keep updating from local storage.
+    return undefined;
+  },
+  async selectSignals({ view, allFactors, keys, offset, append }, signal) {
+    signal.throwIfAborted();
+    const page = await this.listSignalsPage(view, allFactors, 0, Number.MAX_SAFE_INTEGER);
+    signal.throwIfAborted();
+    const index = new Map(page.rows.map((row) => [`${row.chain}:${row.ca}`, row]));
+    const seen = new Set(keys);
+    const rows = keys.flatMap((key) => index.get(key) ?? []);
+    const head = offset === 0
+      ? page.rows.slice(0, SIGNAL_PAGE_SIZE).filter((row) => !seen.has(`${row.chain}:${row.ca}`))
+      : [];
+    for (const row of head) seen.add(`${row.chain}:${row.ca}`);
+    const next = append > 0 ? page.rows.slice(offset).filter((row) => !seen.has(`${row.chain}:${row.ca}`)).slice(0, append) : [];
+    return { ...page, rows, head, next };
   },
   async listSignals(allFactors?: boolean): Promise<TokenSignal[]> {
     const tiers = readTiers();
     const notes = readNotes();
     void allFactors; // seed rows carry no server-side gates; param exists for contract parity
     return SEED_SIGNALS.map((s) => ({ ...s, note: notes[`${s.chain}:${s.ca}`] ?? '', tier: tiers[`${s.chain}:${s.ca}`] ?? s.tier ?? null }));
+  },
+  async searchTrackedCas(query: string, signal?: AbortSignal): Promise<CaSearchResult[]> {
+    if (signal?.aborted) throw new DOMException('The operation was aborted.', 'AbortError');
+    const needle = query.trim().replace(/^\$/, '').toLowerCase();
+    if (!needle) return [];
+    const rows = await this.listSignals();
+    return rows
+      .filter((row) => row.ca.toLowerCase().includes(needle) || row.symbol?.toLowerCase().includes(needle))
+      .sort((a, b) => Number(b.symbol?.toLowerCase() === needle) - Number(a.symbol?.toLowerCase() === needle))
+      .slice(0, 50)
+      .map((row) => ({
+        id: row.id, address: row.ca, chain: row.chain, symbol: row.symbol ?? null,
+        iconUrl: `/api/token-avatar/${row.chain}/${encodeURIComponent(row.ca)}`, status: 'active',
+      }));
+  },
+  async getCaDashboardSignal(ca: string, chain: Chain, signal?: AbortSignal): Promise<TokenSignal | null> {
+    if (signal?.aborted) throw new DOMException('The operation was aborted.', 'AbortError');
+    const rows = await localDataStore.listSignals(true);
+    if (signal?.aborted) throw new DOMException('The operation was aborted.', 'AbortError');
+    return rows.find((row) => row.ca === ca && row.chain === chain) ?? null;
+  },
+  async getDashboardCaPage(ca: string, chain: Chain, limit: number, signal?: AbortSignal): Promise<DashboardCaPage | null> {
+    if (signal?.aborted) throw new DOMException('The operation was aborted.', 'AbortError');
+    const all = await localDataStore.listSignalsPage('dashboard', true, 0, Number.MAX_SAFE_INTEGER);
+    if (signal?.aborted) throw new DOMException('The operation was aborted.', 'AbortError');
+    const targetIndex = all.rows.findIndex((row) => row.ca === ca && row.chain === chain);
+    if (targetIndex < 0) return null;
+    const maxOffset = Math.max(0, all.total - limit);
+    const offset = Math.max(0, Math.min(targetIndex - Math.floor(limit / 2), maxOffset));
+    const page = await localDataStore.listSignalsPage('dashboard', true, offset, limit);
+    if (signal?.aborted) throw new DOMException('The operation was aborted.', 'AbortError');
+    return { ...page, offset, targetIndex };
   },
 
 
@@ -734,6 +835,9 @@ export const localDataStore: DataStore = {
     const key = `${chain}:${ca}`;
     const notes = readNotes();
     localStorage.setItem(NOTE_KEY, JSON.stringify({ ...notes, [key]: note }));
+  },
+  async getTokenDescription(ca: string, chain: Chain): Promise<TokenDescription | null> {
+    return SEED_TOKEN_DESCRIPTIONS.get(`${chain}:${ca}`) ?? null;
   },
 };
 

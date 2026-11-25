@@ -48,6 +48,7 @@ import {
 } from './nansen.js';
 import { GatewayCache, type CacheStats, type Preflight } from './cache.js';
 import { CreditAccountant, type CreditSnapshot, type NansenEfficiencySnapshot } from './credit.js';
+import { NansenAccountPoller } from './nansen-account.js';
 import { CHAINS, EVM_ADDRESS, canonicalCa, isSolanaAddress, type Chain } from '../shared/chain.js';
 import { acknowledgeMarketAlertDelivery, replaceMarketSubscriptions, type CaTarget, type MarketAlertCaller } from '../db.js';
 
@@ -110,8 +111,12 @@ export interface GatewayAppDeps {
    * accountant also wraps the credit upstream to charge the REAL per-call cost.
    */
   credits?: CreditAccountant;
+  /** Read-only actual Nansen account balance; defaults to a gateway-key poller. */
+  nansenAccount?: Pick<NansenAccountPoller, 'snapshot'>;
   /** Immediate poll hook for newly subscribed shared tokens. */
   onMarketTargetsAdded?: (targets: readonly CaTarget[]) => void;
+  /** Request the ordinary due refresh for a single active token. */
+  onT100Refresh?: (ca: string, chain: Chain) => Promise<void>;
 }
 
 /** The raw-payload proxy route (todo 3). Provider routes (7/8/9) reuse the
@@ -255,6 +260,22 @@ export function createGatewayApp(deps: GatewayAppDeps = {}): Express {
     });
   };
 
+  const onT100Refresh = deps.onT100Refresh;
+  if (onT100Refresh) app.post('/v1/market/t100/refresh', parseJson, (req, res, next) => {
+    if (req.caller !== 'a') {
+      send(res, denial(403, 'market_t100_refresh_forbidden'));
+      return;
+    }
+    const { ca, chain } = (req.body ?? {}) as { ca?: unknown; chain?: unknown };
+    if (typeof ca !== 'string' || typeof chain !== 'string' || !CHAINS.includes(chain as Chain) ||
+        !(chain === 'sol' ? isSolanaAddress(ca) : EVM_ADDRESS.test(ca))) {
+      send(res, denial(400, 'bad_request'));
+      return;
+    }
+    void onT100Refresh(canonicalCa(ca, chain as Chain), chain as Chain)
+      .then(() => { res.sendStatus(204); }, next);
+  });
+
   app.post('/v1/market/subscriptions', parseJson, (req: Request, res: Response) => {
     const caller = req.caller;
     if (caller !== 'a' && caller !== 'b') {
@@ -332,14 +353,23 @@ export function createGatewayApp(deps: GatewayAppDeps = {}): Express {
       ? createGmgnKeyPool()
       : undefined);
   const gmgnUpstream = deps.gmgnUpstream ?? gmgnTokenInfoUpstream();
-  app.get('/monitor/metrics', (req, res) => {
+  const nansenAccount = deps.nansenAccount ?? new NansenAccountPoller(config.nansenApiKey);
+  app.get('/monitor/metrics', (req, res, next) => {
     const authorization = req.header('authorization') ?? '';
     const token = authorization.startsWith('Bearer ') ? authorization.slice(7) : '';
     if (!matchServiceToken(token, deps.monitorToken ?? config.monitorApiToken)) {
       res.status(401).json({ error: 'unauthorized' });
       return;
     }
-    res.json({ ok: true, credits: credits.snapshot(), gmgnKeys: gmgnPool?.stats() ?? [] });
+    void nansenAccount.snapshot().then(
+      (account) => res.json({
+        ok: true,
+        credits: credits.snapshot(),
+        gmgnKeys: gmgnPool?.stats() ?? [],
+        nansenAccount: account,
+      }),
+      next,
+    );
   });
   app.post(GMGN_TOKEN_INFO_PATH, parseJson, (req: Request, res: Response, next: NextFunction) => {
     const caller = req.caller;

@@ -9,8 +9,8 @@ import { assembleSignals } from '../src/signals.js';
 
 before(() => {
   open(':memory:');
-  insertTrackedCa({ address: 'caNoHandle', chain: 'sol', note: '', entryUsd: 100 });
-  insertTrackedCa({ address: 'caHandle', chain: 'sol', note: '', entryUsd: 100 });
+  insertTrackedCa({ address: 'caNoHandle', chain: 'sol', note: '', entryUsd: 120 });
+  insertTrackedCa({ address: 'caHandle', chain: 'sol', note: '', entryUsd: 120 });
   updateTokenMetrics('caHandle', 'sol', { xHandle: 'bonk_inu' });
 });
 

@@ -107,8 +107,11 @@ test('age 24h..8d: still ONE call — the old ≥8d daily-forcing extra is gone'
   assert.ok(st);
   assert.equal(st.t100_multiple, 2.5, 'peak 1000 → trough 400 from the primary rows');
   assert.equal(st.anchor_at, deployedAt);
-  const history = JSON.parse(st.t100_history_json ?? '[]') as { peakBalance?: number; troughBalance?: number }[];
-  assert.deepEqual(history.map(({ peakBalance, troughBalance }) => [peakBalance, troughBalance]), [[1000, 400]]);
+  const [{ t, ...point }] = JSON.parse(st.t100_history_json ?? '[]');
+  assert.ok(t > deployedAt + 2.5 * DAY, 'observation time is distinct from both drawdown buckets');
+  assert.deepEqual(point, {
+    value: 2.5, peakBalance: 1000, troughBalance: 400, peakAt: deployedAt, troughAt: deployedAt + 2.5 * DAY,
+  });
 });
 
 test('age ≥30d: the window still spans the whole life, not just the first month', async () => {

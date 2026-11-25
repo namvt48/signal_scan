@@ -24,12 +24,15 @@ function finite(value: unknown): value is number {
 function parseItem(raw: unknown): PeriodicScanItem | null {
   const value = record(raw);
   const nansen = record(value?.nansen);
+  const trackedHolding = value?.trackedHolding === null
+    ? null
+    : finite(value?.trackedHolding) ? value.trackedHolding : undefined;
   if (value === null || nansen === null || typeof value.ca !== 'string' || value.ca === '' ||
       typeof value.chain !== 'string' || !(CHAINS as readonly string[]).includes(value.chain) ||
       typeof nansen.freshCurrent !== 'boolean' ||
       (nansen.freshUpdatedAt !== undefined &&
         (!finite(nansen.freshUpdatedAt) || !Number.isSafeInteger(nansen.freshUpdatedAt) || nansen.freshUpdatedAt < 0)) ||
-      !finite(value.volume24h) || !finite(value.trackedHolding)) return null;
+      !finite(value.volume24h) || trackedHolding === undefined) return null;
   const rawT100 = record(nansen.t100);
   const t100 = rawT100 !== null && finite(rawT100.multiple) ? { multiple: rawT100.multiple } : undefined;
   return {
@@ -48,7 +51,7 @@ function parseItem(raw: unknown): PeriodicScanItem | null {
       ...(finite(nansen.rawFresh) ? { rawFresh: nansen.rawFresh } : {}),
     },
     volume24h: value.volume24h,
-    trackedHolding: value.trackedHolding,
+    trackedHolding,
   };
 }
 

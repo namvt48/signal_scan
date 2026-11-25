@@ -3,7 +3,8 @@ import { once } from 'node:events';
 import { test } from 'node:test';
 import { createApp } from '../src/api.js';
 import { config } from '../src/config.js';
-import { getDb, getAlertMetricObservations, insertFomoTrade, insertFomoUser, insertTrackedCa, insertWallet, open, saveMetricPollResponse } from '../src/db.js';
+import { appendAlertMetricObservation, getDb, getAlertMetricObservations, insertFomoTrade, insertFomoUser, insertTrackedCa, insertWallet, open } from '../src/db.js';
+import { cacheGmgnFw } from '../src/gmgn-fw.js';
 import { readMonitorConfig } from '../src/monitor/config.js';
 import { MonitorAlerts } from '../src/monitor/alerts.js';
 import { MonitorStore } from '../src/monitor/store.js';
@@ -124,8 +125,8 @@ test('FOMO Telegram rules are persisted independently from instance A rules', as
 
 test('alert feed is monitor-authenticated, ordered, paginated, and ack is bounded', async () => {
   await withApi(async (baseUrl) => {
-    saveMetricPollResponse('feed-ca-1', 'sol', 'gini', 100, 200, { nansenFreshPct: 35 });
-    saveMetricPollResponse('feed-ca-2', 'base', 'gini', 101, 201, { nansenFreshPct: 40 });
+    cacheGmgnFw('feed-ca-1', 'sol', 100, 35);
+    cacheGmgnFw('feed-ca-2', 'base', 101, 40);
     const rows = getAlertMetricObservations(0, 10);
     const [first, second] = rows;
     assert.ok(first && second);
@@ -228,8 +229,9 @@ test('alert feed enriches A and B observations with dashboard token and tracked-
           ts: tradeTs,
         });
       });
-      saveMetricPollResponse(ca, chain, 'gini', 100, 200, { nansenFreshPct: 20 });
-      saveMetricPollResponse(ca, chain, 'gini', 101, 201, { nansenFreshPct: 27 });
+      appendAlertMetricObservation(getDb(), ca, chain, 'fresh', 0, 99);
+      cacheGmgnFw(ca, chain, 100, 20);
+      cacheGmgnFw(ca, chain, 101, 27);
 
       const headers = { Authorization: 'Bearer monitor-feed-secret' };
       const getPage = async () => {
@@ -304,6 +306,8 @@ test('alert feed enriches A and B observations with dashboard token and tracked-
       assert.match(String(telegramRequests.find(({ payload }) =>
         typeof payload.caption === 'string' && payload.caption.includes('Tracked in: 4'))?.payload.photo), /^\[image\/jpeg:/);
       assert.match(aCaption as string, /Tracked by: Tracked Whale, Wallet Four, Wallet Three, Wallet Two/);
+      assert.match(aCaption as string, /Fresh wallet growth \(GMGN\): \+35% \(20% → 27%\)/);
+      assert.doesNotMatch(aCaption as string, /Nansen:[^\n]*Fresh/);
       assert.doesNotMatch(aCaption as string, /FOMO users:/);
       assert.match(aCaption as string, /Twitter: <a href="https:\/\/x\.com\/hyped_account">/);
       assert.match(aCaption as string, /CA search on X/);

@@ -18,7 +18,7 @@ export interface PeriodicScanItem {
     rawFresh?: number;
   };
   volume24h: number;
-  trackedHolding: number;
+  trackedHolding: number | null;
 }
 
 

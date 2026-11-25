@@ -1,18 +1,34 @@
+import { randomUUID } from 'node:crypto';
+import { apiLog, getRequestId } from './http-observability.js';
 import { Worker } from 'node:worker_threads';
 import type { PublicFomoToken, PublicToken } from './public-api-contract.js';
 
-export interface PublicExportSnapshot {
+export interface PublicExportSnapshotData {
   generatedAt: number;
   tokens: PublicToken[];
   fomoTokens: PublicFomoToken[];
+}
+
+export interface PublicExportSnapshot extends PublicExportSnapshotData {
   findToken(chain: string, ca: string): PublicToken | undefined;
   findFomoToken(chain: string, ca: string): PublicFomoToken | undefined;
 }
 
-interface WorkerSnapshot { generatedAt: number; tokens: PublicToken[]; fomoTokens: PublicFomoToken[] }
+export function createPublicExportSnapshot(data: PublicExportSnapshotData): PublicExportSnapshot {
+  const tokensByKey = new Map(data.tokens.map((token) => [`${token.chain}:${token.ca}`, token]));
+  const fomoByKey = new Map(data.fomoTokens.map((token) => [`${token.chain}:${token.ca}`, token]));
+  return {
+    ...data,
+    findToken: (chain, ca) => tokensByKey.get(`${chain}:${ca}`),
+    findFomoToken: (chain, ca) => fomoByKey.get(`${chain}:${ca}`),
+  };
+}
 
+type WorkerSnapshot = PublicExportSnapshotData;
 export class PublicExportSnapshotManager {
-  private current: { snapshot: WorkerSnapshot; tokensByKey: Map<string, PublicToken>; fomoByKey: Map<string, PublicFomoToken> } | null = null;
+
+  private current: { snapshot: WorkerSnapshot; view: PublicExportSnapshot } | null = null;
+  private refreshBuildId: string | null = null;
   private refreshFlight: Promise<void> | null = null;
   private worker: Worker | null = null;
   private timer: NodeJS.Timeout | null = null;
@@ -40,14 +56,39 @@ export class PublicExportSnapshotManager {
   async get(): Promise<PublicExportSnapshot> {
     if (this.stopped) throw new Error('snapshot manager stopped');
     this.start();
-    if (!this.isReady()) await this.refresh();
+    if (!this.isReady()) {
+      const waitStartedAt = performance.now();
+      const refresh = this.refresh();
+      const buildId = this.refreshBuildId ?? 'unknown';
+      try {
+        await refresh;
+        apiLog.info('[public-export] snapshot_wait_complete', {
+          buildId,
+          requestId: getRequestId() ?? 'background',
+          waitDurationMs: Math.round(performance.now() - waitStartedAt),
+          snapshotAgeMs: this.current ? Math.max(0, this.now() - this.current.snapshot.generatedAt) : null,
+        });
+      } catch {
+        apiLog.warn('[public-export] snapshot_wait_failed', {
+          buildId,
+          requestId: getRequestId() ?? 'background',
+          waitDurationMs: Math.round(performance.now() - waitStartedAt),
+          snapshotAgeMs: this.current ? Math.max(0, this.now() - this.current.snapshot.generatedAt) : null,
+          failure: 'refresh_unavailable',
+        });
+        throw new Error('snapshot unavailable');
+      }
+    }
     const cached = this.current;
     if (!cached || !this.isReady()) throw new Error('snapshot unavailable');
-    return {
-      ...cached.snapshot,
-      findToken: (chain, ca) => cached.tokensByKey.get(`${chain}:${ca}`),
-      findFomoToken: (chain, ca) => cached.fomoByKey.get(`${chain}:${ca}`),
-    };
+    return cached.view;
+  }
+
+  async getData(): Promise<PublicExportSnapshotData> {
+    await this.get();
+    const current = this.current;
+    if (!current || !this.isReady()) throw new Error('snapshot unavailable');
+    return current.snapshot;
   }
 
   isReady(): boolean {
@@ -57,16 +98,15 @@ export class PublicExportSnapshotManager {
   refresh(): Promise<void> {
     if (this.stopped) return Promise.reject(new Error('snapshot manager stopped'));
     if (this.refreshFlight) return this.refreshFlight;
-    const promise = this.loadSnapshot();
-    this.refreshFlight = promise.catch((error: unknown) => {
-      console.warn('[public-export] snapshot refresh failed', error instanceof Error ? error.name : 'unknown');
-      throw error;
-    }).finally(() => { this.refreshFlight = null; });
+    this.refreshBuildId = randomUUID();
+    const promise = this.loadSnapshot(this.refreshBuildId);
+    this.refreshFlight = promise.finally(() => { this.refreshFlight = null; });
     return this.refreshFlight;
   }
 
-  private loadSnapshot(): Promise<void> {
+  private loadSnapshot(buildId: string): Promise<void> {
     return new Promise((resolve, reject) => {
+      const startedAt = performance.now();
       const worker = new Worker(this.workerUrl, { resourceLimits: { maxOldGenerationSizeMb: 384 } });
       this.worker = worker;
       let settled = false;
@@ -74,6 +114,23 @@ export class PublicExportSnapshotManager {
         if (settled) return;
         settled = true;
         clearTimeout(timer);
+        if (error) {
+          const errorKind = error.message === 'snapshot refresh timed out'
+            ? 'timeout'
+            : error.message === 'snapshot refresh returned invalid or expired data'
+              ? 'invalid_or_expired'
+              : error.message.startsWith('snapshot worker exited before delivery')
+                ? 'worker_exit'
+                : 'worker_error';
+          apiLog.warn('[public-export] snapshot_refresh_failed', {
+            buildId,
+            requestId: getRequestId() ?? 'background',
+            durationMs: Math.round(performance.now() - startedAt),
+            snapshotAgeMs: this.current ? Math.max(0, this.now() - this.current.snapshot.generatedAt) : null,
+            errorKind,
+            errorName: error.name,
+          });
+        }
         void worker.terminate().then(() => {
           if (this.worker === worker) this.worker = null;
           if (error) reject(error); else resolve();
@@ -86,11 +143,15 @@ export class PublicExportSnapshotManager {
           finish(new Error('snapshot refresh returned invalid or expired data'));
           return;
         }
-        this.current = {
-          snapshot: value,
-          tokensByKey: new Map(value.tokens.map((item) => [`${item.chain}:${item.ca}`, item])),
-          fomoByKey: new Map(value.fomoTokens.map((item) => [`${item.chain}:${item.ca}`, item])),
-        };
+        this.current = { snapshot: value, view: createPublicExportSnapshot(value) };
+        apiLog.info('[public-export] snapshot_refresh_complete', {
+          buildId,
+          requestId: getRequestId() ?? 'background',
+          durationMs: Math.round(performance.now() - startedAt),
+          snapshotAgeMs: Math.max(0, this.now() - value.generatedAt),
+          tokenCount: value.tokens.length,
+          fomoTokenCount: value.fomoTokens.length,
+        });
         finish();
       });
       worker.once('error', (error) => finish(error));

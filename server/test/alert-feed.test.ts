@@ -15,6 +15,7 @@ import {
   saveMetricPollResponse,
 } from '../src/db.js';
 import { updateTokenAnalytics, updateTokenMetrics } from '../src/ingest.js';
+import { cacheGmgnFw } from '../src/gmgn-fw.js';
 
 function resetDb(): void {
   try { getDb().close(); } catch { /* no database open yet */ }
@@ -38,12 +39,14 @@ test('Fresh cache success and observation commit atomically with exact snapshot 
 
     db.exec(`CREATE TRIGGER reject_alert_observation BEFORE INSERT ON alert_metric_observations
       BEGIN SELECT RAISE(ABORT, 'test rollback'); END`);
-    assert.throws(() => saveMetricPollResponse(ca, 'sol', 'gini', 1000, 2000, { nansenFreshPct: 42 }), /test rollback/);
-    assert.equal(getMetricPollCache(ca, 'sol', 'gini'), undefined, 'cache upsert rolled back with observation failure');
+    assert.throws(() => cacheGmgnFw(ca, 'sol', 1000, 42), /test rollback/);
+    assert.equal(getMetricPollCache(ca, 'sol', 'gmgnFw'), undefined, 'cache upsert rolled back with observation failure');
     assert.deepEqual(getAlertMetricObservations(0, 10), []);
 
     db.exec('DROP TRIGGER reject_alert_observation');
     saveMetricPollResponse(ca, 'sol', 'gini', 1000, 2000, { nansenFreshPct: 42 });
+    cacheGmgnFw(ca, 'sol', 1000, 42);
+    cacheGmgnFw(ca, 'sol', 1000, 99);
     updateTokenMetrics(ca, 'sol', { nansenFreshPct: 42 }, 1000);
     updateTokenAnalytics(ca, 'sol', { t100Pct: 30, t100Multiple: 1.25, genesisBal: 80 }, 1100);
 
@@ -57,6 +60,7 @@ test('Fresh cache success and observation commit atomically with exact snapshot 
       ],
     );
     assert.equal(observations[0]?.snapshot.freshPct, 42);
+    assert.equal(observations[0]?.snapshot.freshSource, 'gmgn');
     assert.equal(observations[0]?.snapshot.t100Multiple, 1.5);
     assert.equal(observations[0]?.snapshot.holders, 123);
     assert.equal(observations[0]?.snapshot.trackedHoldingPct, 12.5);
@@ -74,11 +78,13 @@ test('Fresh cache success and observation commit atomically with exact snapshot 
   }
 });
 
-test('cached state rehydration and non-Gini cache writes do not create Fresh observations', () => {
+test('Nansen cache writes and invalid GMGN readings do not create Fresh observations', () => {
   resetDb();
   try {
     saveMetricPollResponse('cache-only', 'sol', 'essential', 2000, 3000, { marketCap: 100 });
-    saveMetricPollResponse('cache-only', 'sol', 'gini', 2000, 3000, { nansenHolders: 10 });
+    saveMetricPollResponse('cache-only', 'sol', 'gini', 2000, 3000, { nansenFreshPct: 42 });
+    cacheGmgnFw('cache-only', 'sol', 2000, undefined);
+    cacheGmgnFw('cache-only', 'sol', 2000, 101);
     updateTokenMetrics('cache-only', 'sol', { nansenFreshPct: 42 }, 2000);
     assert.deepEqual(getAlertMetricObservations(0, 10), []);
   } finally {

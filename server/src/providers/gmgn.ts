@@ -60,6 +60,7 @@ interface GmgnData {
   symbol?: string;
   logo?: unknown;
   holder_count?: number;
+  stat?: { fresh_wallet_rate?: unknown };
   circulating_supply?: string;
   total_supply?: string;
   liquidity?: string;
@@ -96,6 +97,10 @@ export function parseTokenInfo(json: GmgnTokenInfoResponse): MetricPatch {
   const price = num(p.price);
   const supply = num(d.circulating_supply || d.total_supply);
   const holders = num(d.holder_count);
+  const rawFresh = d.stat?.fresh_wallet_rate;
+  const fresh = typeof rawFresh === 'number' || (typeof rawFresh === 'string' && rawFresh.trim() !== '')
+    ? Number(rawFresh)
+    : NaN;
   const liquidity = num(d.liquidity);
   const created = num(d.creation_timestamp);
   const sym = typeof d.symbol === 'string' ? d.symbol.trim() : '';
@@ -110,6 +115,9 @@ export function parseTokenInfo(json: GmgnTokenInfoResponse): MetricPatch {
     ...(price > 0 && supply > 0 ? { marketCap: price * supply } : {}),
     ...(liquidity > 0 ? { liquidity } : {}),
     ...(holders > 0 ? { holders } : {}),
+    ...(holders > 0 && Number.isFinite(fresh) && fresh >= 0 && fresh <= 1
+      ? { gmgnFreshPct: Number((fresh * 100).toPrecision(15)) } // Keep decimal range boundaries stable after conversion.
+      : {}),
     volume24h: num(p.volume_24h),
     buyVol24h: num(p.buy_volume_24h),
     sellVol24h: num(p.sell_volume_24h),

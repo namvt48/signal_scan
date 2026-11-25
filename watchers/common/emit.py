@@ -87,39 +87,62 @@ def watch_trade_body(e, block_time=None) -> dict[str, Any] | None:
         "side": "sell" if e.get("side") == "SELL" else "buy",
         "provenance": e["provenance"],
     }
+    if qty > 0:
+        body["tokenAmount"] = qty
     if usd > 0:
         body["amountUsd"] = usd
         if qty > 0:
             body["price"] = usd / qty
+    source = e.get("valuation_source")
+    price_at = e.get("price_at")
+    if source in ("route", "cache") and isinstance(price_at, (int, float)) and not isinstance(price_at, bool) and math.isfinite(price_at) and price_at > 0:
+        body["valuationSource"] = source
+        body["priceAt"] = int(price_at)
     return body
 
 
 def post_trade(trade: dict[str, Any]) -> bool:
-    """POST one chain-aware trade; return False if the caller must retry."""
+    """POST one chain-aware trade; retry one direct or urllib-wrapped timeout."""
     trade = {"chain": "sol", **trade}
-    try:
+    payload = json.dumps(trade).encode()
+    for attempt in range(2):
         req = urllib.request.Request(
             f"{config._api_url}/api/wallet-watch/trades",
-            data=json.dumps(trade).encode(),
+            data=payload,
             headers=config.api_headers(),
         )
-        with urllib.request.urlopen(req, timeout=5):
-            pass
-        return True
-    except urllib.error.HTTPError as ex:
-        if ex.code == 409:
-            return True
-        print(
-            f"  ! watch-trade {trade['ca'][:8]}…: HTTP {ex.code}",
-            file=sys.stderr,
-        )
-        return False
-    except Exception as ex:
-        print(
-            f"  ! watch-trade {trade['ca'][:8]}…: {type(ex).__name__}: {str(ex)[:60]}",
-            file=sys.stderr,
-        )
-        return False
+        try:
+            with urllib.request.urlopen(req, timeout=5):
+                return True
+        except urllib.error.HTTPError as ex:
+            if ex.code == 409:
+                return True
+            print(
+                f"  ! watch-trade {trade['ca'][:8]}…: HTTP {ex.code}",
+                file=sys.stderr,
+            )
+            return False
+        except (TimeoutError, urllib.error.URLError) as ex:
+            cause = ex.reason if isinstance(ex, urllib.error.URLError) else ex
+            if isinstance(cause, TimeoutError):
+                if attempt == 0:
+                    # The endpoint deduplicates by trade identity, so a lost response is safe to retry.
+                    continue
+                error = cause
+            else:
+                error = ex
+            print(
+                f"  ! watch-trade {trade['ca'][:8]}…: {type(error).__name__}: {str(error)[:60]}",
+                file=sys.stderr,
+            )
+            return False
+        except Exception as ex:
+            print(
+                f"  ! watch-trade {trade['ca'][:8]}…: {type(ex).__name__}: {str(ex)[:60]}",
+                file=sys.stderr,
+            )
+            return False
+    return False
 
 
 def watch_trade_event(e, block_time=None) -> bool:

@@ -14,14 +14,16 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { config } from '../src/config.js';
 import { balanceSeries, DoorPool, setPoolForTest, type DoorConn, type DoorHttpResponse } from '../src/crawl.js';
-import { getDb, getNansenSeries, getTokenState, insertTrackedCa, open } from '../src/db.js';
+import { getDb, getNansenSeries, getTokenState, insertTrackedCa, open, replaceMarketSubscriptions } from '../src/db.js';
 import { updateTokenMetrics } from '../src/ingest.js';
 import { refreshSeries, setPollerDeps } from '../src/poller.js';
 import { NANSEN_HOURLY_STATS_URL, type HourlyStatsRow, type TgmFlowsRow, type TokenFlowsClient } from '../src/providers/nansen.js';
 import type { MarketDataProvider } from '../src/providers/provider.js';
 import {
+  cacheKey,
   getSetupCacheEntry,
   loadSetupCache,
+  pruneSetupCache,
   putSetupCacheEntry,
   type SetupCacheEntry,
 } from '../src/setup-cache.js';
@@ -193,6 +195,30 @@ test('rehydrate: after a table reset, a fresh entry restores columns + chart row
   assert.equal(st.genesis_bal, 120);
   assert.equal(st.anchor_at, deployedAt);
   assert.ok(getNansenSeries(CA, CHAIN, 'week').length >= 3, 'cached windows replayed into nansen_series');
+});
+
+test('rehydrate: a returning market subscription reuses fresh T100 and LF without flows calls', async () => {
+  const file = tempCacheFile();
+  open(':memory:');
+  loadSetupCache(file);
+  const now = Date.now();
+  const deployedAt = now - 3 * DAY;
+  const rotating = { address: CA, chain: CHAIN };
+  const stable = { address: 'CA-STABLE', chain: CHAIN };
+  replaceMarketSubscriptions('a', [rotating, stable], now);
+  putSetupCacheEntry(sampleEntry(now, deployedAt));
+
+  replaceMarketSubscriptions('a', [stable], now + 1);
+  pruneSetupCache(now + 1, new Set([cacheKey(stable.address, stable.chain)]));
+  loadSetupCache(file);
+  replaceMarketSubscriptions('a', [rotating, stable], now + 2);
+  updateTokenMetrics(CA, CHAIN, { supply: 1_000_000_000, deployedAt });
+  installFakeFlows([], []);
+  await refreshSeries(CA, CHAIN);
+
+  assert.equal(flowsCalls, 0);
+  assert.equal(getTokenState(CA, CHAIN)?.t100_multiple, 1.5);
+  assert.equal(getTokenState(CA, CHAIN)?.genesis_bal, 120);
 });
 
 test('rehydrate waits: a fresh entry with NO token_state row applies nothing and never fetches', async () => {

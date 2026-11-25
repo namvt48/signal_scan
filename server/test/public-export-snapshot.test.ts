@@ -15,13 +15,15 @@ async function fixture(t: TestContext, timeoutMs = 5_000) {
     import {parentPort} from 'node:worker_threads';
     import {readFileSync,appendFileSync} from 'node:fs';
     const state=JSON.parse(readFileSync(new URL('./state.json',import.meta.url),'utf8'));
+    const token={chain:'sol',ca:'one',symbol:state.symbol};
     appendFileSync(new URL('./attempts',import.meta.url),'1');
     if(state.mode==='exit') process.exit(0);
     if(state.mode==='hang') setInterval(()=>{},1000);
     else if(state.mode==='fail') parentPort.postMessage({error:'refresh failed'});
     else {
-      const token={id:'sol:one',chain:'sol',ca:'one',symbol:state.symbol};
-      parentPort.postMessage({generatedAt:state.generatedAt,tokens:[token],fomoTokens:[{...token,fomoUsers:[]}]});
+      parentPort.postMessage({
+        generatedAt:state.generatedAt,tokens:[token],fomoTokens:[{...token,fomoUsers:[]}],
+      });
     }
   `);
   let now = 10_000;
@@ -36,8 +38,12 @@ test('coalesces cold reads, preserves a good snapshot on refresh failure, and re
   await f.update({mode:'success',generatedAt:10_000,symbol:'ORIGINAL'});
   const [first, same] = await Promise.all([f.manager.get(), f.manager.get()]);
   assert.equal(first.findToken('sol','one')?.symbol, 'ORIGINAL');
+  assert.equal(first.findToken('sol','partial'), undefined);
+  assert.equal(first.tokens.some((token) => token.ca === 'partial'), false);
+  assert.equal(first.findFomoToken('sol','partial'), undefined);
   assert.equal(same.generatedAt, first.generatedAt);
   assert.equal(await f.attempts(), '1', 'concurrent cold reads must share one database snapshot build');
+  assert.equal(await f.manager.getData(), await f.manager.getData(), 'worker consumers reuse the stable DTO snapshot');
   await f.update({mode:'fail'});
   await assert.rejects(f.manager.refresh());
   assert.equal((await f.manager.get()).findToken('sol','one')?.symbol, 'ORIGINAL');

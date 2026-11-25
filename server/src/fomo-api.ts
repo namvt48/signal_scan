@@ -21,6 +21,11 @@ export type FomoApiOutcome =
   | 'invalid_payload'
   | 'guard_blocked'
   | 'http_error'
+  | 'user_not_found'
+  | 'profile_not_found'
+  | 'balance_not_found'
+  | 'profile_id_mismatch'
+  | 'profile_lookup_failed'
   | 'rate_limited'
   | 'timeout'
   | 'network_error'
@@ -127,6 +132,12 @@ export interface FomoBuySwapTarget {
 
 function chainFromNetworkId(value: unknown): Chain | undefined {
   return typeof value === 'number' && Number.isFinite(value) ? CHAIN_BY_NETWORK_ID[value] : undefined;
+}
+
+export function getFomoSupportedChains(): ReadonlySet<Chain> {
+  return new Set(config.fomoSupportedNetworkIds
+    .map(chainFromNetworkId)
+    .filter((chain): chain is Chain => chain !== undefined));
 }
 
 function toSwapLeg(address: unknown, usd: unknown): FomoSwapLeg | null {
@@ -340,6 +351,11 @@ const FAILURE_OUTCOMES: Partial<Record<FomoApiOutcome, true>> = {
   guard_blocked: true,
   invalid_payload: true,
   http_error: true,
+  user_not_found: true,
+  profile_not_found: true,
+  balance_not_found: true,
+  profile_id_mismatch: true,
+  profile_lookup_failed: true,
   rate_limited: true,
   timeout: true,
   network_error: true,
@@ -553,6 +569,7 @@ function finishFomoResult<T>(
   outcome: FomoApiOutcome,
   value: T | null,
   complete = true,
+  retryAfterMs = request.retryAfterMs,
 ): FomoApiResult<T> {
   const result: FomoApiResult<T> = {
     outcome,
@@ -560,7 +577,7 @@ function finishFomoResult<T>(
     status: request.status,
     attempts: request.attempts,
     attemptFailures: request.attemptFailures,
-    retryAfterMs: request.retryAfterMs,
+    retryAfterMs,
     complete,
   };
   recordResult(endpoint, result);
@@ -625,24 +642,59 @@ function toBalance(raw: unknown): FomoPosition | null | undefined {
   };
 }
 
+function sameBalancePosition(a: FomoPosition, b: FomoPosition): boolean {
+  return a.ca === b.ca
+    && a.chain === b.chain
+    && a.tradeId === b.tradeId
+    && a.status === b.status
+    && a.amount === b.amount
+    && a.costBasisUsd === b.costBasisUsd
+    && a.avgEntryPrice === b.avgEntryPrice
+    && a.priceUsd === b.priceUsd
+    && a.realizedPnlUsd === b.realizedPnlUsd
+    && a.unrealizedPnlUsd === b.unrealizedPnlUsd;
+}
+
 /** One page contains every open balance; a tracked pair absent from the page is
  *  verified against its trade detail before it can be closed. */
 export async function fetchFomoBalances(identity: string): Promise<FomoApiResult<FomoPosition[]>> {
   const request = await requestFomoEndpoint('balances', identity);
-  if (request.outcome !== 'success') return finishFomoResult<FomoPosition[]>('balances', request, request.outcome, null);
+  if (request.outcome !== 'success') {
+    if (request.outcome !== 'http_error' || (request.status !== 404 && request.status !== 410)) {
+      return finishFomoResult<FomoPosition[]>('balances', request, request.outcome, null);
+    }
+    // The profile route only accepts stable UUIDs; probing it with a handle
+    // would turn the bridge's own route 404 into a false account-not-found.
+    if (!STABLE_USER_ID_RE.test(identity)) return finishFomoResult<FomoPosition[]>('balances', request, 'user_not_found', null);
+    const profile = await fetchFomoUserProfile(identity);
+    let outcome: FomoApiOutcome;
+    if (profile.outcome === 'profile_not_found') outcome = 'profile_not_found';
+    else if (profile.outcome === 'rate_limited' || profile.outcome === 'guard_blocked' || profile.outcome === 'upstream_down') {
+      outcome = profile.outcome;
+    } else if (!profile.ok || profile.profile === null) outcome = 'profile_lookup_failed';
+    else if (profile.profile.id.toLowerCase() !== identity.toLowerCase()) outcome = 'profile_id_mismatch';
+    else outcome = 'balance_not_found';
+    return finishFomoResult<FomoPosition[]>('balances', request, outcome, null, true, profile.retryAfterMs);
+  }
   const body = unwrapEnvelope(request.body);
   if (body === null) return finishFomoResult<FomoPosition[]>('balances', request, 'invalid_payload', null);
   if (body.available === false) return finishFomoResult<FomoPosition[]>('balances', request, 'no_data', null);
   if (!Array.isArray(body.balances)) return finishFomoResult<FomoPosition[]>('balances', request, 'invalid_payload', null);
   const positions: FomoPosition[] = [];
-  const seen = new Set<string>();
+  const seen = new Map<string, FomoPosition>();
   for (const raw of body.balances) {
     const position = toBalance(raw);
     if (position === null) return finishFomoResult<FomoPosition[]>('balances', request, 'invalid_payload', null);
     if (position === undefined) continue;
     const key = `${position.chain}:${position.ca}`;
-    if (seen.has(key)) return finishFomoResult<FomoPosition[]>('balances', request, 'invalid_payload', null);
-    seen.add(key);
+    const previous = seen.get(key);
+    if (previous !== undefined) {
+      if (!sameBalancePosition(previous, position)) {
+        return finishFomoResult<FomoPosition[]>('balances', request, 'invalid_payload', null);
+      }
+      continue;
+    }
+    seen.set(key, position);
     positions.push(position);
   }
   // The prod page is capped at 100 rows and carries no pagination flag. Treat a
@@ -671,9 +723,12 @@ export interface FomoProfileResult {
   profile: { id: string; handle: string | null; private: boolean | null; following: number | null } | null;
   status: number | null;
   error: string | null;
+  outcome: FomoApiOutcome;
+  retryAfterMs: number | null;
 }
 
 const FOLLOW_ID_RE = /^[A-Za-z0-9-]{1,64}$/;
+const STABLE_USER_ID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 async function bridgeFetch(url: URL): Promise<Response | null> {
   try {
@@ -717,24 +772,52 @@ export async function fetchFomoFollowingPage(userId: string, lastId?: string): P
   return { ok: true, users, status: response.status, error: null };
 }
 
+function failedFomoProfile(
+  error: string,
+  outcome: FomoApiOutcome,
+  status: number | null,
+  retryAfterMs: number | null = null,
+): FomoProfileResult {
+  return { ok: false, profile: null, status, error, outcome, retryAfterMs };
+}
+
 export async function fetchFomoUserProfile(userId: string): Promise<FomoProfileResult> {
   if (config.fomoProdUrl === '' || !FOLLOW_ID_RE.test(userId)) {
-    return { ok: false, profile: null, status: null, error: 'invalid_identity' };
+    return failedFomoProfile('invalid_identity', 'profile_lookup_failed', null);
   }
   const url = new URL(`${config.fomoProdUrl}/v2/users/${encodeURIComponent(userId)}`);
   const response = await bridgeFetch(url);
-  if (response === null) return { ok: false, profile: null, status: null, error: 'network_error' };
-  if (response.status === 404) return { ok: false, profile: null, status: 404, error: 'not_found' };
-  if (!response.ok) return { ok: false, profile: null, status: response.status, error: 'http_error' };
+  if (response === null) return failedFomoProfile('network_error', 'profile_lookup_failed', null);
+  if (response.status === 404 || response.status === 410) {
+    return failedFomoProfile('not_found', 'profile_not_found', response.status);
+  }
+  if (!response.ok) {
+    const guard = response.headers.get('x-fomo-guard');
+    const guardBlocked = guard !== null
+      || (response.status === 403 && response.headers.get('x-fomo-retry-handled') === '1');
+    const retryAfter = response.status === 429 || response.status === 503 || guardBlocked
+      ? retryAfterMs(response.headers.get('retry-after'), Date.now())
+      : null;
+    const outcome: FomoApiOutcome = guardBlocked
+      ? 'guard_blocked'
+      : response.status === 429
+        ? 'rate_limited'
+        : response.status === 503
+          ? 'upstream_down'
+          : 'profile_lookup_failed';
+    return failedFomoProfile('http_error', outcome, response.status, retryAfter);
+  }
   let body: unknown;
   try {
     body = await response.json();
   } catch {
-    return { ok: false, profile: null, status: response.status, error: 'invalid_payload' };
+    return failedFomoProfile('invalid_payload', 'profile_lookup_failed', response.status);
   }
   const profile = unwrapEnvelope(body);
   const id = profile === null ? null : strOrNull(profile.id);
-  if (profile === null || id === null) return { ok: false, profile: null, status: response.status, error: 'invalid_payload' };
+  if (profile === null || id === null) {
+    return failedFomoProfile('invalid_payload', 'profile_lookup_failed', response.status);
+  }
   return {
     ok: true,
     profile: {
@@ -747,5 +830,7 @@ export async function fetchFomoUserProfile(userId: string): Promise<FomoProfileR
     },
     status: response.status,
     error: null,
+    outcome: 'success',
+    retryAfterMs: null,
   };
 }

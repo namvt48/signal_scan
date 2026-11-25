@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { buildSignalPage } from '../src/signal-page.js';
+import { buildSignalPage, buildTargetSignalPage } from '../src/signal-page.js';
+import { createDashboardSnapshots, DashboardSnapshot, signalKey } from '../src/dashboard-snapshot.js';
 import type { TokenSignal } from '../src/signals.js';
 import type { Tier } from '../src/shared/tier.js';
 
@@ -71,6 +72,30 @@ test('allFactors widens the dashboard to every tracked CA', () => {
   const page = buildSignalPage(rows, { ...options, allFactors: true });
   assert.equal(page.total, rows.length);
 });
+test('targeted dashboard page centers the row in the globally ordered list', () => {
+  const signals = Array.from({ length: 120 }, (_, index) =>
+    signal(`row-${index}`, null, 0, index, 1));
+  const page = buildTargetSignalPage(
+    signals,
+    { view: 'dashboard', allFactors: true, showFomo: false, limit: 10, offset: 0 },
+    { ca: 'ca-row-60', chain: 'sol' },
+  );
+  assert.ok(page);
+  assert.equal(page.total, 120);
+  assert.equal(page.targetIndex, 59);
+  assert.equal(page.offset, 54);
+  assert.equal(page.rows.length, 10);
+  assert.equal(page.rows[5].ca, 'ca-row-60');
+});
+
+test('targeted dashboard page returns null when the row is outside debug inventory', () => {
+  const page = buildTargetSignalPage(
+    rows,
+    { view: 'dashboard', allFactors: true, showFomo: false, limit: 10, offset: 0 },
+    { ca: 'not-present', chain: 'sol' },
+  );
+  assert.equal(page, null);
+});
 
 test('showFomo orders by the newest FOMO trade when it is newer than tracked activity', () => {
   const fomoRows = [signal('tracked-newer', null, 1, 9_000, 0, 1_000), signal('fomo-newer', null, 1, 1_000, 0, 12_000)];
@@ -78,6 +103,58 @@ test('showFomo orders by the newest FOMO trade when it is newer than tracked act
   const withFomo = buildSignalPage(fomoRows, { ...options, showFomo: true });
   assert.deepEqual(without.rows.map((row) => row.id), ['tracked-newer', 'fomo-newer']);
   assert.deepEqual(withFomo.rows.map((row) => row.id), ['fomo-newer', 'tracked-newer']);
+});
+
+test('keyed refresh preserves loaded order and appends unseen rows without duplicating the new head', () => {
+  const old = signal('old', 'A', 1, 1, 10);
+  const updated = signal('updated', 'B', 1, 5, 20);
+  const head = { ...signal('head', 'S', 1, 10, 30), ca: old.ca, chain: 'base' as const };
+  const tail = signal('tail', null, 1, 0, 40);
+  const snapshot = new DashboardSnapshot([old, updated, head, tail], false, false);
+  const page = snapshot.select('dashboard', [signalKey(old), 'sol:removed', signalKey(updated), signalKey(old)], 60, 0, 2);
+  assert.deepEqual(page.rows, [old, updated]);
+  assert.deepEqual(page.head, [head]);
+  assert.deepEqual(page.next, [tail]);
+  assert.equal(page.total, 4);
+  assert.equal(page.stats.volume24h, 100);
+});
+
+test('snapshot versions coalesce writes, expire time-dependent data and keep last good rows on rebuild failure', async () => {
+  let now = 0;
+  let revision = 'initial';
+  let fail = false;
+  const errors: unknown[] = [];
+  const snapshots = createDashboardSnapshots(
+    () => revision,
+    (time) => {
+      if (fail) throw new Error('database unavailable');
+      return [signal(String(time), null, 1, time, time)];
+    },
+    false,
+    () => now,
+  );
+  const refresh = () => snapshots.refresh(false, (error) => errors.push(error));
+  const initial = await snapshots.get(false);
+  revision = 'new commit';
+  now = 4_999;
+  await refresh();
+  assert.equal((await snapshots.get(false)).version, initial.version);
+  now = 5_000;
+  await refresh();
+  const changed = await snapshots.get(false);
+  assert.notEqual(changed.version, initial.version);
+  assert.equal(changed.view('dashboard').rows[0].volume24h, 5_000);
+  now = 34_999;
+  await refresh();
+  assert.equal((await snapshots.get(false)).version, changed.version);
+  now = 35_000;
+  fail = true;
+  await refresh();
+  assert.equal(errors.length, 1);
+  assert.equal((await snapshots.get(false)).version, changed.version);
+  fail = false;
+  await refresh();
+  assert.equal((await snapshots.get(false)).view('dashboard').rows[0].volume24h, 35_000);
 });
 
 test('a read after invalidation does not reuse an in-flight pre-save snapshot', async () => {

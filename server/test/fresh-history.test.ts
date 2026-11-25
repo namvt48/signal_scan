@@ -72,6 +72,27 @@ test('invalid Fresh readings fail atomically without changing the last valid met
   assert.equal(after?.fresh_updated_at, before?.fresh_updated_at);
 });
 
+test('Fresh and T100 retain every observation beyond the former limit with balance provenance', () => {
+  const ca = `${CA}-full-history`;
+  updateTokenMetrics(ca, 'sol', { price: 1, supply: 1_000 });
+  const fresh = Array.from({ length: 300 }, (_, index) => ({ t: 1_000 + index, value: index % 101 }));
+  const t100 = fresh.map(({ t }, index) => ({
+    t, value: index / 100, peakBalance: index, troughBalance: 100,
+  }));
+  for (let index = 0; index < fresh.length; index += 1) {
+    const point = fresh[index]!;
+    const balance = t100[index]!;
+    updateTokenMetrics(ca, 'sol', { nansenFreshPct: point.value }, point.t);
+    updateTokenAnalytics(ca, 'sol', {
+      t100Multiple: balance.value,
+      t100BalanceDrawdown: { peak: balance.peakBalance, trough: balance.troughBalance },
+    }, balance.t);
+  }
+  const state = getTokenState(ca, 'sol');
+  assert.deepEqual(JSON.parse(state?.fresh_history_json ?? '[]'), fresh);
+  assert.deepEqual(JSON.parse(state?.t100_history_json ?? '[]'), t100);
+});
+
 test('tracked notes are scoped by chain and signals expose stored note and DEX volumes', () => {
   insertTrackedCa({ address: CA, chain: 'sol', note: '' });
   insertTrackedCa({ address: CA, chain: 'base', note: '' });

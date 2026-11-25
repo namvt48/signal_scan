@@ -8,6 +8,7 @@ operated; never copy browser cookies or credentials into this service.
 
 ```text
 GET /health
+GET /v2/users/{userId} (stable UUID profile lookup)
 GET /v2/users/{userId}/balances
 GET /v2/users/{userId}/swaps?limit=100[&lastSwapIdV2={swap id}]
 GET /trades?userId={userId}&orderBy=closedAt[&tokenAddress={ca}]

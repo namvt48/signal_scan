@@ -10,13 +10,11 @@ import {
 } from './db.js';
 import { config } from './config.js';
 import type { Chain } from './shared/chain.js';
-import { fetchFomoBalances } from './fomo-api.js';
+import { reconcileFomoBalancePositions } from './fomo-position-reconciliation.js';
+import { fetchFomoBalances, getFomoSupportedChains } from './fomo-api.js';
+import { FOMO_BALANCE_FAILURES_BEFORE_QUARANTINE, saveFomoBalanceOutcome } from './fomo-balance-retry.js';
 
 const BATCH_SIZE = 4;
-const SUCCESS_REFRESH_MS = 60 * 60_000;
-const BASE_BACKOFF_MS = 60_000;
-const MAX_BACKOFF_MS = 5 * 60_000;
-const NO_DATA_BACKOFF_MS = 60_000;
 const QUEUED = 'discovery_queued';
 
 type RunSerialized = (userId: string, run: () => Promise<void>) => Promise<void>;
@@ -33,7 +31,13 @@ export function configureFomoDiscovery(options: { runSerialized?: RunSerialized 
 export function enqueueFomoDiscovery(user: FomoUserRow, force = false): void {
   const current = getFomoApiRequestState(user.id, 'balances');
   requested.set(user.id, user);
-  if (current !== undefined && current.next_eligible_at > Date.now() && !force) return;
+  const coolingDown = current !== undefined && current.next_eligible_at > Date.now();
+  const quarantined = current?.last_outcome === 'user_not_found'
+    || current?.last_outcome === 'profile_not_found'
+    || current?.last_outcome === 'balance_not_found'
+    || current?.last_outcome === 'profile_id_mismatch'
+    || (current?.consecutive_failures ?? 0) >= FOMO_BALANCE_FAILURES_BEFORE_QUARANTINE;
+  if (coolingDown && (!force || quarantined)) return;
   saveFomoApiRequestState({
     fomo_user_id: user.id,
     endpoint: 'balances',
@@ -56,44 +60,20 @@ function identityStillMatches(user: FomoUserRow): boolean {
   return current !== undefined && current.handle === user.handle && current.user_id === user.user_id;
 }
 
-function persistOutcome(userId: string, outcome: string, retryAfterMs: number | null, now: number): void {
-  const previous = getFomoApiRequestState(userId, 'balances');
-  let failures = previous?.consecutive_failures ?? 0;
-  let delay: number;
-  if (outcome === 'success') {
-    failures = 0;
-    delay = SUCCESS_REFRESH_MS;
-  } else if (outcome === 'no_data' || outcome === 'incomplete' || outcome === 'upstream_down' || outcome === 'unconfigured') {
-    failures = 0;
-    delay = NO_DATA_BACKOFF_MS;
-  } else {
-    failures++;
-    delay = Math.min(MAX_BACKOFF_MS, BASE_BACKOFF_MS * 2 ** Math.min(20, failures - 1));
-  }
-  if (retryAfterMs !== null) delay = Math.max(delay, retryAfterMs);
-  saveFomoApiRequestState({
-    fomo_user_id: userId,
-    endpoint: 'balances',
-    last_attempt_at: now,
-    next_eligible_at: now + delay,
-    consecutive_failures: failures,
-    last_outcome: outcome,
-  });
-}
 
 async function discover(user: FomoUserRow): Promise<void> {
   const current = findFomoUserByHandle(user.handle);
   if (current === undefined || current.id !== user.id || current.user_id !== user.user_id) {
-    persistOutcome(user.id, 'identity_changed', null, Date.now());
+    saveFomoBalanceOutcome(user.id, 'identity_changed', null, Date.now());
     return;
   }
   const result = await fetchFomoBalances(user.user_id ?? user.handle);
   const fetchedAt = Date.now();
+  if (!identityStillMatches(user)) {
+    saveFomoBalanceOutcome(user.id, 'identity_changed', null, fetchedAt);
+    return;
+  }
   if (result.outcome === 'success' && result.value !== null) {
-    if (!identityStillMatches(user)) {
-      persistOutcome(user.id, 'identity_changed', null, fetchedAt);
-      return;
-    }
     const rows: FomoPositionInput[] = result.value.map((p) => ({
       fomo_user_id: user.id,
       ca: p.ca,
@@ -108,11 +88,16 @@ async function discover(user: FomoUserRow): Promise<void> {
       unrealized_pnl_usd: p.unrealizedPnlUsd,
       fetched_at: fetchedAt,
     }));
-    syncFomoApiBalancesSnapshot(user.id, rows, fetchedAt, result.complete);
-    persistOutcome(user.id, result.complete ? 'success' : 'incomplete', null, fetchedAt);
+    await reconcileFomoBalancePositions(user.id, result.value, fetchedAt);
+    if (!identityStillMatches(user)) {
+      saveFomoBalanceOutcome(user.id, 'identity_changed', null, Date.now());
+      return;
+    }
+    syncFomoApiBalancesSnapshot(user.id, rows, fetchedAt, result.complete, getFomoSupportedChains());
+    saveFomoBalanceOutcome(user.id, result.complete ? 'success' : 'incomplete', null, fetchedAt);
     return;
   }
-  persistOutcome(user.id, result.outcome, result.retryAfterMs, fetchedAt);
+  saveFomoBalanceOutcome(user.id, result.outcome, result.retryAfterMs, fetchedAt);
 }
 
 /** One bounded fair pass; API failures and partial pages retain durable retry state. */
@@ -138,7 +123,7 @@ export async function fomoDiscoverySweep(): Promise<void> {
       await runSerialized(user.id, async () => {
         try {
           if (!identityStillMatches(user)) {
-            persistOutcome(user.id, 'identity_changed', null, Date.now());
+            saveFomoBalanceOutcome(user.id, 'identity_changed', null, Date.now());
             return;
           }
           const before = getFomoApiRequestState(user.id, 'balances');
@@ -149,19 +134,22 @@ export async function fomoDiscoverySweep(): Promise<void> {
           });
           await discover(user);
           const queued = requested.get(user.id);
+          const outcome = getFomoApiRequestState(user.id, 'balances');
           if (queued !== undefined && identityStillMatches(queued)) {
-            const outcome = getFomoApiRequestState(user.id, 'balances');
-            saveFomoApiRequestState({
-              fomo_user_id: user.id, endpoint: 'balances',
-              last_attempt_at: outcome?.last_attempt_at ?? Date.now(),
-              next_eligible_at: outcome?.next_eligible_at ?? Date.now(),
-              consecutive_failures: outcome?.consecutive_failures ?? 0, last_outcome: QUEUED,
-            });
+            if (outcome?.last_outcome !== 'user_not_found'
+              && (outcome?.consecutive_failures ?? 0) < FOMO_BALANCE_FAILURES_BEFORE_QUARANTINE) {
+              saveFomoApiRequestState({
+                fomo_user_id: user.id, endpoint: 'balances',
+                last_attempt_at: outcome?.last_attempt_at ?? Date.now(),
+                next_eligible_at: outcome?.next_eligible_at ?? Date.now(),
+                consecutive_failures: outcome?.consecutive_failures ?? 0, last_outcome: QUEUED,
+              });
+            }
           } else if (queued !== undefined) {
             requested.delete(user.id);
           }
         } catch {
-          persistOutcome(user.id, 'network_error', null, Date.now());
+          saveFomoBalanceOutcome(user.id, 'network_error', null, Date.now());
         }
       });
     }));

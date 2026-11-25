@@ -134,8 +134,8 @@ const WINDOW_MS = 30 * 86_400_000;
 
 before(() => {
   open(':memory:');
-  insertTrackedCa({ address: 'caNoIcon', chain: 'sol', note: '', entryUsd: 100 });
-  insertTrackedCa({ address: 'caIcon', chain: 'sol', note: '', entryUsd: 100 });
+  insertTrackedCa({ address: 'caNoIcon', chain: 'sol', note: '', entryUsd: 120 });
+  insertTrackedCa({ address: 'caIcon', chain: 'sol', note: '', entryUsd: 120 });
   updateTokenMetrics('caIcon', 'sol', { iconUrl: 'https://cdn.dexscreener.com/cms/images/iconic' });
 });
 
@@ -157,14 +157,14 @@ test('icon_url patch does not clobber sibling columns (per-endpoint write isolat
 });
 
 test('listCaTargetsMissingIcon: a CA older than the original window remains eligible for GMGN retry', () => {
-  insertTrackedCa({ address: 'caAncient', chain: 'sol', note: '', entryUsd: 100 });
+  insertTrackedCa({ address: 'caAncient', chain: 'sol', note: '', entryUsd: 120 });
   const old = new Date(Date.now() - 2 * WINDOW_MS).toISOString();
   getDb().prepare('UPDATE tracked_cas SET added_at = ? WHERE address = ?').run(old, 'caAncient');
   assert.deepEqual(listCaTargetsMissingIcon().map((ca) => ca.address), ['caAncient']);
 });
 
 test('assembleSignals: iconUrl always resolves to the CA-keyed avatar endpoint', () => {
-  insertTrackedCa({ address: 'caDtoNoIcon', chain: 'sol', note: '', entryUsd: 100 });
+  insertTrackedCa({ address: 'caDtoNoIcon', chain: 'sol', note: '', entryUsd: 120 });
   const sigs = assembleSignals();
   const withIcon = sigs.find((s) => s.ca === 'caIcon');
   assert.equal(withIcon?.iconUrl, '/api/token-avatar/sol/caIcon');

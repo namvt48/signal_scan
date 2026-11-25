@@ -20,7 +20,7 @@ import { CHAINS, type Chain } from './shared/chain.js';
 export interface SetupCacheEntry {
   ca: string;
   chain: Chain;
-  /** Epoch ms when the pass completed — the freshness/prune clock. */
+  /** Epoch ms when the entry was last written. Freshness uses field markers. */
   taken_at: number;
   /** Rung the series was fetched at (e.g. 'week') — the nansen_series replay key. */
   window: string;
@@ -55,7 +55,7 @@ export interface SetupRetryState {
 }
 type SetupRetryField = 'series' | 'lf';
 let retries = new Map<string, SetupRetryState>();
-/** Entries strictly older than 7 × POLL_SETUP_MS are pruned (plan §4). */
+/** Keep the existing Fresh retention floor, but never prune a fresh T100 series. */
 const PRUNE_AGE_FACTOR = 7;
 
 let activeFile = config.setupCacheFile;
@@ -356,9 +356,9 @@ export function stampSetupCacheField(ca: string, chain: Chain, field: 'info_at' 
 }
 
 /**
- * Drop entries whose key is absent from `trackedKeys` (`${chain}:${ca}`, built
- * with cacheKey) or strictly older than 7 × POLL_SETUP_MS (age == 7× survives).
- * Persists when anything was dropped. Returns the drop count for caller logging.
+ * Keep setup data across subscription churn; pruning is based on age, not
+ * membership. Keep untracked retry state through its cooldown and retention
+ * window. Returns the number of data entries removed; persists either removal.
  */
 export function pruneSetupCache(now: number, trackedKeys: ReadonlySet<string>): number {
   // C2 guard: a just-reset DB leaves tracked_cas EMPTY — pruning against the
@@ -366,17 +366,17 @@ export function pruneSetupCache(now: number, trackedKeys: ReadonlySet<string>): 
   // survive. No-op (no persist) until the queue is populated again.
   if (trackedKeys.size === 0) return 0;
   ensureLoaded();
-  const maxAgeMs = PRUNE_AGE_FACTOR * config.pollSetupMs;
+  const cutoff = now - Math.max(PRUNE_AGE_FACTOR * config.pollSetupMs, config.pollFlowsMs);
   let dropped = 0;
   for (const [key, e] of entries) {
-    if (!trackedKeys.has(key) || now - e.taken_at > maxAgeMs) {
+    if (Math.max(e.taken_at, e.info_at ?? e.taken_at, e.series_at ?? e.taken_at) < cutoff) {
       entries.delete(key);
       dropped += 1;
     }
   }
   let retriesDropped = false;
-  for (const key of retries.keys()) {
-    if (!trackedKeys.has(key.slice(0, key.lastIndexOf(':')))) {
+  for (const [key, retry] of retries) {
+    if (retry.nextAt < cutoff && !trackedKeys.has(key.slice(0, key.lastIndexOf(':')))) {
       retries.delete(key);
       retriesDropped = true;
     }

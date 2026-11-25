@@ -11,6 +11,8 @@ x-public-api-common: &public-api-common
     RELEASE_ID: ${RELEASE_ID:-unknown}
   restart: unless-stopped
   stop_grace_period: 15s
+  extra_hosts:
+    - "host.docker.internal:host-gateway"
 
 x-public-export-common: &public-export-common
   build:
@@ -52,8 +54,12 @@ services:
       PUBLIC_API_RUN: "1"
       PUBLIC_API_PORT: "3010"
       RELEASE_ID: ${RELEASE_ID:-unknown}
+      PUBLIC_API_WORKERS: ${PUBLIC_API_WORKERS:-4}
+      NODE_OPTIONS: "--max-old-space-size=${PUBLIC_API_MAX_OLD_SPACE_MB:-1536}"
     ports:
       - "${PUBLIC_API_BIND:-127.0.0.1}:${PUBLIC_API_HOST_PORT:-3010}:3010"
+    cpus: ${PUBLIC_API_CPUS:-4.0}
+    mem_limit: ${PUBLIC_API_MEMORY_LIMIT:-8g}
     depends_on:
       public-api-export-main:
         condition: service_healthy
@@ -69,8 +75,12 @@ services:
       PUBLIC_API_RUN: "1"
       PUBLIC_API_PORT: "3010"
       RELEASE_ID: ${RELEASE_ID:-unknown}
+      PUBLIC_API_WORKERS: ${PUBLIC_API_WORKERS:-4}
+      NODE_OPTIONS: "--max-old-space-size=${PUBLIC_API_MAX_OLD_SPACE_MB:-1536}"
     ports:
       - "127.0.0.1:3011:3010"
+    cpus: ${PUBLIC_API_CPUS:-4.0}
+    mem_limit: ${PUBLIC_API_MEMORY_LIMIT:-8g}
     depends_on:
       public-api-export-main-green:
         condition: service_healthy
@@ -87,6 +97,9 @@ services:
       DB_PATH: /data/signal_scan.db
       MARKET_DB_PATH: /market-data/market.db
       SHOW_FOMO: "on"
+      PUBLIC_EXPORT_WORKERS: ${PUBLIC_EXPORT_MAIN_WORKERS:-7}
+      PUBLIC_EXPORT_MAX_QUEUE: ${PUBLIC_EXPORT_MAX_QUEUE:-64}
+    cpus: ${PUBLIC_EXPORT_MAIN_CPUS:-8.0}
     volumes:
       - ${PUBLIC_API_A_DATA_DIR:-./data}:/data:ro
       - signal-scan-market-data:/market-data:ro
@@ -101,6 +114,8 @@ services:
       DB_PATH: /data/signal_scan.db
       MARKET_DB_PATH: /market-data/market.db
       SHOW_FOMO: "on"
+      PUBLIC_EXPORT_WORKERS: ${PUBLIC_EXPORT_FOMO_WORKERS:-1}
+      PUBLIC_EXPORT_MAX_QUEUE: ${PUBLIC_EXPORT_MAX_QUEUE:-64}
     volumes:
       - ${PUBLIC_API_FOMO_DATA_DIR:-${PUBLIC_API_A_DATA_DIR:-./data}}:/data:ro
       - signal-scan-market-data:/market-data:ro
@@ -115,6 +130,9 @@ services:
       DB_PATH: /data/signal_scan.db
       MARKET_DB_PATH: /market-data/market.db
       SHOW_FOMO: "on"
+      PUBLIC_EXPORT_WORKERS: ${PUBLIC_EXPORT_MAIN_WORKERS:-7}
+      PUBLIC_EXPORT_MAX_QUEUE: ${PUBLIC_EXPORT_MAX_QUEUE:-64}
+    cpus: ${PUBLIC_EXPORT_MAIN_CPUS:-8.0}
     volumes:
       - ${PUBLIC_API_A_DATA_DIR:-./data}:/data:ro
       - signal-scan-market-data:/market-data:ro
@@ -129,6 +147,8 @@ services:
       DB_PATH: /data/signal_scan.db
       MARKET_DB_PATH: /market-data/market.db
       SHOW_FOMO: "on"
+      PUBLIC_EXPORT_WORKERS: ${PUBLIC_EXPORT_FOMO_WORKERS:-1}
+      PUBLIC_EXPORT_MAX_QUEUE: ${PUBLIC_EXPORT_MAX_QUEUE:-64}
     volumes:
       - ${PUBLIC_API_FOMO_DATA_DIR:-${PUBLIC_API_A_DATA_DIR:-./data}}:/data:ro
       - signal-scan-market-data:/market-data:ro

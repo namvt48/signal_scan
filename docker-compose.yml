@@ -61,6 +61,7 @@ services:
       FOMO_REQUEST_DELAY_MS: ${FOMO_REQUEST_DELAY_MS:-1000}
       FOMO_CONCURRENCY: ${FOMO_CONCURRENCY:-1}
       FOMO_TIMEOUT_SECONDS: ${FOMO_TIMEOUT_SECONDS:-30}
+      FOMO_SUPPORTED_CHAINS: "${FOMO_SUPPORTED_CHAINS:-1,56,143,4663,5042,8453}"
       PORT: "8080"
     env_file:
       - path: ./${DATA_DIR:-data}/fomo-prod-runtime.env
@@ -86,14 +87,15 @@ services:
       DB_PATH: /data/signal_scan.db
       MARKET_DB_PATH: /market-data/market.db
       SETUP_CACHE_FILE: /market-data/nansen-cache.json
-      POLL_FLOWS_MS: "${POLL_FLOWS_MS:-10800000}"
-      POLL_SETUP_MS: "${POLL_SETUP_MS:-10800000}"
+      POLL_FLOWS_MS: "${POLL_FLOWS_MS:-86400000}"
+      MIN_USD: "${MIN_USD:-120}"
       SHOW_FOMO: ${SHOW_FOMO:-}
       MONITOR_API_TOKEN: ${MONITOR_API_TOKEN:-}
       COHORT_LABELS_URL: "http://ct-wallet-alpha-engine:8081/api/pnl/cohort-labels"
       CRAWL_WS_ENDPOINT: ws://signal-scan-chrome-${INSTANCE:-a}:3000
       NANSEN_CRAWL: "on"
       FOMO_PROD_URL: ${FOMO_PROD_URL:-http://fomo-prod:8080}
+      FOMO_SUPPORTED_CHAINS: "${FOMO_SUPPORTED_CHAINS:-1,56,143,4663,5042,8453}"
       FOMO_ALITA_SYNC: ${FOMO_ALITA_SYNC:-off}
       FOMO_ALITA_USER_ID: ${FOMO_ALITA_USER_ID:-2c43be94-b528-5fe2-9dc3-27837e009cc8}
       FOMO_ALITA_POLL_MS: ${FOMO_ALITA_POLL_MS:-900000}
@@ -134,9 +136,8 @@ services:
     environment:
       NGINX_API_UPSTREAM: "signal-scan-api-${INSTANCE:-a}"
     ports:
-      # Instance a bind 127.0.0.1 (BIND=127.0.0.1): chỉ Caddy + daemon (đều ở host)
-      # vào được; công khai duy nhất qua https://signal-scan.duckdns.org.
-      # Instance b giữ BIND=0.0.0.0 để còn truy cập qua IP:8125 (không có entry Caddy).
+      # Instance A binds to loopback; Caddy exposes it on HTTP :18080.
+      # Instance B keeps its direct IP:8125 listener.
       - "${BIND:-127.0.0.1}:${PORT:-8124}:80"
     logging: *default-logging
     depends_on:

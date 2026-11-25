@@ -18,7 +18,7 @@ before(() => {
   config.pollIconMs = 5_000;
   config.sweepPaceFactor = 0.1;
   for (const address of ['caAvatar', 'caRace']) {
-    insertTrackedCa({ address, chain: 'sol', note: '', entryUsd: 100 });
+    insertTrackedCa({ address, chain: 'sol', note: '', entryUsd: 120 });
     const old = new Date(Date.now() - 45 * 86_400_000).toISOString();
     getDb().prepare('UPDATE tracked_cas SET added_at = ? WHERE address = ?').run(old, address);
   }

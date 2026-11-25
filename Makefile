@@ -21,6 +21,7 @@
 #   make fomo-watch-deploy  # deploy/restart only the FOMO swaps poller
 #   make fomo-prod-deploy   # build/restart only the FOMO prod bridge
 #   make ca-lifecycle-deploy # deploy CA admission/retention + affected wallet watchers only
+#   make ca-description-deploy # deploy CA descriptions (dashboard API, public API, web/docs)
 #   make logs / api-log / status / test / firewall
 #
 # Ghi chú:
@@ -35,18 +36,17 @@
 #   chạy full pipeline không cần key.
 # - Instance a: port 8124 KHÔNG publish ra internet (BIND=127.0.0.1) — chỉ Caddy
 #   (host) và daemon (host, --api-url http://127.0.0.1:8124) vào được. Công khai
-#   duy nhất qua https://signal-scan.duckdns.org. Instance b vẫn 0.0.0.0:8125.
-# - UFW trên server hiện INACTIVE — docker publish port trực tiếp qua iptables.
-#   Target `firewall` vẫn chạy `ufw allow` (idempotent, có tác dụng khi ufw được
-#   bật sau này). Nếu từ ngoài vẫn không vào được → kiểm tra firewall panel
-#   của nhà cung cấp VPS.
+#   duy nhất qua HTTP :18080; monitor dùng HTTP :8443. Instance b vẫn 0.0.0.0:8125.
+# - UFW trên server hiện INACTIVE — Docker publish port trực tiếp qua iptables.
+#   `firewall` mở các cổng cấu hình nhưng thực hiện lệnh UFW từ xa.
 # - KHÔNG đụng /root/qd-crawler, /root/trading-monitor (project khác).
 # =====================================================================
 
 HOST      ?= root@167.86.101.228
 GATEWAY_DIR := /root/signal_scan
 SERVER    := 167.86.101.228
-POLL_FLOWS_MS ?= 10800000
+POLL_FLOWS_MS ?= 86400000
+MIN_USD ?= 120
 POLL_SETUP_MS ?= 10800000
 
 # Instance selector: `make deploy INSTANCE=b` = second parallel deployment with its
@@ -63,6 +63,8 @@ SHOW_FOMO ?= on
 BIND ?= 0.0.0.0
 DOMAIN ?=
 FOMO_ALITA_SYNC ?= on
+# Instance B preserves its legacy Solana exclusion; merged A requests Solana balances.
+FOMO_SUPPORTED_CHAINS ?= 1,56,143,4663,5042,8453
 else
 REMOTE_DIR ?= /root/signal_scan
 PORT ?= 8124
@@ -72,29 +74,30 @@ SHOW_CLAN ?= on
 TITLE ?= signal_scan
 SHOW_FOMO ?= on
 BIND ?= 127.0.0.1
-DOMAIN ?= signal-scan.duckdns.org
+DOMAIN ?=
 FOMO_ALITA_SYNC ?= off
+FOMO_SUPPORTED_CHAINS ?= 1,56,143,4663,5042,8453,1399811149
 endif
 FOMO_BRIDGE_PORT ?= 8131
 FOMO_ALITA_USER_ID ?= 2c43be94-b528-5fe2-9dc3-27837e009cc8
 FOMO_ALITA_POLL_MS ?= 900000
 FOMO_ALITA_TAG ?= Alita\ follow
-# URL mà `make test` dùng để kiểm tra TỪ MÁY LOCAL.
-ifeq ($(DOMAIN),)
-BASE ?= http://$(SERVER):$(PORT)
+# Health-check endpoint from the local machine.
+ifeq ($(INSTANCE),a)
+BASE ?= http://$(SERVER):18080
 else
-BASE ?= https://$(DOMAIN)
+BASE ?= http://$(SERVER):$(PORT)
 endif
 LEGACY_CONTAINER := signal_scan
 
 # Passed to every docker compose call so the two instances stay isolated.
-FOMO_RUNTIME_OVERRIDES = $(foreach name,FOMO_UPSTREAM_ENABLED FOMO_REQUEST_QUOTA_MODE FOMO_MAX_REQUESTS_PER_MINUTE FOMO_MAX_REQUESTS_PER_HOUR FOMO_MAX_REQUESTS_PER_DAY,$(if $($(name)),$(name)=$($(name))))
-COMPOSE_ENV := PORT=$(PORT) BIND=$(BIND) DATA_DIR=$(DATA_DIR) COMPOSE_PROJECT_NAME=$(PROJECT) INSTANCE=$(INSTANCE) SHOW_CLAN=$(SHOW_CLAN) TITLE=$(TITLE) SHOW_FOMO=$(SHOW_FOMO) POLL_FLOWS_MS=$(POLL_FLOWS_MS) POLL_SETUP_MS=$(POLL_SETUP_MS) FOMO_BRIDGE_PORT=$(FOMO_BRIDGE_PORT) FOMO_ALITA_SYNC=$(FOMO_ALITA_SYNC) FOMO_ALITA_USER_ID=$(FOMO_ALITA_USER_ID) FOMO_ALITA_POLL_MS=$(FOMO_ALITA_POLL_MS) FOMO_ALITA_TAG=$(FOMO_ALITA_TAG) $(FOMO_RUNTIME_OVERRIDES)
+FOMO_RUNTIME_OVERRIDES = $(foreach name,FOMO_UPSTREAM_ENABLED FOMO_REQUEST_QUOTA_MODE FOMO_MAX_REQUESTS_PER_MINUTE FOMO_MAX_REQUESTS_PER_HOUR FOMO_MAX_REQUESTS_PER_DAY FOMO_SUPPORTED_CHAINS,$(if $($(name)),$(name)=$($(name))))
+COMPOSE_ENV := PORT=$(PORT) BIND=$(BIND) DATA_DIR=$(DATA_DIR) COMPOSE_PROJECT_NAME=$(PROJECT) INSTANCE=$(INSTANCE) SHOW_CLAN=$(SHOW_CLAN) TITLE=$(TITLE) SHOW_FOMO=$(SHOW_FOMO) POLL_FLOWS_MS=$(POLL_FLOWS_MS) POLL_SETUP_MS=$(POLL_SETUP_MS) MIN_USD=$(MIN_USD) FOMO_BRIDGE_PORT=$(FOMO_BRIDGE_PORT) FOMO_ALITA_SYNC=$(FOMO_ALITA_SYNC) FOMO_ALITA_USER_ID=$(FOMO_ALITA_USER_ID) FOMO_ALITA_POLL_MS=$(FOMO_ALITA_POLL_MS) FOMO_ALITA_TAG=$(FOMO_ALITA_TAG) $(FOMO_RUNTIME_OVERRIDES)
 
-# Port cần mở ở ufw: instance a đi qua Caddy (80/443), instance b qua $(PORT).
-FIREWALL_PORTS := $(if $(DOMAIN),80 443,$(PORT))
+# Ports required by this deployment: IP edge and monitor on A; direct B port.
+FIREWALL_PORTS := $(if $(filter a,$(INSTANCE)),18080 8443,$(PORT))
 
-FILES     := Dockerfile nginx.conf docker-compose.yml docker-compose.gateway.yml docker-compose.public-api.yml docker-compose.monitor.yml monitor.caddy .dockerignore package.json package-lock.json tsconfig.json vite.config.ts index.html
+FILES     := Dockerfile nginx.conf docker-compose.yml docker-compose.gateway.yml docker-compose.public-api.yml docker-compose.monitor.yml monitor.caddy deploy/Caddyfile .dockerignore package.json package-lock.json tsconfig.json vite.config.ts index.html
 SSH       := ssh -o BatchMode=yes -o ConnectTimeout=10 $(HOST)
 SCP       := scp -o BatchMode=yes -o ConnectTimeout=10
 RSYNC_SSH := ssh -o BatchMode=yes -o ConnectTimeout=10
@@ -107,6 +110,9 @@ FOMO_RELEASE_FILES := \
 	server/src/config.ts \
 	server/src/db.ts \
 	server/src/fomo-api.ts \
+	server/src/fomo-balance-retry.ts \
+	server/src/fomo-balance-discovery.ts \
+	server/src/fomo-position-reconciliation.ts \
 	server/src/fomo-follow-sync.ts \
 	server/src/poller.ts \
 	server/src/public-api-contract.ts \
@@ -133,7 +139,9 @@ CA_LIFECYCLE_RELEASE_FILES := \
 	server/src/settings.ts \
 	server/src/signals.ts \
 	server/src/fomo-balance-discovery.ts \
+	server/src/fomo-balance-retry.ts \
 	server/src/fomo-api.ts \
+	server/src/fomo-position-reconciliation.ts \
 	server/src/fomo-follow-sync.ts \
 	server/src/public-export-route.ts \
 	server/src/signal-page.ts \
@@ -144,21 +152,37 @@ CA_LIFECYCLE_RELEASE_FILES := \
 	server/src/wallet-holdings-discovery.ts
 
 # Keep Telegram presentation deploy isolated from alert-state and API changes.
-.PHONY: deploy up down restart logs api-log status test firewall ssh-rm gmgn-keygen gmgn-env gmgn-status gateway-up gateway-deploy gateway-chain-sync gateway-down gateway-log monitor-deploy monitor-restart monitor-alerts-deploy monitor-telegram-format-deploy monitor-periodic-report-deploy routing-smoke fomo-prod-deploy fomo-watch-deploy fomo-evm-watch-deploy fomo-rpc-apply fomo-api-deploy fomo-release-deploy watchers-up fresh-retry-deploy market-data-reconcile cohort-labels-api-up nansen-egress-deploy frontend-deploy gmgn-wallet-activity-deploy
+.PHONY: deploy up down restart logs api-log status test firewall ssh-rm gmgn-keygen gmgn-env gmgn-status gateway-up gateway-deploy gateway-chain-sync gateway-down gateway-log monitor-deploy monitor-restart monitor-alerts-deploy monitor-public-site-deploy monitor-telegram-format-deploy monitor-periodic-report-deploy routing-smoke fomo-prod-deploy fomo-watch-deploy fomo-evm-watch-deploy fomo-rpc-apply fomo-api-deploy fomo-release-deploy watchers-up fresh-retry-deploy market-data-reconcile cohort-labels-api-up nansen-egress-deploy frontend-deploy edge-deploy gmgn-wallet-activity-deploy
 .PHONY: wallet-watch-deploy
 .PHONY: ca-lifecycle-deploy ca-lifecycle-watchers-deploy
+.PHONY: snapshot-history-deploy
 .PHONY: wallet-watch-rpc-deploy
 
 # Standalone partner API lifecycle on the selected production host.
 PUBLIC_API_PROJECT := signal_scan_public_api
 PUBLIC_API_COMPOSE = docker compose -p $(PUBLIC_API_PROJECT) -f docker-compose.public-api.yml
-.PHONY: public-api-deploy public-api-bluegreen-deploy public-api-build public-api-up public-api-down public-api-logs public-api-status docs-deploy
+.PHONY: public-api-deploy public-api-bluegreen-deploy public-api-build public-api-up public-api-down public-api-logs public-api-status docs-deploy api-docs-web-deploy
 .PHONY: public-api-runtime-deploy
+.PHONY: ca-description-deploy
+.PHONY: ca-export-deploy
+CA_EXPORT_RELEASE_FILES := \
+	server/src/api.ts \
+	server/src/auth.ts \
+	server/src/index.ts \
+	server/src/signals.ts \
+	server/src/ca-export-cache.ts \
+	server/src/ca-export-data.ts \
+	server/src/ca-export-route.ts \
+	server/src/ca-export-worker.ts \
+	src/App.tsx \
+	src/services/restDataStore.ts \
+	src/components/CaExportButton.tsx \
+	src/components/TokenDescriptionRow.tsx
 PUBLIC_API_FOMO_DATA_DIR ?= $(REMOTE_DIR)/$(DATA_DIR)
 
 public-api-bluegreen-deploy:
 	@test "$(INSTANCE)" = a || { echo 'public-api-bluegreen-deploy is restricted to INSTANCE=a'; exit 1; }
-	rsync -azcR -e "$(RSYNC_SSH)" docker-compose.public-api.yml server/Dockerfile.public-api server/package.json server/package-lock.json server/src/api.ts server/src/crawl.ts server/src/db.ts server/src/http-lifecycle.ts server/src/public-api.ts server/src/public-api-contract.ts server/src/public-export-route.ts server/src/public-export-server.ts server/src/public-export-snapshot.ts server/src/public-export-snapshot-worker.ts server/src/public-export.ts deploy/bluegreen/public-api.sh $(HOST):$(REMOTE_DIR)/
+	rsync -azcR -e "$(RSYNC_SSH)" docker-compose.public-api.yml server/Dockerfile.public-api server/package.json server/package-lock.json server/src/api.ts server/src/crawl.ts server/src/db.ts server/src/signals.ts server/src/detail.ts server/src/gmgn-fw.ts server/src/http-lifecycle.ts server/src/log.ts server/src/http-observability.ts server/src/public-api.ts server/src/public-api-workers.ts server/src/public-api-contract.ts server/src/public-export-route.ts server/src/public-export-server.ts server/src/public-export-snapshot.ts server/src/public-export-snapshot-worker.ts server/src/public-export-pool.ts server/src/public-export-request-worker.ts server/src/public-export.ts deploy/bluegreen/public-api.sh $(HOST):$(REMOTE_DIR)/
 	$(SSH) "cd $(REMOTE_DIR) && PUBLIC_API_A_DATA_DIR='$(REMOTE_DIR)/$(DATA_DIR)' PUBLIC_API_FOMO_DATA_DIR='$(PUBLIC_API_FOMO_DATA_DIR)' bash deploy/bluegreen/public-api.sh"
 
 public-api-runtime-deploy: public-api-bluegreen-deploy
@@ -187,6 +211,12 @@ public-api-deploy:
 	@test "$(INSTANCE)" = a || { echo 'public-api-deploy currently publishes through instance A only'; exit 1; }
 	@$(MAKE) public-api-bluegreen-deploy INSTANCE=a
 
+# Install the IP:port Caddy edge configuration on the host.
+edge-deploy:
+	$(SCP) deploy/Caddyfile $(HOST):/tmp/signal-scan-Caddyfile
+	$(SCP) monitor.caddy $(HOST):/tmp/signal-scan-monitor.caddy
+	$(SCP) deploy/ip-edge.sh $(HOST):/tmp/signal-scan-ip-edge.sh
+	$(SSH) 'set -eu; install -m 0755 /tmp/signal-scan-ip-edge.sh /tmp/signal-scan-ip-edge.run; if /tmp/signal-scan-ip-edge.run /tmp/signal-scan-Caddyfile /tmp/signal-scan-monitor.caddy; then rm -f /tmp/signal-scan-ip-edge.run; else status=$$?; rm -f /tmp/signal-scan-ip-edge.run; exit "$$status"; fi'
 # Publish the static developer docs (public/) through instance A's web container.
 # Rebuilds/recreates `web` only: the API and public-api containers are untouched.
 docs-deploy:
@@ -196,12 +226,53 @@ docs-deploy:
 	@sleep 2
 	@for page in api-docs.html feature-history.html docs.css; do curl -fsS -o /dev/null -w "== HTTP %{http_code} — $(BASE)/$$page\n" "$(BASE)/$$page"; done
 
+# Publish only the public API reference page; leave other local public/ edits alone.
+api-docs-web-deploy:
+	@test "$(INSTANCE)" = a || { echo 'api-docs-web-deploy is restricted to INSTANCE=a'; exit 1; }
+	rsync -azc -e "$(RSYNC_SSH)" public/api-docs.html $(HOST):$(REMOTE_DIR)/public/
+	$(SSH) "cd $(REMOTE_DIR) && if [ -f /root/signal-scan-monitor/monitor.env ]; then $(COMPOSE_ENV) docker compose --env-file .env --env-file /root/signal-scan-monitor/monitor.env config --quiet && $(COMPOSE_ENV) docker compose --env-file .env --env-file /root/signal-scan-monitor/monitor.env build web && $(COMPOSE_ENV) docker compose --env-file .env --env-file /root/signal-scan-monitor/monitor.env up -d --no-deps --force-recreate web; else $(COMPOSE_ENV) docker compose config --quiet && $(COMPOSE_ENV) docker compose build web && $(COMPOSE_ENV) docker compose up -d --no-deps --force-recreate web; fi"
+	@curl -fsS -o /dev/null -w "== HTTP %{http_code} — $(BASE)/api-docs.html\n" "$(BASE)/api-docs.html"
+
+# Deploy only the stored CA description API, summary UI, and public API reference.
+# Reuse the existing server-side blue-green script without syncing its local changes.
+ca-description-deploy:
+	@test "$(INSTANCE)" = a || { echo 'ca-description-deploy is restricted to INSTANCE=a'; exit 1; }
+	rsync -azcR -e "$(RSYNC_SSH)" server/src/api.ts server/src/auth.ts server/src/db.ts server/src/token-description.ts server/src/public-api.ts server/src/public-api-contract.ts server/src/public-export.ts server/src/public-export-route.ts server/src/public-export-server.ts src/types.ts src/services/dataStore.ts src/services/restDataStore.ts src/components/SignalTable.tsx src/components/TokenDescriptionRow.tsx src/index.css public/api-docs.html $(HOST):$(REMOTE_DIR)/
+	$(SSH) "cd $(REMOTE_DIR) && if [ -f /root/signal-scan-monitor/monitor.env ]; then $(COMPOSE_ENV) docker compose --env-file .env --env-file /root/signal-scan-monitor/monitor.env config --quiet && $(COMPOSE_ENV) docker compose --env-file .env --env-file /root/signal-scan-monitor/monitor.env build api && $(COMPOSE_ENV) docker compose --env-file .env --env-file /root/signal-scan-monitor/monitor.env up -d --no-deps --force-recreate api; else $(COMPOSE_ENV) docker compose config --quiet && $(COMPOSE_ENV) docker compose build api && $(COMPOSE_ENV) docker compose up -d --no-deps --force-recreate api; fi && timeout 120 sh -c 'until curl -fsS http://127.0.0.1:8124/api/health >/dev/null; do sleep 3; done'"
+	$(SSH) "cd $(REMOTE_DIR) && PUBLIC_API_A_DATA_DIR='$(REMOTE_DIR)/$(DATA_DIR)' PUBLIC_API_FOMO_DATA_DIR='$(PUBLIC_API_FOMO_DATA_DIR)' bash deploy/bluegreen/public-api.sh && curl -fsS http://127.0.0.1:18080/api/v1/status >/dev/null"
+	$(SSH) "cd $(REMOTE_DIR) && if [ -f /root/signal-scan-monitor/monitor.env ]; then $(COMPOSE_ENV) docker compose --env-file .env --env-file /root/signal-scan-monitor/monitor.env config --quiet && $(COMPOSE_ENV) docker compose --env-file .env --env-file /root/signal-scan-monitor/monitor.env build web && $(COMPOSE_ENV) docker compose --env-file .env --env-file /root/signal-scan-monitor/monitor.env up -d --no-deps --force-recreate web; else $(COMPOSE_ENV) docker compose config --quiet && $(COMPOSE_ENV) docker compose build web && $(COMPOSE_ENV) docker compose up -d --no-deps --force-recreate web; fi && timeout 60 sh -c 'until curl -fsS http://127.0.0.1:8124/api-docs.html >/dev/null; do sleep 2; done'"
+
+
+# Deploy only CA export and description-link source files; keep other worktree changes untouched.
+ca-export-deploy:
+	@test "$(INSTANCE)" = a || { echo 'ca-export-deploy is restricted to INSTANCE=a'; exit 1; }
+	$(SSH) 'set -eu; cd $(REMOTE_DIR); stamp=$$(date -u +%Y%m%dT%H%M%SZ); backup=deploy-backups/ca-export-$$stamp; install -d -m 0700 "$$backup"; for f in $(CA_EXPORT_RELEASE_FILES); do if [ -f "$$f" ]; then install -d -m 0700 "$$backup/$${f%/*}"; cp -p "$$f" "$$backup/$$f"; fi; done; printf "source backup: %s/%s\n" "$(REMOTE_DIR)" "$$backup"'
+	rsync -azcR -e "$(RSYNC_SSH)" $(CA_EXPORT_RELEASE_FILES) $(HOST):$(REMOTE_DIR)/
+	$(SSH) "cd $(REMOTE_DIR) && if [ -f /root/signal-scan-monitor/monitor.env ]; then $(COMPOSE_ENV) docker compose --env-file .env --env-file /root/signal-scan-monitor/monitor.env config --quiet && $(COMPOSE_ENV) docker compose --env-file .env --env-file /root/signal-scan-monitor/monitor.env build api web && $(COMPOSE_ENV) docker compose --env-file .env --env-file /root/signal-scan-monitor/monitor.env up -d --no-deps --force-recreate api web; else $(COMPOSE_ENV) docker compose config --quiet && $(COMPOSE_ENV) docker compose build api web && $(COMPOSE_ENV) docker compose up -d --no-deps --force-recreate api web; fi"
+	$(SSH) 'set -eu; cd $(REMOTE_DIR); for attempt in $$(seq 1 30); do if curl -fsS http://127.0.0.1:8124/api/health >/dev/null; then break; fi; if [ "$$attempt" -eq 30 ]; then echo "instance A API health check failed"; exit 1; fi; sleep 1; done; test "$$(curl -sS -o /dev/null -w "%{http_code}" http://127.0.0.1:8124/)" = 200; export_status=$$(curl -sS -o /dev/null -w "%{http_code}" http://127.0.0.1:8124/api/exports/cas.csv); test "$$export_status" = 401; $(COMPOSE_ENV) docker compose ps api web fomo-prod; echo "instance A API, web and protected export route OK"'
+
+.PHONY: gmgn-fw-deploy
+GMGN_FW_RELEASE_FILES := \
+	server/src/api.ts server/src/detail.ts server/src/gmgn-fw.ts server/src/poller.ts server/src/signals.ts \
+	server/src/providers/composite.ts server/src/providers/gmgn.ts server/src/providers/provider.ts \
+	src/components/FocusedCaDetails.tsx src/components/FreshWalletChart.tsx src/components/SignalTable.tsx \
+	src/components/TokenDetailPage.tsx src/lib/signalMetrics.ts src/types.ts
+
+# Build all consumers before recreating only the market writer, dashboard API and web.
+gmgn-fw-deploy:
+	@test "$(INSTANCE)" = a || { echo 'gmgn-fw-deploy is restricted to INSTANCE=a'; exit 1; }
+	$(SSH) 'set -eu; cd $(REMOTE_DIR); stamp=$$(date -u +%Y%m%dT%H%M%SZ); backup=deploy-backups/gmgn-fw-$$stamp; install -d -m 0700 "$$backup"; for f in $(GMGN_FW_RELEASE_FILES); do if [ -f "$$f" ]; then install -d -m 0700 "$$backup/$${f%/*}"; cp -p "$$f" "$$backup/$$f"; fi; done; for svc in gateway api web; do image=$$(docker inspect -f "{{.Image}}" "signal_scan-$$svc-1"); docker image tag "$$image" "signal_scan-$$svc:rollback-$$stamp"; done; printf "source backup: %s/%s\n" "$(REMOTE_DIR)" "$$backup"'
+	rsync -azcR -e "$(RSYNC_SSH)" $(GMGN_FW_RELEASE_FILES) $(HOST):$(REMOTE_DIR)/
+	$(SSH) 'set -eu; cd $(REMOTE_DIR); export $(COMPOSE_ENV); set --; gateway_env=; if [ -f /root/signal-scan-monitor/monitor.env ]; then set -- --env-file .env --env-file /root/signal-scan-monitor/monitor.env; gateway_env=/root/signal-scan-monitor/monitor.env; fi; gateway_compose() { if [ -n "$$gateway_env" ]; then docker compose --env-file "$$gateway_env" -f docker-compose.gateway.yml "$$@"; else docker compose -f docker-compose.gateway.yml "$$@"; fi; }; gateway_compose config --quiet; docker compose "$$@" config --quiet; gateway_compose build gateway; docker compose "$$@" build api web; gateway_compose up -d --no-deps gateway; docker compose "$$@" up -d --no-deps api web'
+
 # Sync the frontend source and recreate only the web container (keeps API and WIP services untouched).
+FRONTEND_RELEASE_FILES ?= src
 frontend-deploy:
 	@test "$(INSTANCE)" = a || { echo 'frontend-deploy is restricted to INSTANCE=a'; exit 1; }
-	rsync -azc -e "$(RSYNC_SSH)" src $(HOST):$(REMOTE_DIR)/
+	rsync -azcR -e "$(RSYNC_SSH)" $(FRONTEND_RELEASE_FILES) $(HOST):$(REMOTE_DIR)/
 	$(SSH) "cd $(REMOTE_DIR) && if [ -f /root/signal-scan-monitor/monitor.env ]; then $(COMPOSE_ENV) docker compose --env-file .env --env-file /root/signal-scan-monitor/monitor.env config --quiet && $(COMPOSE_ENV) docker compose --env-file .env --env-file /root/signal-scan-monitor/monitor.env build web && $(COMPOSE_ENV) docker compose --env-file .env --env-file /root/signal-scan-monitor/monitor.env up -d --no-deps --force-recreate web; else $(COMPOSE_ENV) docker compose config --quiet && $(COMPOSE_ENV) docker compose build web && $(COMPOSE_ENV) docker compose up -d --no-deps --force-recreate web; fi"
 	$(SSH) "curl -fsS http://127.0.0.1:8124/api/health >/dev/null && echo 'instance A API health OK'"
+
 
 routing-smoke:
 	$(SSH) 'bash -s' < scripts/test_instance_routing.sh
@@ -221,6 +292,14 @@ fresh-retry-deploy:
 	sleep 3
 	$(SSH) "curl -fsS http://127.0.0.1:8124/api/health >/dev/null && echo 'instance A API health OK'"
 
+# Deploy only the T100 cadence and persistent BUY admission threshold on API A.
+t100-buy-threshold-deploy:
+	@test "$(INSTANCE)" = a || { echo 't100-buy-threshold-deploy is restricted to INSTANCE=a'; exit 1; }
+	$(SSH) 'set -eu; cd $(REMOTE_DIR); stamp=$$(date -u +%Y%m%dT%H%M%SZ); backup=deploy-backups/t100-buy-threshold-$$stamp; install -d -m 0700 "$$backup/server/src"; cp -p server/src/config.ts "$$backup/server/src/config.ts"; cp -p docker-compose.yml "$$backup/docker-compose.yml"; printf "source backup: %s/%s\n" "$(REMOTE_DIR)" "$$backup"'
+	rsync -azcR -e "$(RSYNC_SSH)" server/src/config.ts docker-compose.yml $(HOST):$(REMOTE_DIR)/
+	$(SSH) "cd $(REMOTE_DIR) && if [ -f /root/signal-scan-monitor/monitor.env ]; then $(COMPOSE_ENV) docker compose --env-file /root/signal-scan-monitor/monitor.env -f docker-compose.yml config --quiet && $(COMPOSE_ENV) docker compose --env-file /root/signal-scan-monitor/monitor.env -f docker-compose.yml build api && $(COMPOSE_ENV) docker compose --env-file /root/signal-scan-monitor/monitor.env -f docker-compose.yml up -d --no-deps --force-recreate api; else $(COMPOSE_ENV) docker compose -f docker-compose.yml config --quiet && $(COMPOSE_ENV) docker compose -f docker-compose.yml build api && $(COMPOSE_ENV) docker compose -f docker-compose.yml up -d --no-deps --force-recreate api; fi"
+	$(SSH) "set -eu; for attempt in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30; do curl -fsS http://127.0.0.1:8124/api/health >/dev/null 2>&1 && break; if [ \$$attempt -eq 30 ]; then echo 'instance A API health check failed'; exit 1; fi; sleep 1; done; python3 -c 'import sqlite3; c=sqlite3.connect(\"/root/signal_scan/data/signal_scan.db\", timeout=10); c.execute(\"PRAGMA busy_timeout=10000\"); c.execute(\"BEGIN IMMEDIATE\"); c.execute(\"INSERT INTO settings(key,value) VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value\", (\"minUsd\", \"120\")); c.commit(); v=c.execute(\"SELECT value FROM settings WHERE key=?\", (\"minUsd\",)).fetchone()[0]; assert v == \"120\", v; print(\"persisted minUsd=\" + v); c.close()'; flows=\$$(docker exec signal_scan-api-1 node --input-type=module -e 'import {config} from \"./dist/config.js\"; console.log(config.pollFlowsMs)'); test \"\$$flows\" = 86400000; printf 'instance A API healthy; pollFlowsMs=%s; minUsd=120\n' \"\$$flows\""
+
 # Deploy only the FOMO API and alert/telemetry backend files listed above.
 fomo-api-deploy:
 	@test "$(INSTANCE)" = a -o "$(INSTANCE)" = b || { echo 'fomo-api-deploy supports INSTANCE=a|b'; exit 1; }
@@ -228,6 +307,13 @@ fomo-api-deploy:
 	$(SSH) "cd $(REMOTE_DIR) && if [ -f /root/signal-scan-monitor/monitor.env ]; then $(COMPOSE_ENV) docker compose --env-file /root/signal-scan-monitor/monitor.env config --quiet && $(COMPOSE_ENV) docker compose --env-file /root/signal-scan-monitor/monitor.env build api && $(COMPOSE_ENV) docker compose --env-file /root/signal-scan-monitor/monitor.env up -d --no-deps --force-recreate api; else $(COMPOSE_ENV) docker compose config --quiet && $(COMPOSE_ENV) docker compose build api && $(COMPOSE_ENV) docker compose up -d --no-deps --force-recreate api; fi"
 	sleep 3
 	$(SSH) "curl -fsS http://127.0.0.1:$(PORT)/api/health >/dev/null && echo 'instance $(INSTANCE) API health OK'"
+
+# Deploy only the uncapped token snapshot writer to production instance A.
+snapshot-history-deploy:
+	@test "$(INSTANCE)" = a || { echo 'snapshot-history-deploy is restricted to INSTANCE=a'; exit 1; }
+	$(SSH) 'set -eu; cd $(REMOTE_DIR); stamp=$$(date -u +%Y%m%dT%H%M%SZ); backup=deploy-backups/snapshot-history-$$stamp/server/src; install -d -m 0700 "$$backup"; cp -p server/src/ingest.ts "$$backup/ingest.ts"; printf "source backup: %s/deploy-backups/snapshot-history-%s/server/src/ingest.ts\\n" "$(REMOTE_DIR)" "$$stamp"'
+	rsync -azcR -e "$(RSYNC_SSH)" server/src/ingest.ts $(HOST):$(REMOTE_DIR)/
+	$(SSH) 'set -eu; cd $(REMOTE_DIR); if [ -f /root/signal-scan-monitor/monitor.env ]; then $(COMPOSE_ENV) docker compose --env-file /root/signal-scan-monitor/monitor.env config --quiet; $(COMPOSE_ENV) docker compose --env-file /root/signal-scan-monitor/monitor.env build api; $(COMPOSE_ENV) docker compose --env-file /root/signal-scan-monitor/monitor.env up -d --no-deps --force-recreate api; else $(COMPOSE_ENV) docker compose config --quiet; $(COMPOSE_ENV) docker compose build api; $(COMPOSE_ENV) docker compose up -d --no-deps --force-recreate api; fi; for attempt in $$(seq 1 30); do curl -fsS http://127.0.0.1:$(PORT)/api/health >/dev/null 2>&1 && break; if [ "$$attempt" -eq 30 ]; then echo "API health check failed"; exit 1; fi; sleep 1; done; echo "instance $(INSTANCE) API health OK"'
 
 # Ship only CA lifecycle/admission and wallet-discovery server sources; no web,
 # gateway, B instance, or unrelated rsync --delete scope.
@@ -257,10 +343,10 @@ fomo-release-deploy:
 
 
 wallet-watch-deploy:
-	$(SSH) 'set -eu; test -x /opt/wallet-watch/venv/bin/python; test -f /opt/wallet-watch/watchers/sol/feed.py; test -f /opt/wallet-watch/watchers/sol/classify.py; test -f /opt/wallet-watch/watchers/common/emit.py; systemctl is-active --quiet wallet-watch.service; curl -fsS http://127.0.0.1:8124/api/health >/dev/null; stamp=$$(date +%Y%m%d%H%M%S); for rel in watchers/sol/feed.py watchers/sol/classify.py watchers/sol/recovery.py watchers/common/emit.py; do src=/opt/wallet-watch/$$rel; if [ -f "$$src" ]; then cp -p "$$src" "$$src.pre-recovery-$$stamp"; fi; done; printf "watcher backups: *pre-recovery-%s\\n" "$$stamp"'
+	$(SSH) 'set -eu; test -x /opt/wallet-watch/venv/bin/python; test -f /opt/wallet-watch/watchers/sol/feed.py; test -f /opt/wallet-watch/watchers/sol/classify.py; test -f /opt/wallet-watch/watchers/common/emit.py; test -f /opt/wallet-watch/watchers/common/price.py; systemctl is-active --quiet wallet-watch.service; curl -fsS http://127.0.0.1:8124/api/health >/dev/null; stamp=$$(date +%Y%m%d%H%M%S); for rel in watchers/sol/feed.py watchers/sol/classify.py watchers/sol/recovery.py watchers/common/emit.py watchers/common/price.py; do src=/opt/wallet-watch/$$rel; if [ -f "$$src" ]; then cp -p "$$src" "$$src.pre-recovery-$$stamp"; fi; done; printf "watcher backups: *pre-recovery-%s\\n" "$$stamp"'
 	$(SCP) watchers/sol/feed.py watchers/sol/classify.py watchers/sol/recovery.py $(HOST):/opt/wallet-watch/watchers/sol/
-	$(SCP) watchers/common/emit.py $(HOST):/opt/wallet-watch/watchers/common/
-	$(SSH) "set -eu; /opt/wallet-watch/venv/bin/python -m py_compile /opt/wallet-watch/watchers/sol/feed.py /opt/wallet-watch/watchers/sol/recovery.py /opt/wallet-watch/watchers/sol/classify.py /opt/wallet-watch/watchers/common/emit.py; systemctl restart wallet-watch.service; systemctl is-active --quiet wallet-watch.service; systemctl show wallet-watch.service -p ActiveState -p MainPID"
+	$(SCP) watchers/common/emit.py watchers/common/price.py $(HOST):/opt/wallet-watch/watchers/common/
+	$(SSH) "set -eu; /opt/wallet-watch/venv/bin/python -m py_compile /opt/wallet-watch/watchers/sol/feed.py /opt/wallet-watch/watchers/sol/recovery.py /opt/wallet-watch/watchers/sol/classify.py /opt/wallet-watch/watchers/common/emit.py /opt/wallet-watch/watchers/common/price.py; systemctl restart wallet-watch.service; systemctl is-active --quiet wallet-watch.service; systemctl show wallet-watch.service -p ActiveState -p MainPID"
 
 wallet-watch-rpc-deploy:
 	$(SSH) 'set -eu; systemctl is-active --quiet wallet-watch.service; curl -fsS http://127.0.0.1:8124/api/health >/dev/null; install -d -o root -g root -m 0755 /opt/wallet-watch/deploy'
@@ -344,6 +430,64 @@ nansen-efficiency-gateway-deploy:
 	rsync -azcR -e "$(RSYNC_SSH)" server/src/gateway/app.ts server/src/gateway/credit.ts server/src/gateway/nansen.ts $(HOST):$(GATEWAY_DIR)/
 	$(SSH) "set -eu; cd $(GATEWAY_DIR); if [ -f /root/signal-scan-monitor/monitor.env ]; then docker compose --env-file /root/signal-scan-monitor/monitor.env -f docker-compose.gateway.yml config --quiet && docker compose --env-file /root/signal-scan-monitor/monitor.env -f docker-compose.gateway.yml build gateway && docker compose --env-file /root/signal-scan-monitor/monitor.env -f docker-compose.gateway.yml up -d --no-deps --force-recreate gateway; else docker compose -f docker-compose.gateway.yml config --quiet && docker compose -f docker-compose.gateway.yml build gateway && docker compose -f docker-compose.gateway.yml up -d --no-deps --force-recreate gateway; fi"
 
+
+.PHONY: nansen-fw-gateway-deploy
+# Ship only the FW query pause; leave API, browser, and tunnel untouched.
+nansen-fw-gateway-deploy:
+	@test "$(INSTANCE)" = a || { echo 'nansen-fw-gateway-deploy is restricted to INSTANCE=a'; exit 1; }
+	$(SSH) 'set -eu; cd $(GATEWAY_DIR); stamp=$$(date -u +%Y%m%dT%H%M%SZ); backup=deploy-backups/nansen-fw-$$stamp; install -d -m 0700 "$$backup/server/src/gateway"; cp -p server/src/gateway/door.ts "$$backup/server/src/gateway/door.ts"; docker image tag signal_scan-gateway "signal_scan-gateway:rollback-$$stamp"; printf "gateway backup: %s/%s\\n" "$(GATEWAY_DIR)" "$$backup"'
+	rsync -azcR -e "$(RSYNC_SSH)" server/src/gateway/door.ts $(HOST):$(GATEWAY_DIR)/
+	$(SSH) 'set -eu; cd $(GATEWAY_DIR); set -- -f docker-compose.gateway.yml; if [ -f /root/signal-scan-monitor/monitor.env ]; then set -- --env-file /root/signal-scan-monitor/monitor.env "$$@"; fi; docker compose "$$@" config --quiet; docker compose "$$@" build gateway; docker compose "$$@" up -d --no-deps --force-recreate gateway'
+
+.PHONY: nansen-source-retry-deploy
+# Ship only the shared Nansen collector retry/freshness fix; leave API and browser untouched.
+nansen-source-retry-deploy:
+	@test "$(INSTANCE)" = a || { echo 'nansen-source-retry-deploy is restricted to INSTANCE=a'; exit 1; }
+	$(SSH) 'set -eu; cd $(GATEWAY_DIR); stamp=$$(date -u +%Y%m%dT%H%M%SZ); backup=deploy-backups/nansen-source-retry-$$stamp; install -d -m 0700 "$$backup/server/src"; cp -p server/src/poller.ts "$$backup/server/src/poller.ts"; docker image tag signal_scan-gateway "signal_scan-gateway:rollback-$$stamp"; printf "gateway backup: %s/%s\\n" "$(GATEWAY_DIR)" "$$backup"'
+	rsync -azcR -e "$(RSYNC_SSH)" server/src/poller.ts $(HOST):$(GATEWAY_DIR)/
+	$(SSH) 'set -eu; cd $(GATEWAY_DIR); if [ -f /root/signal-scan-monitor/monitor.env ]; then docker compose --env-file /root/signal-scan-monitor/monitor.env -f docker-compose.gateway.yml config --quiet && docker compose --env-file /root/signal-scan-monitor/monitor.env -f docker-compose.gateway.yml build gateway && docker compose --env-file /root/signal-scan-monitor/monitor.env -f docker-compose.gateway.yml up -d --no-deps --force-recreate gateway; else docker compose -f docker-compose.gateway.yml config --quiet && docker compose -f docker-compose.gateway.yml build gateway && docker compose -f docker-compose.gateway.yml up -d --no-deps --force-recreate gateway; fi; attempt=0; until curl -fsS --max-time 5 http://127.0.0.1:8130/health >/dev/null 2>&1; do attempt=$$((attempt + 1)); if [ $$attempt -ge 30 ]; then curl -fsS --max-time 10 http://127.0.0.1:8130/health >/dev/null; exit 1; fi; sleep 2; done'
+
+.PHONY: nansen-cache-retention-deploy
+# Ship only the cache retention fix to the shared gateway on instance A.
+nansen-cache-retention-deploy:
+	@test "$(INSTANCE)" = a || { echo 'nansen-cache-retention-deploy is restricted to INSTANCE=a'; exit 1; }
+	$(SSH) 'set -eu; cd $(GATEWAY_DIR); stamp=$$(date -u +%Y%m%dT%H%M%SZ); backup=deploy-backups/nansen-cache-retention-$$stamp; install -d -m 0700 "$$backup/server/src"; cp -p server/src/setup-cache.ts server/src/poller.ts "$$backup/server/src/"; image=$$(docker inspect -f "{{.Image}}" signal_scan-gateway-1); docker image tag "$$image" "signal_scan-gateway:rollback-$$stamp"; printf "gateway backup: %s/%s\\n" "$(GATEWAY_DIR)" "$$backup"'
+	rsync -azcR -e "$(RSYNC_SSH)" server/src/setup-cache.ts server/src/poller.ts $(HOST):$(GATEWAY_DIR)/
+	$(SSH) 'set -eu; cd $(GATEWAY_DIR); set -- -f docker-compose.gateway.yml; if [ -f /root/signal-scan-monitor/monitor.env ]; then set -- --env-file /root/signal-scan-monitor/monitor.env "$$@"; fi; docker compose "$$@" config --quiet; docker compose "$$@" build gateway; docker compose "$$@" up -d --no-deps --force-recreate gateway; attempt=0; until curl -fsS --max-time 5 http://127.0.0.1:8130/health >/dev/null; do attempt=$$((attempt + 1)); if [ $$attempt -ge 30 ]; then exit 1; fi; sleep 2; done'
+
+.PHONY: t100-evidence-deploy
+T100_GATEWAY_FILES := server/src/db.ts server/src/ingest.ts server/src/poller.ts server/src/snapshot.ts server/src/t100-evidence.ts server/src/gateway/app.ts server/src/gateway/main.ts server/src/public-api-contract.ts
+T100_WEB_FILES := src/components/T100Chart.tsx src/components/MetricHistoryChart.tsx src/lib/chartHistory.ts src/lib/format.ts src/types.ts
+t100-evidence-deploy:
+	@test "$(INSTANCE)" = a || { echo 't100-evidence-deploy is restricted to INSTANCE=a'; exit 1; }
+	$(SSH) 'set -eu; cd $(GATEWAY_DIR); stamp=$$(date -u +%Y%m%dT%H%M%SZ); backup=deploy-backups/t100-evidence-$$stamp; install -d -m 0700 "$$backup"; for f in $(T100_GATEWAY_FILES) $(T100_WEB_FILES); do if [ -f "$$f" ]; then cp --parents -p "$$f" "$$backup/"; fi; done; for svc in gateway web; do image=$$(docker inspect -f "{{.Image}}" "signal_scan-$$svc-1"); docker image tag "$$image" "signal_scan-$$svc:rollback-$$stamp"; done; printf "T100 backup: %s/%s\\n" "$(GATEWAY_DIR)" "$$backup"'
+	rsync -azcR -e "$(RSYNC_SSH)" $(T100_GATEWAY_FILES) $(T100_WEB_FILES) $(HOST):$(GATEWAY_DIR)/
+	$(SSH) 'set -eu; cd $(GATEWAY_DIR); set -- -f docker-compose.gateway.yml; if [ -f /root/signal-scan-monitor/monitor.env ]; then set -- --env-file /root/signal-scan-monitor/monitor.env "$$@"; fi; docker compose "$$@" config --quiet; docker compose "$$@" build gateway; docker compose "$$@" up -d --no-deps --force-recreate gateway; attempt=0; until curl -fsS --max-time 5 http://127.0.0.1:8130/health >/dev/null; do attempt=$$((attempt + 1)); if [ $$attempt -ge 30 ]; then exit 1; fi; sleep 2; done'
+	$(SSH) "set -eu; cd $(REMOTE_DIR); if [ -f /root/signal-scan-monitor/monitor.env ]; then $(COMPOSE_ENV) docker compose --env-file .env --env-file /root/signal-scan-monitor/monitor.env build web && $(COMPOSE_ENV) docker compose --env-file .env --env-file /root/signal-scan-monitor/monitor.env up -d --no-deps --force-recreate web; else $(COMPOSE_ENV) docker compose build web && $(COMPOSE_ENV) docker compose up -d --no-deps --force-recreate web; fi"
+
+.PHONY: nansen-lf-deploy
+# Install the LF pause switch; persist its state in instance A's gateway env.
+nansen-lf-deploy: LF_PAUSED ?= 1
+nansen-lf-deploy:
+	@test "$(INSTANCE)" = a || { echo 'nansen-lf-deploy is restricted to INSTANCE=a'; exit 1; }
+	@case "$(LF_PAUSED)" in 0|1) ;; *) echo 'LF_PAUSED must be 0 or 1'; exit 1;; esac
+	$(SSH) 'set -eu; cd $(GATEWAY_DIR); stamp=$$(date -u +%Y%m%dT%H%M%SZ); backup=deploy-backups/nansen-lf-$$stamp; install -d -m 0700 "$$backup/server/src"; cp -p server/src/config.ts server/src/poller.ts "$$backup/server/src/"; cp -p /root/signal-scan-gateway/gateway.env "$$backup/"; image=$$(docker inspect -f "{{.Image}}" signal_scan-gateway-1); docker image tag "$$image" "signal_scan-gateway:rollback-$$stamp"; printf "gateway backup: %s/%s\n" "$(GATEWAY_DIR)" "$$backup"'
+	rsync -azcR -e "$(RSYNC_SSH)" server/src/config.ts server/src/poller.ts $(HOST):$(GATEWAY_DIR)/
+	$(SSH) 'set -eu; cd $(GATEWAY_DIR); set -- -f docker-compose.gateway.yml; if [ -f /root/signal-scan-monitor/monitor.env ]; then set -- --env-file /root/signal-scan-monitor/monitor.env "$$@"; fi; \
+	docker compose "$$@" config --quiet; docker compose "$$@" build gateway; \
+	envfile=/root/signal-scan-gateway/gateway.env; tmp=$$(mktemp "$$envfile.XXXXXX"); trap "rm -f \"$$tmp\"" EXIT; \
+	awk '"'"'!/^[[:space:]]*(export[[:space:]]+)?NANSEN_LF_PAUSED[[:space:]]*=/'"'"' "$$envfile" > "$$tmp"; printf "NANSEN_LF_PAUSED=%s\n" "$(LF_PAUSED)" >> "$$tmp"; mv "$$tmp" "$$envfile"; \
+	docker compose "$$@" up -d --no-deps --force-recreate gateway; \
+	attempt=0; until curl -fsS --max-time 5 http://127.0.0.1:8130/health >/dev/null; do attempt=$$((attempt + 1)); if [ $$attempt -ge 30 ]; then exit 1; fi; sleep 2; done'
+
+.PHONY: nansen-account-alert-deploy
+# Ship only the free Nansen account-balance probe needed by monitor resource alerts.
+nansen-account-alert-deploy:
+	@test "$(INSTANCE)" = a || { echo 'nansen-account-alert-deploy is restricted to INSTANCE=a'; exit 1; }
+	$(SSH) 'set -eu; cd $(GATEWAY_DIR); stamp=$$(date -u +%Y%m%dT%H%M%SZ); backup=deploy-backups/nansen-account-alert-$$stamp; install -d -m 0700 "$$backup/server/src/gateway"; cp -p server/src/gateway/app.ts "$$backup/server/src/gateway/app.ts"; docker image tag signal_scan-gateway "signal_scan-gateway:rollback-$$stamp"; printf "gateway backup: %s/%s\\n" "$(GATEWAY_DIR)" "$$backup"'
+	rsync -azcR -e "$(RSYNC_SSH)" server/src/gateway/app.ts server/src/gateway/nansen-account.ts $(HOST):$(GATEWAY_DIR)/
+	$(SSH) "set -eu; cd $(GATEWAY_DIR); if [ -f /root/signal-scan-monitor/monitor.env ]; then docker compose --env-file /root/signal-scan-monitor/monitor.env -f docker-compose.gateway.yml config --quiet && docker compose --env-file /root/signal-scan-monitor/monitor.env -f docker-compose.gateway.yml build gateway && docker compose --env-file /root/signal-scan-monitor/monitor.env -f docker-compose.gateway.yml up -d --no-deps --force-recreate gateway; else docker compose -f docker-compose.gateway.yml config --quiet && docker compose -f docker-compose.gateway.yml build gateway && docker compose -f docker-compose.gateway.yml up -d --no-deps --force-recreate gateway; fi"
+
 # Deploy only the GMGN wallet-activity gateway change; no API/web source is synced.
 gmgn-wallet-activity-deploy:
 	rsync -azcR -e "$(RSYNC_SSH)" server/src/gateway/gmgn.ts server/src/gateway/app.ts $(HOST):$(GATEWAY_DIR)/
@@ -375,7 +519,7 @@ gateway-log:
 # ---------- public host monitor ----------
 
 monitor-deploy:
-	$(SSH) 'set -eu; dir=/root/signal-scan-monitor; envfile=$$dir/monitor.env; install -d -m 700 "$$dir"; if [ ! -f "$$envfile" ]; then umask 077; token=$$(openssl rand -hex 32); printf "MONITOR_API_TOKEN=%s\\nDISCORD_BOT_TOKEN=\\nDISCORD_CHANNEL_ID=\\nTELEGRAM_BOT_TOKEN=\\nTELEGRAM_CHAT_ID=\\nTELEGRAM_ALERT_THREAD_ID=\\nTELEGRAM_PERIODIC_CHAT_ID=\\n" "$$token" > "$$envfile"; fi; chmod 600 "$$envfile"; grep -q "^MONITOR_API_TOKEN=." "$$envfile"; install -d -m 0750 "$$dir/data" "$$dir/usage" "$$dir/heartbeats"; test -f /opt/fomo-watch/fomo_heartbeat; test -f /opt/wallet-watch/heartbeat; test -f /opt/fomo-watch/watchers/fomo/feed.py; test -f /opt/wallet-watch/watchers/common/state.py'
+	$(SSH) 'set -eu; dir=/root/signal-scan-monitor; envfile=$$dir/monitor.env; install -d -m 700 "$$dir"; if [ ! -f "$$envfile" ]; then umask 077; token=$$(openssl rand -hex 32); printf "MONITOR_API_TOKEN=%s\\nDISCORD_BOT_TOKEN=\\nDISCORD_CHANNEL_ID=\\nTELEGRAM_BOT_TOKEN=\\nTELEGRAM_CHAT_ID=\\nTELEGRAM_ALERT_THREAD_ID=\\nTELEGRAM_PERIODIC_CHAT_ID=\\nTELEGRAM_RESOURCE_CHAT_ID=\\n" "$$token" > "$$envfile"; fi; chmod 600 "$$envfile"; grep -q "^MONITOR_API_TOKEN=." "$$envfile"; install -d -m 0750 "$$dir/data" "$$dir/usage" "$$dir/heartbeats"; test -f /opt/fomo-watch/fomo_heartbeat; test -f /opt/wallet-watch/heartbeat; test -f /opt/fomo-watch/watchers/fomo/feed.py; test -f /opt/wallet-watch/watchers/common/state.py'
 	$(SCP) watchers/fomo/feed.py watchers/fomo/main.py $(HOST):/opt/fomo-watch/watchers/fomo/
 	$(SCP) watchers/common/state.py $(HOST):/opt/wallet-watch/watchers/common/state.py
 	$(SSH) "systemctl restart fomo-watch.service wallet-watch.service"
@@ -388,24 +532,38 @@ monitor-deploy:
 	$(SCP) monitor.caddy $(HOST):/root/signal-scan-monitor/monitor.caddy
 	$(SSH) "set -eu; backup_dir=\$$(mktemp -d /root/signal-scan-monitor/caddy-backup.XXXXXX); cp -a /etc/caddy/Caddyfile \"\$$backup_dir/Caddyfile\"; if [ -f /etc/caddy/monitor.caddy ]; then cp -a /etc/caddy/monitor.caddy \"\$$backup_dir/monitor.caddy\"; else touch \"\$$backup_dir/no-monitor-snippet\"; fi; install -m 0644 /root/signal-scan-monitor/monitor.caddy /etc/caddy/monitor.caddy; if ! grep -Fqx 'import /etc/caddy/monitor.caddy' /etc/caddy/Caddyfile; then printf '\\nimport /etc/caddy/monitor.caddy\\n' >> /etc/caddy/Caddyfile; fi; if ! caddy validate --config /etc/caddy/Caddyfile; then cp -a \"\$$backup_dir/Caddyfile\" /etc/caddy/Caddyfile; if [ -f \"\$$backup_dir/monitor.caddy\" ]; then cp -a \"\$$backup_dir/monitor.caddy\" /etc/caddy/monitor.caddy; else rm -f /etc/caddy/monitor.caddy; fi; exit 1; fi; ufw allow 8443/tcp; systemctl reload caddy"
 	$(SSH) "set -eu; health_status=\$$(curl -sS -o /dev/null -w '%{http_code}' http://127.0.0.1:8126/healthz); dashboard_status=\$$(curl -sS -o /dev/null -w '%{http_code}' http://127.0.0.1:8126/); api_status=\$$(curl -sS -o /dev/null -w '%{http_code}' http://127.0.0.1:8126/api/snapshot); history_status=\$$(curl -sS -o /dev/null -w '%{http_code}' 'http://127.0.0.1:8126/api/history?hours=24'); printf 'internal health=%s dashboard=%s snapshot=%s history=%s\\n' \"\$$health_status\" \"\$$dashboard_status\" \"\$$api_status\" \"\$$history_status\"; test \"\$$health_status\" = 200; test \"\$$dashboard_status\" = 200; test \"\$$api_status\" = 200; test \"\$$history_status\" = 200"
-	public_health=$$(curl -sS -o /dev/null -w '%{http_code}' https://signal-scan.duckdns.org:8443/healthz); dashboard=$$(curl -sS -o /dev/null -w '%{http_code}' https://signal-scan.duckdns.org:8443/); api=$$(curl -sS -o /dev/null -w '%{http_code}' https://signal-scan.duckdns.org:8443/api/snapshot); history=$$(curl -sS -o /dev/null -w '%{http_code}' 'https://signal-scan.duckdns.org:8443/api/history?hours=24'); printf 'public HTTPS health=%s dashboard=%s snapshot=%s history=%s\n' "$$public_health" "$$dashboard" "$$api" "$$history"; test "$$public_health" = 200; test "$$dashboard" = 200; test "$$api" = 200; test "$$history" = 200
+	public_health=$$(curl -sS -o /dev/null -w '%{http_code}' http://$(SERVER):8443/healthz); dashboard=$$(curl -sS -o /dev/null -w '%{http_code}' http://$(SERVER):8443/); api=$$(curl -sS -o /dev/null -w '%{http_code}' http://$(SERVER):8443/api/snapshot); history=$$(curl -sS -o /dev/null -w '%{http_code}' 'http://$(SERVER):8443/api/history?hours=24'); printf 'public HTTP health=%s dashboard=%s snapshot=%s history=%s\n' "$$public_health" "$$dashboard" "$$api" "$$history"; test "$$public_health" = 200; test "$$dashboard" = 200; test "$$api" = 200; test "$$history" = 200
 
 monitor-restart:
 	$(SSH) "cd /root/signal_scan && docker compose --env-file /root/signal-scan-monitor/monitor.env -p signal_scan_monitor -f docker-compose.monitor.yml up -d --force-recreate monitor"
 
+.PHONY: monitor-public-site-deploy
+monitor-public-site-deploy:
+	@test "$(INSTANCE)" = a || { echo 'monitor-public-site-deploy is restricted to INSTANCE=a'; exit 1; }
+	rsync -azcR -e "$(RSYNC_SSH)" server/src/monitor/config.ts docker-compose.monitor.yml $(HOST):$(REMOTE_DIR)/
+	$(SSH) 'set -eu; cd /root/signal_scan; envfile=/root/signal-scan-monitor/monitor.env; docker compose --env-file "$$envfile" -p signal_scan_monitor -f docker-compose.monitor.yml config --quiet; docker compose --env-file "$$envfile" -p signal_scan_monitor -f docker-compose.monitor.yml build monitor; docker compose --env-file "$$envfile" -p signal_scan_monitor -f docker-compose.monitor.yml up -d --no-deps --force-recreate monitor; for attempt in $$(seq 1 30); do curl -fsS http://127.0.0.1:8126/healthz >/dev/null 2>&1 && { echo monitor-health-ok; exit 0; }; sleep 1; done; echo monitor-health-failed; docker compose --env-file "$$envfile" -p signal_scan_monitor -f docker-compose.monitor.yml ps; exit 1'
 monitor-alerts-deploy:
-	$(SCP) server/src/monitor/store.ts $(HOST):/root/signal_scan/server/src/monitor/store.ts
-	$(SCP) server/src/monitor/telegram.ts $(HOST):/root/signal_scan/server/src/monitor/telegram.ts
-	$(SCP) server/src/token-avatar.ts $(HOST):/root/signal_scan/server/src/token-avatar.ts
-	$(SCP) server/src/monitor/main.ts $(HOST):/root/signal_scan/server/src/monitor/main.ts
-	$(SCP) server/src/monitor/notifications.ts $(HOST):/root/signal_scan/server/src/monitor/notifications.ts
-	$(SCP) server/src/monitor/alerts.ts $(HOST):/root/signal_scan/server/src/monitor/alerts.ts
-	$(SCP) server/src/telegram-alert-settings.ts $(HOST):/root/signal_scan/server/src/telegram-alert-settings.ts
-	$(SCP) server/src/alert-feed.ts $(HOST):/root/signal_scan/server/src/alert-feed.ts
-	$(SCP) server/src/monitor/collector.ts $(HOST):/root/signal_scan/server/src/monitor/collector.ts
-	$(SCP) server/src/monitor/types.ts $(HOST):/root/signal_scan/server/src/monitor/types.ts
-	$(SCP) server/public/monitor.html $(HOST):/root/signal_scan/server/public/monitor.html
-	$(SSH) 'cd /root/signal_scan && docker compose --env-file /root/signal-scan-monitor/monitor.env -p signal_scan_monitor -f docker-compose.monitor.yml config --quiet && docker compose --env-file /root/signal-scan-monitor/monitor.env -p signal_scan_monitor -f docker-compose.monitor.yml build monitor && docker compose --env-file /root/signal-scan-monitor/monitor.env -p signal_scan_monitor -f docker-compose.monitor.yml up -d --force-recreate monitor && for attempt in $$(seq 1 30); do curl -fsS http://127.0.0.1:8126/healthz >/dev/null 2>&1 && { echo monitor-health-ok; exit 0; }; sleep 1; done; echo monitor-health-failed; docker compose --env-file /root/signal-scan-monitor/monitor.env -p signal_scan_monitor -f docker-compose.monitor.yml ps; exit 1'
+	rsync -azcR -e "$(RSYNC_SSH)" server/src/monitor/store.ts server/src/monitor/telegram.ts server/src/monitor/resource-alerts.ts server/src/monitor/nansen-daily-report.ts server/src/monitor/config.ts server/src/monitor/main.ts server/src/monitor/notifications.ts server/src/monitor/alerts.ts server/src/monitor/periodic-scan.ts server/src/monitor/collector.ts server/src/monitor/types.ts server/src/token-avatar.ts server/src/telegram-alert-settings.ts server/src/alert-feed.ts docker-compose.monitor.yml $(HOST):/root/signal_scan/
+	$(SSH) 'set -eu; cd /root/signal_scan; envfile=/root/signal-scan-monitor/monitor.env; test -f "$$envfile"; docker compose --env-file "$$envfile" -p signal_scan_monitor -f docker-compose.monitor.yml config --quiet && docker compose --env-file "$$envfile" -p signal_scan_monitor -f docker-compose.monitor.yml build monitor && docker compose --env-file "$$envfile" -p signal_scan_monitor -f docker-compose.monitor.yml up -d --force-recreate monitor && for attempt in $$(seq 1 30); do curl -fsS http://127.0.0.1:8126/healthz >/dev/null 2>&1 && { echo monitor-health-ok; exit 0; }; sleep 1; done; echo monitor-health-failed; docker compose --env-file "$$envfile" -p signal_scan_monitor -f docker-compose.monitor.yml ps; exit 1'
+
+.PHONY: gmgn-fw-alert-deploy
+GMGN_FW_ALERT_RELEASE_FILES := \
+	server/src/alert-feed.ts server/src/db.ts server/src/gmgn-fw.ts \
+	server/src/monitor/alerts.ts server/src/monitor/store.ts server/src/monitor/telegram.ts
+
+# Upgrade both readers before the gateway starts publishing GMGN observations.
+gmgn-fw-alert-deploy:
+	@test "$(INSTANCE)" = a || { echo 'gmgn-fw-alert-deploy is restricted to INSTANCE=a'; exit 1; }
+	$(SSH) 'set -eu; cd $(REMOTE_DIR); stamp=$$(date -u +%Y%m%dT%H%M%SZ); backup=deploy-backups/gmgn-fw-alert-$$stamp; install -d -m 0700 "$$backup"; cp --parents -p $(GMGN_FW_ALERT_RELEASE_FILES) "$$backup"; for c in signal_scan-api-1 signal_scan-gateway-1 signal_scan_monitor-monitor-1; do image=$$(docker inspect -f "{{.Image}}" "$$c"); docker image tag "$$image" "$$c:rollback-$$stamp"; done; printf "source backup: %s/%s\n" "$(REMOTE_DIR)" "$$backup"'
+	rsync -azcR -e "$(RSYNC_SSH)" $(GMGN_FW_ALERT_RELEASE_FILES) $(HOST):$(REMOTE_DIR)/
+	$(SSH) 'set -eu; cd $(REMOTE_DIR); export $(COMPOSE_ENV); envfile=/root/signal-scan-monitor/monitor.env; test -f "$$envfile"; api() { docker compose --env-file .env --env-file "$$envfile" "$$@"; }; gateway() { docker compose --env-file "$$envfile" -f docker-compose.gateway.yml "$$@"; }; monitor() { docker compose --env-file "$$envfile" -p signal_scan_monitor -f docker-compose.monitor.yml "$$@"; }; ready() { for attempt in $$(seq 1 30); do if curl -fsS "$$1" >/dev/null 2>&1; then echo "healthy: $$1"; return 0; fi; sleep 1; done; echo "health check failed: $$1"; return 1; }; for spec in "api api" "gateway gateway" "monitor monitor"; do set -- $$spec; "$$1" config --format json | python3 -c "import json,sys; e=json.load(sys.stdin)[\"services\"][sys.argv[1]].get(\"environment\") or {}; assert not ({\"AUTH_DISABLED\", \"VITE_AUTH_DISABLED\"} & set(e))" "$$2"; done; monitor build monitor; api build api; gateway build gateway; monitor up -d --no-deps monitor; ready http://127.0.0.1:8126/healthz; api up -d --no-deps api; ready http://127.0.0.1:8124/api/health; gateway up -d --no-deps gateway'
+
+.PHONY: monitor-feed-recovery-deploy
+monitor-feed-recovery-deploy:
+	@test "$(INSTANCE)" = a || { echo 'monitor-feed-recovery-deploy is restricted to INSTANCE=a'; exit 1; }
+	$(SSH) 'set -eu; cd $(REMOTE_DIR); stamp=$$(date -u +%Y%m%dT%H%M%SZ); backup=deploy-backups/monitor-feed-$$stamp; install -d -m 0700 "$$backup"; cp --parents -p server/src/api.ts server/src/signals.ts server/src/monitor/alerts.ts server/src/monitor/config.ts server/src/monitor/store.ts docker-compose.monitor.yml "$$backup"; echo "backup=$$backup"'
+	rsync -azcR -e "$(RSYNC_SSH)" server/src/api.ts server/src/signals.ts server/src/monitor/alerts.ts server/src/monitor/config.ts server/src/monitor/store.ts docker-compose.monitor.yml $(HOST):$(REMOTE_DIR)/
+	$(SSH) 'set -eu; cd $(REMOTE_DIR); envfile=/root/signal-scan-monitor/monitor.env; api() { $(COMPOSE_ENV) docker compose --env-file .env --env-file "$$envfile" "$$@"; }; monitor() { docker compose --env-file "$$envfile" -p signal_scan_monitor -f docker-compose.monitor.yml "$$@"; }; ready() { for attempt in $$(seq 1 30); do if curl -fsS "$$1" >/dev/null 2>&1; then echo "healthy: $$1"; return; fi; sleep 1; done; echo "health check failed: $$1"; return 1; }; test -f "$$envfile"; api config --format json | python3 -c "import json,sys; services=json.load(sys.stdin)[\"services\"]; assert all(not ({\"AUTH_DISABLED\",\"VITE_AUTH_DISABLED\"} & set(s.get(\"environment\") or {})) for s in (services[\"api\"], services[\"web\"]))"; monitor config --quiet; api config --quiet; monitor build monitor; api build api; if ! grep -q "^MONITOR_ALERT_A_NOT_BEFORE_MS=" "$$envfile"; then printf "\nMONITOR_ALERT_A_NOT_BEFORE_MS=%s\n" "$$(date +%s%3N)" >> "$$envfile"; fi; monitor config --format json | python3 -c "import json,sys; v=int(json.load(sys.stdin)[\"services\"][\"monitor\"][\"environment\"][\"MONITOR_ALERT_A_NOT_BEFORE_MS\"]); assert v > 0; print(\"alert_cutoff_ms=\"+str(v))"; monitor up -d --no-deps --force-recreate monitor; ready http://127.0.0.1:8126/healthz; api up -d --no-deps --force-recreate api; ready http://127.0.0.1:$(PORT)/api/health'
 
 # Deploy only the Telegram alert formatter; preserve monitor state and APIs.
 monitor-telegram-format-deploy:

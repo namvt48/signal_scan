@@ -1,6 +1,6 @@
 import { before, test } from 'node:test';
 import assert from 'node:assert/strict';
-import { allTokenStates, getTokenState, insertTrackedCa, insertWallet, listTrackedCas, open } from '../src/db.js';
+import { allTokenStates, getDb, getTokenState, insertTrackedCa, insertWallet, listTrackedCas, open } from '../src/db.js';
 import { insertTrades, replaceWalletBalances, upsertTokenInfo } from '../src/ingest.js';
 import { sumHoldingAmount, sumHoldingAmountByCa, trackedWalletStats, trackedWalletStatsByCa } from '../src/signals.js';
 import { canonicalCa } from '../src/shared/chain.js';
@@ -65,11 +65,14 @@ before(() => {
   replaceWalletBalances(w3, 'sol', [{ ca: CA1, amount: 999 }]); // NO watch buy -> not a member, not summed
   replaceWalletBalances(w1, 'base', [{ ca: CA_EVM, amount: 10 }]);
 
-  // W1 on CA1: active inside the 24h stat window -> net inflow -500.
+  // W1 on CA1: two BUYs and one SELL inside 24h; one BUY uses an explicit historical estimate.
   insertTrades(w1, [
     activity('tx-b1', 'buy', 1000, NOW - 3_600_000, CA1),
+    activity('tx-estimated', 'buy', 200, NOW - 2_000_000, CA1),
     activity('tx-s1', 'sell', 1500, NOW - 1_800_000, CA1),
   ], 'watch');
+  getDb().prepare('UPDATE wallet_trades SET valuation_source = ? WHERE wallet_id = ? AND tx = ?')
+    .run('estimated', w1, 'tx-estimated');
   // W2 on CA1: member (watch buy 2d old, ever-bought) with
   // NO trade inside the 24h stat window -> zero-stat row + balUsd (LEFT JOIN lock).
   insertTrades(w2, [activity('tx-b2', 'buy', 700, NOW - 2 * DAY, CA1)], 'watch');
@@ -113,11 +116,13 @@ test('member with no trade in the 24h window keeps its zero-stat row + balUsd (L
   assert.equal(rows.length, 3);
   // Active member leads (lastTs DESC), full conditional-spread shape.
   assert.deepStrictEqual(rows[0], {
+    address: 'batchAddr-1',
     name: 'A1',
     clan: 'x',
     tags: ['Unicon'],
-    inflow: -500,
-    buys: 1,
+    inflow: -300,
+    inflowEstimated: true,
+    buys: 2,
     sells: 1,
     lastTs: NOW - 1_800_000,
     balUsd: 1,
@@ -126,6 +131,7 @@ test('member with no trade in the 24h window keeps its zero-stat row + balUsd (L
   });
   // Member with NO window trade: zero stats, lastTs 0, balUsd still present.
   assert.deepStrictEqual(rows[1], {
+    address: 'batchAddr-2',
     name: 'B2',
     tags: [],
     inflow: 0,
@@ -138,6 +144,7 @@ test('member with no trade in the 24h window keeps its zero-stat row + balUsd (L
   });
   // Positive measured balances surface holders without watch trades.
   assert.deepStrictEqual(rows[2], {
+    address: 'batchAddr-3',
     name: 'C3',
     tags: [],
     inflow: 0,
@@ -151,6 +158,6 @@ test('member with no trade in the 24h window keeps its zero-stat row + balUsd (L
   // CA2: the 8d-old watch buy makes W1 an ever-bought member -> zero-stat row
   // with balUsd (2000 tokens × 0.001), NOT an absent entry.
   assert.deepStrictEqual(trackedWalletStatsByCa(NOW).get(`sol:${CA2}`) ?? [], [
-    { name: 'A1', clan: 'x', tags: ['Unicon'], inflow: 0, buys: 0, sells: 0, lastTs: 0, balUsd: 2, holdingAmount: 2000, holdingPct: (2000 / 1e9) * 100 },
+    { address: 'batchAddr-1', name: 'A1', clan: 'x', tags: ['Unicon'], inflow: 0, buys: 0, sells: 0, lastTs: 0, balUsd: 2, holdingAmount: 2000, holdingPct: (2000 / 1e9) * 100 },
   ]);
 });

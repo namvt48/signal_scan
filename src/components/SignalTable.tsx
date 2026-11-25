@@ -1,21 +1,23 @@
-import { useEffect, useRef, useState, type CSSProperties, type ReactNode } from 'react';
+import { startTransition, useEffect, useRef, useState, type CSSProperties, type MutableRefObject, type ReactNode } from 'react';
 import { MagnifyingGlass, XLogo } from '@phosphor-icons/react';
-import { dataStore, type SignalPageStats } from '../services/dataStore';
+import { dataStore, SIGNAL_PAGE_SIZE as PAGE_SIZE, type InitialSignalPage, type SignalPage, type SignalPageStats } from '../services/dataStore';
 import { useAllFactors } from '../services/debugFlags';
 import { CHAIN_LINKS } from '../chain';
 import { SHOW_CLAN, SHOW_FOMO } from '../config';
-import { RATED_TIERS, CHAINS, type Chain, type FomoUserStat, type NansenThresholds, type Tier, type TokenSignal, type TrackedWalletStat } from '../types';
+import { RATED_TIERS, CHAINS, type CaSearchResult, type Chain, type FomoUserStat, type NansenThresholds, type Tier, type TokenSignal, type TrackedWalletStat } from '../types';
 import { normalizeClan } from '../lib/clan';
 import { ago, compact, fmtInt, formatTimestamp, pct, shortAddr, tokenAmount, usd } from '../lib/format';
 import { sortTrackedWalletsByBalance, type WalletBalanceSort } from '../lib/walletSort';
-import { freshDisplayValue, freshPercentageInRange, holderCountClass, netInflowUsd, percentageInRange, totalBalanceUsd, trackedHoldingClass, trackedUsdClass, volume24hClass, volumeClass } from '../lib/signalMetrics';
+import { freshPercentageInRange, holderCountClass, netInflowUsd, percentageInRange, totalBalanceUsd, trackedHoldingClass, trackedUsdClass, volume24hClass, volumeClass } from '../lib/signalMetrics';
 import { compareTrackedActivity } from '../lib/activitySort';
 import { TokenNote } from './TokenNote';
+import { TokenDescriptionSummary } from './TokenDescriptionRow';
 import { FreshWalletChart } from './FreshWalletChart';
 import { T100Chart } from './T100Chart';
 import { HolderCountChart } from './HolderCountChart';
 import { MarketCapChart } from './MarketCapChart';
 import { Chip, EmptyState, ErrorState, Modal, Pill, SkeletonRows, TableShell, Td, Th, TierBadge, TierSelect, TokenAvatar, walletNameClass } from './ui';
+import { FocusedCaDetails } from './FocusedCaDetails';
 import { ChainBadge } from './ChainBadge';
 import { useAuth } from '../auth/use-auth';
 
@@ -37,6 +39,7 @@ function SetupValue({ value, pass }: { value: string; pass: boolean }) {
     </span>
   );
 }
+ 
 
 /** Shared column shares keep the tracked header, native rows, and FOMO rows aligned. */
 const TRACKED_COLS: readonly string[] = SHOW_CLAN
@@ -65,13 +68,13 @@ const TABLE_MIN_W = SHOW_FOMO ? 'min-w-[2436px]' : 'min-w-[2148px]';
  * are not conflated.
  */
 const rowInflow = (s: TokenSignal): number | null => s.trackedInflow;
-const rowHolding = (s: TokenSignal): number | undefined => s.trackedHolding;
+const rowHolding = (s: TokenSignal): number | undefined => s.trackedHolding ?? undefined;
 const rowHoldingPartial = (_s: TokenSignal): boolean => false;
 const rowTrackedIn = (s: TokenSignal): number =>
   SHOW_FOMO ? s.fomoUsers.length + s.trackedWallets.length : s.trackedWallets.length;
 
-function walletBalanceLabel(wallet: { balUsd?: number; holdingPct?: number }): string {
-  const balance = wallet.balUsd !== undefined ? usd(wallet.balUsd) : '—';
+function walletBalanceLabel(wallet: { balUsd?: number; holdingPct?: number }, missingAsZero = false): string {
+  const balance = wallet.balUsd !== undefined ? usd(wallet.balUsd) : missingAsZero ? usd(0) : '—';
   const share = wallet.holdingPct !== undefined && Number.isFinite(wallet.holdingPct)
     ? ` (${pct(wallet.holdingPct)})`
     : '';
@@ -83,8 +86,7 @@ function tokenBalanceTooltip(amount?: number): string | undefined {
   return formatted === undefined ? undefined : `Current token balance: ${formatted}`;
 }
 
-/** Rows per page request: the first paint shows this many, the rest stream on scroll. */
-const PAGE_SIZE = 60;
+const VERSION_POLL_MS = 5_000;
 
 /**
  * Native-wallet breakdown rows. `head` supports a standalone table; the inline
@@ -92,15 +94,17 @@ const PAGE_SIZE = 60;
  */
 interface WalletTableProps {
   wallets: TrackedWalletStat[];
+  chain: Chain;
   head?: boolean;
   balanceSort: WalletBalanceSort;
   onBalanceSort: () => void;
   limit?: number;
 }
 
-function WalletTable({ wallets, head = false, balanceSort, onBalanceSort, limit }: WalletTableProps) {
+function WalletTable({ wallets, chain, head = false, balanceSort, onBalanceSort, limit }: WalletTableProps) {
   const sortedWallets = sortTrackedWalletsByBalance(wallets, balanceSort);
   const rows = limit === undefined ? sortedWallets : sortedWallets.slice(0, limit);
+  const walletProfileBase = `https://gmgn.ai/${CHAIN_LINKS[chain].gmgnSlug}/address/`;
   return (
     <table className="w-full table-fixed border-collapse">
       <colgroup>
@@ -128,11 +132,23 @@ function WalletTable({ wallets, head = false, balanceSort, onBalanceSort, limit 
       )}
       <tbody>
         {rows.map((w) => (
-          <tr key={w.name}>
+          <tr key={w.address || w.name}>
             <td className="py-1 pr-2 text-[11px]">
-              <span className="block truncate font-medium text-ink" title={w.name}>
-                <span className={walletNameClass(w.tags)}>{w.name}</span>
-              </span>
+              {w.address ? (
+                <a
+                  href={`${walletProfileBase}${encodeURIComponent(w.address)}`}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  title={`Open ${w.name} on GMGN`}
+                  className="block truncate font-medium text-ink underline underline-offset-2 hover:text-pos"
+                >
+                  <span className={walletNameClass(w.tags)}>{w.name}</span>
+                </a>
+              ) : (
+                <span className="block truncate font-medium text-ink" title={w.name}>
+                  <span className={walletNameClass(w.tags)}>{w.name}</span>
+                </span>
+              )}
             </td>
             {SHOW_CLAN && (
               <td className="py-1 pr-3 text-[10.5px]">
@@ -173,8 +189,19 @@ function WalletTable({ wallets, head = false, balanceSort, onBalanceSort, limit 
               <span className="text-muted">/</span>
               <span className="font-semibold text-neg">{w.sells}</span>
             </td>
-            <td className={`py-1 pr-2 text-right font-mono text-[11px] font-medium tabular-nums ${w.inflow >= 0 ? 'text-pos' : 'text-neg'}`}>
-              <span className={volumeClass(w.inflow, 'inflow')}>{usd(w.inflow)}</span>
+            <td className={`py-1 pr-2 text-right font-mono text-[11px] font-medium tabular-nums ${
+              w.inflow === null ? 'text-muted' : w.inflow >= 0 ? 'text-pos' : 'text-neg'
+            }`}>
+              <span
+                className={volumeClass(w.inflow ?? undefined, 'inflow')}
+                title={w.inflowEstimated
+                  ? w.inflow === null
+                    ? 'Some trades have estimated historical prices; other trade amounts are still unresolved.'
+                    : 'Approximate USD estimate from historical quote-token OHLCV; not the exact execution value.'
+                  : undefined}
+              >
+                {w.inflow === null ? '—' : `${w.inflowEstimated ? '≈' : ''}${usd(w.inflow)}`}
+              </span>
             </td>
             <td className="whitespace-nowrap py-1 pl-1 text-[10.5px] text-muted">{ago(w.lastTs)}</td>
           </tr>
@@ -246,7 +273,7 @@ function FomoTable({ users, head = false, limit }: FomoTableProps) {
                 <span className="text-muted">-</span>
               </td>
               <td className="whitespace-nowrap py-1 pr-1 text-right font-mono text-[11px] tabular-nums text-ink2" title="Current position value; parenthesized percentage is position value ÷ CA market cap">
-                <span className={trackedUsdClass(u.balUsd)} title={tokenBalanceTooltip(u.holdingAmount)}>{walletBalanceLabel(u)}</span>
+                <span className={trackedUsdClass(u.balUsd)} title={tokenBalanceTooltip(u.holdingAmount)}>{walletBalanceLabel(u, true)}</span>
               </td>
               <td className="py-1 pr-2 text-right font-mono text-[11px] tabular-nums">
                 <span className="font-semibold text-pos">{u.buys}</span>
@@ -616,8 +643,7 @@ function SignalHead({
         col="fresh"
         sort={sort}
         onSort={onSort}
-        className={`w-20 ${C_HEAD} ${NS_END}`}
-        subLabel={thresholds ? <span className="mt-1 block font-mono text-[10px] font-medium text-muted">≥ {thresholds.freshMinPct}%</span> : undefined}
+        className={`w-20 ${C_HEAD} ${NS_HEAD} ${NS_END}`}
       />
       <SortTh
         label="Holder"
@@ -640,26 +666,49 @@ export default function SignalTable({
   refreshKey,
   mode = 'dashboard',
   active = true,
+  initialPage,
+  thresholdRefresh,
+  onThresholdRefresh,
   onTierChange: notifyTierChange,
+  focusCa,
+  revealTarget,
+  onRevealMiss,
+  onRevealComplete,
+  onRevealError,
 }: {
   refreshKey?: number;
   mode?: 'dashboard' | 'rated';
   active?: boolean;
+  initialPage?: MutableRefObject<InitialSignalPage | null | undefined>;
+  thresholdRefresh?: NansenThresholds;
+  onThresholdRefresh?: (values: NansenThresholds, error?: string) => void;
   /** Called after a tier PUT settles so a sibling (kept-alive, possibly hidden) table refetches. */
   onTierChange?: () => void;
+  focusCa?: Pick<CaSearchResult, 'address' | 'chain'>;
+  revealTarget?: CaSearchResult & { requestId: number };
+  onRevealMiss?: (target: CaSearchResult & { requestId: number }) => void;
+  onRevealComplete?: (target: CaSearchResult & { requestId: number }) => void;
+  onRevealError?: (target: CaSearchResult & { requestId: number }) => void;
 }) {
   const [signals, setSignals] = useState<TokenSignal[] | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [pageStats, setPageStats] = useState<SignalPageStats | null>(null);
   const [pageTotal, setPageTotal] = useState<number | null>(null);
-  /** Visible row cap: grows as the sentinel enters view, resets with filters/sort. */
-  const [rowLimit, setRowLimit] = useState(PAGE_SIZE);
-  const loadingMoreRef = useRef(false);
-  const rowLimitRef = useRef(PAGE_SIZE);
+  const [pageOffset, setPageOffset] = useState(0);
+  const [targetPageLoaded, setTargetPageLoaded] = useState(false);
+  const [targetPageAnchor, setTargetPageAnchor] = useState<(CaSearchResult & { requestId: number }) | null>(null);
+  const [highlightedTargetId, setHighlightedTargetId] = useState<number | null>(null);
+  const revealRowRef = useRef<HTMLTableRowElement | null>(null);
+  const handledRevealIdRef = useRef<number | null>(null);
+  const loadedRows = useRef<TokenSignal[] | null>(null);
+  const rowBudget = useRef(PAGE_SIZE);
+  const snapshotVersion = useRef<string | undefined>(undefined);
+  const loadMoreRef = useRef<(() => void) | null>(null);
   const sentinelRef = useRef<HTMLTableRowElement | null>(null);
-  const lastSignalsAt = useRef(0);
+  const [descriptionRefreshKey, setDescriptionRefreshKey] = useState(0);
   const queryKeyRef = useRef<string | null>(null);
   const refreshKeyRef = useRef<number | undefined>(undefined);
+  const appliedThresholdRefresh = useRef<NansenThresholds>();
   const allFactors = useAllFactors();
   // Tier edits are admin-only (server also enforces); viewers see a read-only badge.
   const { role } = useAuth();
@@ -680,168 +729,255 @@ export default function SignalTable({
   const [rankFilter, setRankFilter] = useState<Set<Tier>>(new Set(RATED_TIERS));
   const [breakdown, setBreakdown] = useState<{ kind: 'wallets' | 'fomo'; signal: TokenSignal } | null>(null);
   const toggleWalletBalanceSort = () => setWalletBalanceSort((current) => current === 'desc' ? 'asc' : 'desc');
+  const fullView = sort !== null || chainFilter !== '' || holdingOnly ||
+    [mcMin, mcMax, freshMin, freshMax, holdingMin, holdingMax].some((value) => value.trim() !== '') ||
+    nansenFilter.size > 0 || (mode === 'rated' && rankFilter.size < RATED_TIERS.length);
   
+  useEffect(() => {
+    if (!revealTarget) return;
+    setSort(null);
+    setNansenFilter(new Set());
+    setChainFilter('');
+    setHoldingOnly(false);
+    setMcMin('');
+    setMcMax('');
+    setFreshMin('');
+    setFreshMax('');
+    setHoldingMin('');
+    setHoldingMax('');
+    setRankFilter(new Set(RATED_TIERS));
+    setWalletBalanceSort(null);
+    setBreakdown(null);
+    setTierError(null);
+  }, [revealTarget?.requestId]);
   useEffect(() => {
     if (!active) return;
     let alive = true;
     let loading = false;
-    let settingsLoaded = false;
+    const factors = allFactors;
     let controller: AbortController | null = null;
-    // Paged first load: the server returns the newest PAGE_SIZE rows plus the
-    // stats tiles' full-view numbers, so the table paints while the rest streams.
-    const load = (first: boolean) => {
-      if (document.visibilityState !== 'visible' || loading) return;
-      loading = true;
+    if (focusCa) {
       controller = new AbortController();
       dataStore
-        .listSignalsPage(mode, allFactors, 0, PAGE_SIZE, controller.signal)
-        .then((page) => {
+        .getCaDashboardSignal(focusCa.address, focusCa.chain, controller.signal)
+        .then((row) => {
           if (!alive) return;
-          // Never yank the viewport: a poll refreshes tiles always, but only
-          // replaces rows while the user is still on the first page. Once
-          // scrolled (or in full-list mode) the accumulated list wins.
-          if (rowLimitRef.current === PAGE_SIZE) {
-            setSignals(page.rows);
-          }
-          setPageStats(page.stats);
-          setPageTotal(page.total);
-          lastSignalsAt.current = Date.now();
+          setSignals(row ? [row] : []);
+          setPageTotal(row ? 1 : 0);
+          setPageStats(null);
+          if (row) setDescriptionRefreshKey((revision) => revision + 1);
         })
         .catch((e: unknown) => {
-          if (alive && first && !(e instanceof DOMException && e.name === 'AbortError')) {
+          if (alive && !(e instanceof DOMException && e.name === 'AbortError')) {
             setError(e instanceof Error ? e.message : String(e));
           }
-        })
-        .finally(() => {
-          loading = false;
         });
-      if (first || !settingsLoaded) {
-        settingsLoaded = true;
-        dataStore
-          .getSettings()
-          .then((s) => {
-            if (alive) setThresholds(s.values);
-          })
-          .catch(() => {
-            /* display toggle only — a read failure keeps the last value */
-          });
-      }
-    };
-    const queryKey = `${mode}:${mode === 'rated' || allFactors ? '1' : '0'}`;
+      return () => {
+        alive = false;
+        controller?.abort();
+      };
+    }
+    const queryKey = `${mode}:${factors}:${fullView}`;
     const queryChanged = queryKeyRef.current !== queryKey;
     const forceRefresh = queryChanged || refreshKeyRef.current !== refreshKey;
     queryKeyRef.current = queryKey;
     refreshKeyRef.current = refreshKey;
-    // A different view starts at the first page again.
     if (queryChanged) {
-      rowLimitRef.current = PAGE_SIZE;
-      setRowLimit(PAGE_SIZE);
+      loadedRows.current = null;
+      rowBudget.current = PAGE_SIZE;
+      snapshotVersion.current = undefined;
+      setPageOffset(0);
+      if (!revealTarget) setTargetPageAnchor(null);
     }
-    if (forceRefresh || !signals || Date.now() - lastSignalsAt.current >= 30_000) load(true);
-    const id = setInterval(() => load(false), 30_000);
+    const applyPage = (page: SignalPage, rows = page.rows, background = false) => {
+      loadedRows.current = rows;
+      snapshotVersion.current = page.version;
+      const renderPage = () => {
+        setSignals(rows);
+        setPageStats(page.stats);
+        setPageTotal(page.total);
+        setDescriptionRefreshKey((revision) => revision + 1);
+      };
+      if (background) startTransition(renderPage);
+      else renderPage();
+    };
+    const loadSettings = () => {
+      void dataStore.getSettings().then((settings) => {
+        if (alive) setThresholds(settings.values);
+      }).catch(() => { /* Display toggle only; retain the last value. */ });
+    };
+    if (revealTarget && handledRevealIdRef.current !== revealTarget.requestId) {
+      controller = new AbortController();
+      setError(null);
+      setTargetPageLoaded(false);
+      dataStore
+        .getDashboardCaPage(revealTarget.address, revealTarget.chain, PAGE_SIZE, controller.signal)
+        .then((page) => {
+          if (!alive) return;
+          if (!page) {
+            if (onRevealMiss) onRevealMiss(revealTarget);
+            else setError('This CA is not available in the dashboard inventory.');
+            return;
+          }
+          handledRevealIdRef.current = revealTarget.requestId;
+          rowBudget.current = PAGE_SIZE;
+          setPageOffset(page.offset);
+          applyPage(page);
+          setTargetPageAnchor(revealTarget);
+          setTargetPageLoaded(true);
+          setHighlightedTargetId(revealTarget.requestId);
+          loadSettings();
+        })
+        .catch((e: unknown) => {
+          if (alive && !(e instanceof DOMException && e.name === 'AbortError')) {
+            setError(e instanceof Error ? e.message : String(e));
+            onRevealError?.(revealTarget);
+          }
+        });
+      return () => {
+        alive = false;
+        controller?.abort();
+      };
+    }
+    const offset = !queryChanged && targetPageAnchor && !fullView ? pageOffset : 0;
+    let appendQueued = false;
+    const load = async (force = false, append = 0) => {
+      if (!alive || document.visibilityState !== 'visible') return;
+      if (loading) {
+        appendQueued ||= append > 0;
+        return;
+      }
+      const current = loadedRows.current;
+      const pendingThresholds = thresholdRefresh !== appliedThresholdRefresh.current ? thresholdRefresh : undefined;
+      force ||= pendingThresholds !== undefined;
+      const prefetch = !current && !fullView && initialPage?.current?.allFactors === factors
+        ? initialPage.current
+        : null;
+      loading = true;
+      const requestController = prefetch?.controller ?? new AbortController();
+      controller = prefetch ? null : requestController;
+      const { signal } = requestController;
+      try {
+        if (!force && append === 0 && current) {
+          const version = await dataStore.getSignalVersion(factors, signal);
+          if (!alive || (version !== undefined && version === snapshotVersion.current)) return;
+        }
+        if (fullView || !current) {
+          const page = await (prefetch?.request ??
+            dataStore.listSignalsPage(mode, factors, 0, fullView ? 'all' : PAGE_SIZE, signal));
+          if (!alive) return;
+          applyPage(page, page.rows, current !== null && !force);
+        } else {
+          const keys = current.map((row) => `${row.chain}:${row.ca}`);
+          const page = await dataStore.selectSignals({ view: mode, allFactors: factors, keys, offset, append }, signal);
+          if (!alive) return;
+          // Activity can move an existing signal into the head. Only pagination grows the window.
+          if (page.next.length > 0) rowBudget.current += append;
+          const rows = page.head.concat(page.rows, page.next);
+          if (rows.length > rowBudget.current) rows.length = rowBudget.current;
+          applyPage(page, rows, !force && append === 0);
+        }
+        if (pendingThresholds) {
+          appliedThresholdRefresh.current = pendingThresholds;
+          setThresholds(pendingThresholds);
+          onThresholdRefresh?.(pendingThresholds);
+        }
+        if (prefetch && initialPage?.current === prefetch) initialPage.current = null;
+        setError(null);
+      } catch (failure) {
+        if (alive && prefetch && initialPage?.current === prefetch) initialPage.current = null;
+        if (alive && !signal.aborted && pendingThresholds) {
+          onThresholdRefresh?.(pendingThresholds, failure instanceof Error ? failure.message : String(failure));
+        }
+        if (alive && !current && !signal.aborted) {
+          setError(failure instanceof Error ? failure.message : String(failure));
+        }
+      } finally {
+        loading = false;
+        if (appendQueued) {
+          appendQueued = false;
+          void load(false, PAGE_SIZE);
+        }
+      }
+    };
+    loadMoreRef.current = () => { void load(false, PAGE_SIZE); };
+    if (thresholdRefresh === appliedThresholdRefresh.current) loadSettings();
+    void load(forceRefresh);
+    const id = window.setInterval(() => { void load(); }, VERSION_POLL_MS);
     const onVisibilityChange = () => {
-      if (document.visibilityState === 'visible') load(!settingsLoaded);
+      if (document.visibilityState === 'visible') void load(forceRefresh && loadedRows.current === null);
     };
     document.addEventListener('visibilitychange', onVisibilityChange);
     return () => {
       alive = false;
+      loadMoreRef.current = null;
       controller?.abort();
-      clearInterval(id);
+      window.clearInterval(id);
       document.removeEventListener('visibilitychange', onVisibilityChange);
     };
-  }, [active, refreshKey, allFactors, mode]);
+  }, [active, refreshKey, thresholdRefresh, onThresholdRefresh, allFactors, mode, fullView, focusCa?.address, focusCa?.chain, revealTarget?.requestId, onRevealMiss, onRevealError, targetPageAnchor?.requestId, pageOffset, initialPage]);
 
   useEffect(() => {
-    rowLimitRef.current = rowLimit;
-  }, [rowLimit]);
-
-  // Infinite scroll: the sentinel row requests the next page (which the server
-  // serves from its cached, globally ordered snapshot) and appends the rows.
-  useEffect(() => {
-    if (!signals) return;
     const sentinel = sentinelRef.current;
-    if (sentinel === null) return;
-    const loadMore = () => {
-      if (loadingMoreRef.current || rowLimit >= (pageTotal ?? 0)) return;
-      loadingMoreRef.current = true;
-      dataStore
-        .listSignalsPage(mode, allFactors, rowLimit, PAGE_SIZE)
-        .then((page) => {
-          // The snapshot can shift between page requests (a new signal lands at
-          // the top); offsets then overlap. Drop already-shown rows so React
-          // keys stay unique, while the offset still advances positionally.
-          setSignals((cur) => {
-            const seen = new Set((cur ?? []).map((row) => row.id));
-            return (cur ?? []).concat(page.rows.filter((row) => !seen.has(row.id)));
-          });
-          setPageTotal(page.total);
-          setPageStats(page.stats);
-          setRowLimit((limit) => limit + page.rows.length);
-        })
-        .catch(() => {
-          /* transient failure: the sentinel stays visible and retries on scroll */
-        })
-        .finally(() => {
-          loadingMoreRef.current = false;
-        });
-    };
+    if (!active || fullView || focusCa || revealTarget || !sentinel) return;
     const observer = new IntersectionObserver((entries) => {
-      for (const entry of entries) if (entry.isIntersecting) loadMore();
+      if (entries.some((entry) => entry.isIntersecting)) loadMoreRef.current?.();
     }, { rootMargin: '600px 0px' });
     observer.observe(sentinel);
     return () => observer.disconnect();
-  }, [signals, rowLimit, pageTotal, mode, allFactors]);
+  }, [active, fullView, focusCa, revealTarget, signals, pageTotal]);
 
-  // A column sort or an active filter needs the FULL list to order correctly:
-  // fall back to the plain endpoint (SWR-cached server-side) and show everything.
   useEffect(() => {
-    const filterActive = chainFilter !== '' || holdingOnly || [mcMin, mcMax, freshMin, freshMax, holdingMin, holdingMax].some((v) => v.trim() !== '') || nansenFilter.size > 0 || (mode === 'rated' && rankFilter.size < RATED_TIERS.length);
-    if (sort === null && !filterActive) {
-      // Clearing the last filter: the list is a full snapshot, so re-arm
-      // pagination from a known offset instead of slicing it arbitrarily.
-      if (rowLimitRef.current !== Number.MAX_SAFE_INTEGER) return;
-      rowLimitRef.current = PAGE_SIZE;
-      setRowLimit(PAGE_SIZE);
-      let alive = true;
-      dataStore
-        .listSignalsPage(mode, allFactors, 0, PAGE_SIZE)
-        .then((page) => {
-          if (!alive) return;
-          setSignals(page.rows);
-          setPageTotal(page.total);
-          setPageStats(page.stats);
-        })
-        .catch(() => {
-          /* keep the full list; the effects retry on the next change */
-        });
-      return () => {
-        alive = false;
-      };
+    if (!targetPageAnchor || !targetPageLoaded || highlightedTargetId !== targetPageAnchor.requestId) return;
+    const target = targetPageAnchor;
+    const row = revealRowRef.current;
+    if (!row) {
+      setError('The dashboard page loaded but the selected row was not rendered.');
+      onRevealError?.(target);
+      return;
     }
-    let alive = true;
-    const controller = new AbortController();
-    dataStore
-      .listSignals(mode === 'rated' ? true : allFactors, controller.signal)
-      .then((rows) => {
-        if (alive) {
-          setSignals(rows);
-          setPageTotal(rows.length);
-          rowLimitRef.current = Number.MAX_SAFE_INTEGER;
-          setRowLimit(Number.MAX_SAFE_INTEGER);
-        }
-      })
-      .catch(() => {
-        /* keep the paged rows; retry on the next poll */
-      });
-    return () => {
-      alive = false;
-      controller.abort();
+    const reduceMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    let settled = false;
+    let fallbackTimer: number | undefined;
+    let frame: number | undefined;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      if (fallbackTimer !== undefined) window.clearTimeout(fallbackTimer);
+      document.removeEventListener('scrollend', finish);
+      onRevealComplete?.(target);
     };
-  }, [sort, chainFilter, holdingOnly, mcMin, mcMax, freshMin, freshMax, holdingMin, holdingMax, nansenFilter, rankFilter, mode, allFactors]);
-
+    const highlightTimer = window.setTimeout(() => {
+      setHighlightedTargetId((current) => current === target.requestId ? null : current);
+    }, 2400);
+    if (reduceMotion) {
+      row.scrollIntoView({ behavior: 'auto', block: 'center', inline: 'nearest' });
+      frame = window.requestAnimationFrame(finish);
+    } else {
+      document.addEventListener('scrollend', finish, { once: true });
+      fallbackTimer = window.setTimeout(finish, 1500);
+      row.scrollIntoView({ behavior: 'smooth', block: 'center', inline: 'nearest' });
+    }
+    return () => {
+      settled = true;
+      if (fallbackTimer !== undefined) window.clearTimeout(fallbackTimer);
+      if (frame !== undefined) window.cancelAnimationFrame(frame);
+      window.clearTimeout(highlightTimer);
+      document.removeEventListener('scrollend', finish);
+    };
+  }, [targetPageAnchor?.requestId, targetPageLoaded, highlightedTargetId, onRevealComplete, onRevealError]);
   if (error) return <ErrorState message={error} onRetry={() => window.location.reload()} />;
 
   if (!signals) {
+    if (focusCa) {
+      return (
+        <div role="status" aria-label="Loading CA details" className="grid grid-cols-2 gap-2 sm:grid-cols-3 lg:grid-cols-4">
+          {Array.from({ length: 12 }, (_, index) => (
+            <div key={index} className="h-[72px] animate-pulse rounded-lg border border-line bg-surface2" />
+          ))}
+        </div>
+      );
+    }
     const loadingSummaryCells: StatCell[] = mode === 'rated'
       ? [
           { label: 'Tiered so far', value: '—' },
@@ -873,7 +1009,9 @@ export default function SignalTable({
   // score >= 1 is the "active signal" line counted in the strip below;
   // allFactors (debug) widens the TABLE to every tracked CA, not just passers.
   const passing = signals.filter((s) => s.nansen.score >= 1 || s.tier !== null);
-  const base = allFactors ? signals : passing;
+  const base = focusCa
+    ? signals.filter((s) => s.ca === focusCa.address && s.chain === focusCa.chain)
+    : allFactors ? signals : passing;
 
   // Client-side filters. mcPass fails open on absent marketCap, matching the
   // server's convention — unknown is not evidence.
@@ -894,8 +1032,9 @@ export default function SignalTable({
   };
   const chainPass = (s: TokenSignal) => chainFilter === '' || s.chain === chainFilter;
   const extraActive = chainFilter !== '' || holdingOnly || [mcMin, mcMax, freshMin, freshMax, holdingMin, holdingMax].some((v) => v.trim() !== '');
-  const filtered = base.filter((s) => chainPass(s) && nansenPass(s) && holdingPass(s) && mcPass(s)
-    && freshPercentageInRange(s.nansen, freshMin, freshMax)
+  const pagedSource = pageStats !== null && !fullView && !focusCa;
+  const filtered = pagedSource ? base : base.filter((s) => chainPass(s) && nansenPass(s) && holdingPass(s) && mcPass(s)
+    && freshPercentageInRange(s.gmgnFw, freshMin, freshMax)
     && percentageInRange(rowHolding(s), holdingMin, holdingMax));
 
   // P is dashboard-only — it never enters the Rated tab (user 2026-09-29).
@@ -925,15 +1064,22 @@ export default function SignalTable({
         </div>
       );
     }
+  } else if (focusCa && base.length === 0) {
+    return (
+      <div className="frame frame-empty">
+        <div className="empty-title">No dashboard row is available for this CA.</div>
+        <div className="empty-sub">The CA may no longer be tracked, or its dashboard data is unavailable.</div>
+      </div>
+    );
   } else if (base.length === 0) {
     return (
       <div className="w-full">
         <Hero count={0} />
         <StatRow
           cells={[
-            { label: 'Tokens tracked', value: String(signals.length) },
-            { label: 'Active signal', value: String(passing.length), variant: 'hi' },
-            { label: 'Watch signal', value: String(signals.length - passing.length), variant: 'watch' },
+            { label: 'Tokens tracked', value: String(pageStats?.tracked ?? signals.length) },
+            { label: 'Active signal', value: String(pageStats?.active ?? passing.length), variant: 'hi' },
+            { label: 'Watch signal', value: String(pageStats?.watch ?? signals.length - passing.length), variant: 'watch' },
             { label: 'SOL wallets tracked', value: pageStats ? fmtInt(pageStats.solWalletCount) : '—' },
           ]}
         />
@@ -958,14 +1104,14 @@ export default function SignalTable({
               : key === 'lf'
                 ? s.nansen.lf
                 : key === 'fresh'
-                  ? s.nansen.fresh
+                  ? s.gmgnFw?.pct
                   : key === 'mc'
                     ? s.marketCap
                     : key === 'trackedIn'
                       ? rowTrackedIn(s)
                       : s.volume24h;
 
-  const sorted = [...filtered].sort((a, b) => {
+  const sorted = pagedSource ? signals : [...filtered].sort((a, b) => {
     // Pass ("P") always sinks below every non-P row, in BOTH directions and with no
     // column armed — same "always loses" shape as an undefined metric below.
     const ap = a.tier === 'P' ? 1 : 0;
@@ -981,12 +1127,9 @@ export default function SignalTable({
     if (av == null || bv == null) return av === bv ? 0 : av == null ? 1 : -1;
     return sort.dir === 'asc' ? av - bv : bv - av;
   });
-  const visible: TokenSignal[] = mode === 'rated' ? ratedVisible : sorted;
-  // Row cap for infinite scroll: visible grows only while the paged data is
-  // the source (sort/filter mode forces the full list and disables the cap).
-  const pagedSource = pageStats !== null && rowLimit !== Number.MAX_SAFE_INTEGER;
-  const cappedVisible = pagedSource ? visible.slice(0, rowLimit) : visible;
-  const hasMore = pagedSource && pageTotal !== null && cappedVisible.length < pageTotal;
+  const visible = pagedSource ? signals : mode === 'rated' ? ratedVisible : sorted;
+  const cappedVisible = visible;
+  const hasMore = pagedSource && pageTotal !== null && pageOffset + visible.length < pageTotal;
   /* Cap one symbol's contribution: a 95-char Zalgo ticker (2026-10-21) inflated the column to
      1204px and left a blank gap before Tier. Real tickers up to 16 chars still size the column. */
   const tickerWidth = visible.reduce(
@@ -1027,6 +1170,45 @@ export default function SignalTable({
         setTierError(e instanceof Error ? e.message : String(e));
       });
   };
+  const activityBreakdownModal = breakdown ? (
+    <Modal
+      title={`${breakdown.kind === 'wallets' ? 'Native wallets' : 'FOMO users'} — ${breakdown.signal.symbol ? `$${breakdown.signal.symbol.toUpperCase()}` : breakdown.signal.ca}`}
+      onClose={() => setBreakdown(null)}
+      wide
+      className={focusCa ? 'ca-details-modal' : ''}
+    >
+      <div className="max-h-[70dvh] overflow-auto">
+        {breakdown.kind === 'wallets' ? (
+          <WalletTable wallets={breakdown.signal.trackedWallets} chain={breakdown.signal.chain} balanceSort={walletBalanceSort} onBalanceSort={toggleWalletBalanceSort} head />
+        ) : (
+          <FomoTable users={breakdown.signal.fomoUsers} head />
+        )}
+      </div>
+    </Modal>
+  ) : null;
+  if (focusCa) {
+    const focusedSignal = base[0];
+    if (!focusedSignal) {
+      return <EmptyState title="No dashboard row is available for this CA." hint="The CA may no longer be tracked, or its dashboard data is unavailable." />;
+    }
+    return (
+      <div className="w-full space-y-3">
+        {tierError && <p className="text-[12px] font-semibold text-neg">Tier update failed: {tierError}</p>}
+        <FocusedCaDetails
+          signal={focusedSignal}
+          isAdmin={isAdmin}
+          onTierChange={(tier) => onTierChange(focusedSignal, tier)}
+          onOpenBreakdown={(kind) => setBreakdown({ kind, signal: focusedSignal })}
+          onNoteSaved={(note) => {
+            setSignals((rows) => rows?.map((row) => row.ca === focusedSignal.ca && row.chain === focusedSignal.chain ? { ...row, note } : row) ?? rows);
+            notifyTierChange?.();
+          }}
+          descriptionRefreshKey={descriptionRefreshKey}
+        />
+        {activityBreakdownModal}
+      </div>
+    );
+  }
 
   // Tiles reflect the FULL view (server-computed), not the streamed slice, so
   // the numbers are correct before every page has arrived.
@@ -1050,8 +1232,9 @@ export default function SignalTable({
 
   return (
     <div className="w-full">
-      {mode === 'rated' ? <RatedHero /> : <Hero count={pageStats ? pageStats.tracked : visible.length} />}
-      <StatRow cells={summaryCells} />
+      {!focusCa && (mode === 'rated' ? <RatedHero /> : <Hero count={pageStats ? pageStats.tracked : visible.length} />)}
+      {!focusCa && <StatRow cells={summaryCells} />}
+      {!focusCa && (
       <div className="section-head">
         <h2>{mode === 'rated' ? 'Rated watchlist' : 'Token watchlist'}</h2>
         <span className="meta">
@@ -1064,7 +1247,10 @@ export default function SignalTable({
               : SHOW_FOMO ? 'sorted by latest FOMO-user trade (24h)' : 'sorted by tracked activity'}
         </span>
       </div>
-      {tierError && <p className="px-1 pb-2 text-[12px] font-semibold text-neg">Tier update failed: {tierError}</p>}
+      )}
+      {!focusCa && tierError && <p className="px-1 pb-2 text-[12px] font-semibold text-neg">Tier update failed: {tierError}</p>}
+      {!focusCa && (
+        <>
       {mode === 'rated' ? (
         <div className="filter-row">
           <span className="filter-label">Filter by rank</span>
@@ -1172,6 +1358,8 @@ export default function SignalTable({
           </div>
         </>
       )}
+        </>
+      )}
       {ratedEmpty ? (
         <div className="frame frame-empty">
           <div className="empty-title">No tokens match the current filter.</div>
@@ -1180,7 +1368,7 @@ export default function SignalTable({
       ) : (
         <div className="frame">
           <div className="overflow-x-auto">
-            <table className={`w-full ${TABLE_MIN_W} table-fixed border-collapse text-left`} style={{ '--ticker-width': `${tickerWidth}px` } as CSSProperties}>
+            <table className={`w-full ${TABLE_MIN_W} table-fixed border-collapse text-left`} style={{ '--ticker-width': `${tickerWidth}px`, '--ticker-width-fr': `${tickerWidth}fr` } as CSSProperties}>
               <thead>
                 <SignalHead
                   thresholds={thresholds}
@@ -1208,59 +1396,68 @@ export default function SignalTable({
                     const trackedWalletCount = s.trackedWallets.length;
                     const fomoUserCount = s.fomoUsers.length;
                     const isPass = s.tier === 'P';
+                    const isRevealRow = targetPageAnchor !== null && targetPageAnchor.address === s.ca && targetPageAnchor.chain === s.chain;
+                    const isRevealHighlighted = isRevealRow && highlightedTargetId === targetPageAnchor?.requestId;
                     return (
                       <tr
-                        key={s.id}
+                        key={`${s.chain}:${s.ca}`}
+                        ref={isRevealRow ? revealRowRef : undefined}
+                        data-ca-row={`${s.chain}:${s.ca}`}
                         className={`transition-colors ${
                           isPass
                             ? 'bg-surface2 text-muted opacity-45 hover:bg-hover hover:opacity-90'
-                            : 'odd:bg-surface even:bg-surface2 hover:bg-hover'
-                        }`}
+                            : i % 2 === 0
+                              ? 'bg-surface hover:bg-hover'
+                              : 'bg-surface2 hover:bg-hover'
+                        } ${isRevealHighlighted ? 'bg-accent/15 outline outline-2 outline-accent outline-offset-[-2px]' : ''}`}
                       >
-                        {allFactors && (
-                          <Td className="w-10 text-center font-mono text-[13px] tabular-nums text-muted">{i + 1}</Td>
-                        )}
-                        <Td className="w-20 px-2.5! text-center!">
-                          <div className="relative inline-block">
-                            <TokenAvatar iconUrl={s.iconUrl} symbol={s.symbol} ca={s.ca} avatarVersion={s.dataUpdatedAt?.icon} />
-                            {SHOW_FOMO && (
-                              <span className="absolute -bottom-1 -right-1">
-                                <ChainBadge chain={s.chain} />
-                              </span>
+                        <td colSpan={allFactors ? 6 : 5} className="border-b border-line p-0 align-middle text-[13px]">
+                          <div className={`signal-identity-grid ${allFactors ? 'with-index' : ''}`}>
+                            {allFactors && (
+                              <div className="signal-identity-index font-mono text-[13px] tabular-nums text-muted">{pageOffset + i + 1}</div>
                             )}
+                            <div className="signal-identity-avatar">
+                              <div className="relative inline-block">
+                                <TokenAvatar iconUrl={s.iconUrl} symbol={s.symbol} ca={s.ca} avatarVersion={s.dataUpdatedAt?.icon} />
+                                {SHOW_FOMO && (
+                                  <span className="absolute -bottom-1 -right-1">
+                                    <ChainBadge chain={s.chain} />
+                                  </span>
+                                )}
+                              </div>
+                            </div>
+                            <div className="signal-identity-ticker">
+                              <span
+                                className="ticker-cell flex items-center gap-[2px] text-[13.5px] font-bold text-ink"
+                                title={s.symbol ? `$${s.symbol.toUpperCase()}` : undefined}
+                              >
+                                <span aria-hidden className="text-pos">$</span>
+                                <span className="min-w-0 truncate">{s.symbol?.toUpperCase() ?? '—'}</span>
+                                <TokenNote ca={s.ca} chain={s.chain} symbol={s.symbol} note={s.note} onSaved={(note) => {
+                                  setSignals((rows) => rows?.map((row) => row.ca === s.ca && row.chain === s.chain ? { ...row, note } : row) ?? rows);
+                                  notifyTierChange?.();
+                                }} />
+                              </span>
+                            </div>
+                            <div className="signal-identity-tier signal-tier-col text-center">
+                              {isAdmin ? (
+                                <TierSelect tier={s.tier} onChange={(t) => onTierChange(s, t)} />
+                              ) : (
+                                <TierBadge tier={s.tier} />
+                              )}
+                            </div>
+                            <div
+                              className="signal-identity-market signal-mc-col text-center font-mono text-[13px] tabular-nums text-ink2"
+                              title={s.dataUpdatedAt?.marketCap != null ? `Market cap response: ${formatTimestamp(s.dataUpdatedAt.marketCap)}` : undefined}
+                            >
+                              <MarketCapChart ca={s.ca} symbol={s.symbol} marketCap={s.marketCap} history={s.marketCapHistory} />
+                            </div>
+                            <div className="signal-identity-ca signal-ca-col text-center">
+                              <CaCell ca={s.ca} chain={s.chain} xHandle={s.xHandle} />
+                            </div>
+                            <TokenDescriptionSummary ca={s.ca} chain={s.chain} symbol={s.symbol} refreshKey={descriptionRefreshKey} />
                           </div>
-                        </Td>
-                        <Td className="signal-ticker-col">
-                          <span
-                            className="ticker-cell flex items-center gap-[2px] text-[13.5px] font-bold text-ink"
-                            title={s.symbol ? `$${s.symbol.toUpperCase()}` : undefined}
-                          >
-                            <span aria-hidden className="text-pos">
-                              $
-                            </span>
-                            <span className="min-w-0 truncate">{s.symbol?.toUpperCase() ?? '—'}</span>
-                            <TokenNote ca={s.ca} chain={s.chain} symbol={s.symbol} note={s.note} onSaved={(note) => {
-                              setSignals((rows) => rows?.map((row) => row.ca === s.ca && row.chain === s.chain ? { ...row, note } : row) ?? rows);
-                              notifyTierChange?.();
-                            }} />
-                          </span>
-                        </Td>
-                        <Td className="signal-tier-col w-16 text-center">
-                          {isAdmin ? (
-                            <TierSelect tier={s.tier} onChange={(t) => onTierChange(s, t)} />
-                          ) : (
-                            <TierBadge tier={s.tier} />
-                          )}
-                        </Td>
-                        <Td
-                          className="signal-mc-col w-24 text-center font-mono text-[13px] tabular-nums text-ink2"
-                          title={s.dataUpdatedAt?.marketCap != null ? `Market cap response: ${formatTimestamp(s.dataUpdatedAt.marketCap)}` : undefined}
-                        >
-                          <MarketCapChart ca={s.ca} symbol={s.symbol} marketCap={s.marketCap} history={s.marketCapHistory} />
-                        </Td>
-                        <Td className="signal-ca-col w-40 text-center">
-                          <CaCell ca={s.ca} chain={s.chain} xHandle={s.xHandle} />
-                        </Td>
+                        </td>
                         <Td className={`signal-tracked-col ${SHOW_FOMO ? 'w-[768px]' : 'w-[480px]'}`}>
                           {SHOW_FOMO ? (
                             <div className="min-w-0 space-y-1.5">
@@ -1269,7 +1466,7 @@ export default function SignalTable({
                                   <div className="mb-0.5 border-b border-line/70 pb-0.5 font-mono text-[9px] font-extrabold uppercase tracking-wide text-ink2">
                                     Native wallets
                                   </div>
-                                  <WalletTable wallets={s.trackedWallets} balanceSort={walletBalanceSort} onBalanceSort={toggleWalletBalanceSort} limit={PREVIEW_LIMIT} />
+                                  <WalletTable wallets={s.trackedWallets} chain={s.chain} balanceSort={walletBalanceSort} onBalanceSort={toggleWalletBalanceSort} limit={PREVIEW_LIMIT} />
                                   <BreakdownButton label="native wallets" count={trackedWalletCount} onClick={() => setBreakdown({ kind: 'wallets', signal: s })} />
                                 </section>
                               )}
@@ -1288,7 +1485,7 @@ export default function SignalTable({
                             <Pill active={false}>none</Pill>
                           ) : (
                             <div className="min-w-0">
-                              <WalletTable wallets={s.trackedWallets} balanceSort={walletBalanceSort} onBalanceSort={toggleWalletBalanceSort} />
+                              <WalletTable wallets={s.trackedWallets} chain={s.chain} balanceSort={walletBalanceSort} onBalanceSort={toggleWalletBalanceSort} />
                             </div>
                           )}
                         </Td>
@@ -1307,7 +1504,7 @@ export default function SignalTable({
                           <SetupValue value={s.nansen.lf !== undefined ? compact(s.nansen.lf) : '—'} pass={s.nansen.pass.lf} />
                         </Td>
                         <Td className={`w-20 ${NS_CELL} ${NS_END}`}>
-                          <FreshWalletChart ca={s.ca} symbol={s.symbol} fresh={freshDisplayValue(s.nansen.rawFresh ?? s.nansen.fresh, thresholds?.freshMinPct ?? null, allFactors)} freshCurrent={s.nansen.freshCurrent} hasFreshTimestamp={(s.dataUpdatedAt?.fresh ?? s.nansen.freshUpdatedAt) !== undefined} pass={s.nansen.pass.fresh} history={s.nansen.freshHistory} marketCapHistory={s.marketCapHistory} updatedAt={s.dataUpdatedAt?.fresh ?? s.nansen.freshUpdatedAt} />
+                          <FreshWalletChart ca={s.ca} symbol={s.symbol} fw={s.gmgnFw} marketCapHistory={s.marketCapHistory} />
                         </Td>
                         <Td
                           className="w-20 text-center font-mono tabular-nums text-[13px] text-ink2"
@@ -1324,7 +1521,20 @@ export default function SignalTable({
                           />
                         </Td>
                         <Td className="w-24">
-                          <div className="text-center font-mono text-[13px] tabular-nums text-ink2" title={inflow === null ? 'One or more in-window FOMO BUY amounts are unavailable' : undefined}><span className={volumeClass(inflow ?? undefined, 'inflow')}>{inflow === null ? '—' : usd(inflow)}</span></div>
+                          <div
+                            className="text-center font-mono text-[13px] tabular-nums text-ink2"
+                            title={
+                              inflow === null
+                                ? 'At least one wallet/FOMO trade amount in the 24h window is unresolved'
+                                : s.trackedInflowEstimated
+                                  ? 'Approximate USD estimate from historical quote-token OHLCV; not the exact execution value.'
+                                  : undefined
+                            }
+                          >
+                            <span className={volumeClass(inflow ?? undefined, 'inflow')}>
+                              {inflow === null ? '—' : `${s.trackedInflowEstimated ? '≈' : ''}${usd(inflow)}`}
+                            </span>
+                          </div>
                         </Td>
                         <Td className="w-28">
                           <div className="text-center font-mono text-[13px] tabular-nums text-ink2">
@@ -1369,21 +1579,7 @@ export default function SignalTable({
           </div>
         </div>
       )}
-      {breakdown && (
-        <Modal
-          title={`${breakdown.kind === 'wallets' ? 'Native wallets' : 'FOMO users'} — ${breakdown.signal.symbol ? `$${breakdown.signal.symbol.toUpperCase()}` : breakdown.signal.ca}`}
-          onClose={() => setBreakdown(null)}
-          wide
-        >
-          <div className="max-h-[70dvh] overflow-auto">
-            {breakdown.kind === 'wallets' ? (
-              <WalletTable wallets={breakdown.signal.trackedWallets} balanceSort={walletBalanceSort} onBalanceSort={toggleWalletBalanceSort} head />
-            ) : (
-              <FomoTable users={breakdown.signal.fomoUsers} head />
-            )}
-          </div>
-        </Modal>
-      )}
+      {activityBreakdownModal}
       <ScanFooter />
     </div>
   );

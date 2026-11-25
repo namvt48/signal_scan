@@ -12,6 +12,7 @@ import type { CallerTokens } from '../../src/gateway/auth.js';
 
 const tokens: CallerTokens = { a: 'token-a-secret', b: 'token-b-secret', watcher: 'token-w-secret' };
 const addedTargets: (readonly { address: string; chain: string }[])[] = [];
+const refreshedTargets: string[] = [];
 let dir: string;
 let server: Server;
 let base = '';
@@ -22,6 +23,7 @@ before(async () => {
   server = createGatewayApp({
     tokens,
     onMarketTargetsAdded: (targets) => addedTargets.push(targets),
+    onT100Refresh: async (ca, chain) => { refreshedTargets.push(`${chain}:${ca}`); },
   }).listen(0);
   await once(server, 'listening');
   base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
@@ -73,4 +75,18 @@ test('shared alert source is compacted immediately by acknowledged throughId on 
   assert.equal((await ack(tokens.a, row.id)).status, 200);
   assert.deepEqual(getAlertMetricObservations(0, 10), [], 'throughId immediately compacts shared observations');
   assert.equal((await ack(tokens.a, row.id)).status, 200, 're-acknowledging current throughId succeeds idempotently');
+});
+
+test('only A may request a due T100 refresh for a valid address', async () => {
+  const ca = '11111111111111111111111111111111';
+  const request = (chain: string, token?: string) => fetch(`${base}/v1/market/t100/refresh`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', ...(token === undefined ? {} : { authorization: `Bearer ${token}` }) },
+    body: JSON.stringify({ ca, chain }),
+  });
+  assert.equal((await request('sol')).status, 401);
+  assert.equal((await request('sol', tokens.b)).status, 403);
+  assert.equal((await request('base', tokens.a)).status, 400);
+  assert.equal((await request('sol', tokens.a)).status, 204);
+  assert.deepEqual(refreshedTargets, [`sol:${ca}`]);
 });

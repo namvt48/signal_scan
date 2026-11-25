@@ -1,4 +1,5 @@
 import os
+import re
 from pathlib import Path
 import subprocess
 import tempfile
@@ -8,7 +9,7 @@ import unittest
 
 SCRIPT = Path(__file__).with_name("public-api.sh")
 SHIM = r'''#!/usr/bin/env python3
-import json, os, pathlib, re, signal, sys
+import json, os, pathlib, re, signal, subprocess, sys
 root = pathlib.Path(os.environ["FAULT_ROOT"])
 name = pathlib.Path(sys.argv[0]).name
 args = sys.argv[1:]
@@ -25,7 +26,8 @@ if name == "caddy":
     if os.environ.get("FAIL_CADDY_ROLLBACK") == "1" and count > 1:
         sys.exit(1)
     text = (root / "Caddyfile").read_text()
-    port = re.search(r"reverse_proxy 127\.0\.0\.1:(301[01])", text).group(1)
+    managed = text.split("# BEGIN signal-scan public API blue-green", 1)[1].split("# END signal-scan public API blue-green", 1)[0]
+    port = re.search(r"reverse_proxy 127\.0\.0\.1:(301[01])", managed).group(1)
     (root / "route").write_text(port)
     sys.exit(0)
 if name == "docker":
@@ -35,7 +37,27 @@ if name == "docker":
     if args[0] == "exec":
         if os.environ.get("INTERRUPT_AFTER_CUTOVER") == "1":
             os.kill(os.getppid(), signal.SIGTERM)
-        sys.exit(1 if os.environ.get("FAIL_WEBSOCKET") == "1" else 0)
+        ws_url = next(arg.split("=", 1)[1] for arg in args if arg.startswith("PUBLIC_API_WS_URL="))
+        (root / "container_ws_url").write_text(ws_url)
+        if os.environ.get("FAIL_WEBSOCKET") == "1":
+            sys.exit(1)
+        ws_url = re.sub(r"^ws://[^/]+", f"ws://127.0.0.1:{os.environ['TEST_WS_PORT']}", ws_url)
+        client = """
+const WebSocket = require(process.env.TEST_WS_MODULE);
+const ws = new WebSocket(process.env.PUBLIC_API_WS_URL);
+const timer = setTimeout(() => { ws.terminate(); process.exit(1); }, 2000);
+ws.on("message", raw => {
+  const message = JSON.parse(raw.toString());
+  if (message.type === "ready") { clearTimeout(timer); ws.close(); process.exit(0); }
+  if (message.type === "cursor_gap" || message.type === "invalid_cursor") process.exit(1);
+});
+ws.on("error", () => process.exit(1));
+        """
+        child_env = {**os.environ, "PUBLIC_API_WS_URL": ws_url}
+        result = subprocess.run(["node", "-e", client], env=child_env, timeout=5)
+        if result.returncode == 0:
+            (root / "ws_connected").write_text("ready")
+        sys.exit(result.returncode)
     if args[0] == "network":
         sys.exit(0)
     if args[0] == "volume":
@@ -76,9 +98,10 @@ def rollout(active: str, *, fail_websocket: bool = False, fail_caddy_rollback: b
     candidate_main_export = "public-api-export-main-green" if active == "blue" else "public-api-export-main"
     candidate_fomo_export = "public-api-export-fomo-green" if active == "blue" else "public-api-export-fomo"
     (root / "Caddyfile").write_text(
-        "signal-scan.duckdns.org {\n"
+        ":18080 {\n"
         "    # BEGIN signal-scan public API blue-green\n"
-        "    handle /api/v1/* {\n"
+        "    @public_api path /api/v1/* /readyz\n"
+        "    handle @public_api {\n"
         f"        reverse_proxy 127.0.0.1:{port}\n"
         "    }\n"
         "    # END signal-scan public API blue-green\n"
@@ -99,6 +122,25 @@ def rollout(active: str, *, fail_websocket: bool = False, fail_caddy_rollback: b
     source = source.replace("LOCK=/run/lock/signal-scan-public-api-deploy.lock", f"LOCK={root}/lock")
     script = root / "rollout.sh"
     script.write_text(source)
+    project_root = SCRIPT.parents[2]
+    ws_module = project_root / "server/node_modules/ws"
+    ws_server = subprocess.Popen(
+        ["node", "-e", """
+const { WebSocketServer } = require(process.env.TEST_WS_MODULE);
+const server = new WebSocketServer({ host: "127.0.0.1", port: 0 });
+server.on("listening", () => console.log(server.address().port));
+server.on("connection", ws => ws.send(JSON.stringify({ type: "ready" })));
+"""],
+        env={**os.environ, "TEST_WS_MODULE": str(ws_module)},
+        cwd=project_root,
+        text=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    ws_port = ws_server.stdout.readline().strip()
+    if not ws_port:
+        ws_server.kill()
+        raise RuntimeError(f"WebSocket fixture failed to start: {ws_server.stderr.read()}")
     env = {
         **os.environ,
         "PATH": str(bin_path) + os.pathsep + os.environ["PATH"],
@@ -108,21 +150,44 @@ def rollout(active: str, *, fail_websocket: bool = False, fail_caddy_rollback: b
         "FAIL_WEBSOCKET": "1" if fail_websocket else "0",
         "INTERRUPT_AFTER_CUTOVER": "1" if interrupt_after_cutover else "0",
         "PUBLIC_API_A_DATA_DIR": str(data_a),
+        "TEST_WS_MODULE": str(ws_module),
+        "TEST_WS_PORT": ws_port,
     }
-    result = subprocess.run(["bash", str(script)], env=env, text=True, capture_output=True, timeout=30)
+    try:
+        result = subprocess.run(["bash", str(script)], env=env, text=True, capture_output=True, timeout=30)
+    finally:
+        ws_server.terminate()
+        ws_server.wait(timeout=5)
+        ws_server.stdout.close()
+        ws_server.stderr.close()
+    caddyfile = (root / "Caddyfile").read_text()
+    managed = caddyfile.split("# BEGIN signal-scan public API blue-green", 1)[1].split("# END signal-scan public API blue-green", 1)[0]
+    if "/readyz" in managed:
+        readiness_port = re.search(r"reverse_proxy 127\.0\.0\.1:(301[01])", managed).group(1)
+    else:
+        readyz = re.search(r"handle /readyz\s*\{([^}]*)\}", caddyfile, re.S)
+        readiness_port = re.search(r"reverse_proxy 127\.0\.0\.1:(301[01])", readyz.group(1)).group(1) if readyz else None
+
+    def read_state(name: str) -> str:
+        path = root / name
+        return path.read_text() if path.exists() else ""
     state = {
-        "active": (root / "deploy/bluegreen/public-api-active").read_text().strip(),
-        "route": (root / "route").read_text(),
+        "active": read_state("deploy/bluegreen/public-api-active").strip(),
+        "route": read_state("route"),
+        "readiness_port": readiness_port,
+        "readyz_in_managed_block": "/readyz" in managed,
+        "container_ws_url": read_state("container_ws_url") or None,
+        "ws_connected": (root / "ws_connected").exists(),
         "candidate": candidate,
         "candidate_main_export": candidate_main_export,
         "candidate_fomo_export": candidate_fomo_export,
         "previous": service,
-        "candidate_state": (root / (candidate + ".state")).read_text(),
-        "candidate_main_state": (root / (candidate_main_export + ".state")).read_text(),
-        "candidate_fomo_state": (root / (candidate_fomo_export + ".state")).read_text(),
-        "previous_state": (root / (service + ".state")).read_text(),
-        "previous_main_state": (root / (previous_main_export + ".state")).read_text(),
-        "previous_fomo_state": (root / (previous_fomo_export + ".state")).read_text(),
+        "candidate_state": read_state(candidate + ".state"),
+        "candidate_main_state": read_state(candidate_main_export + ".state"),
+        "candidate_fomo_state": read_state(candidate_fomo_export + ".state"),
+        "previous_state": read_state(service + ".state"),
+        "previous_main_state": read_state(previous_main_export + ".state"),
+        "previous_fomo_state": read_state(previous_fomo_export + ".state"),
         "result": result,
     }
     return temp, state
@@ -178,6 +243,23 @@ class PublicApiRolloutTest(unittest.TestCase):
             self.assertEqual(state["candidate_fomo_state"], "running")
             self.assertEqual(state["previous_main_state"], "stopped")
             self.assertEqual(state["previous_fomo_state"], "stopped")
+
+    def test_blue_to_green_switch_moves_readiness_with_active_slot(self):
+        temp, state = rollout("blue")
+        with temp:
+            self.assertEqual(state["result"].returncode, 0, state["result"].stderr)
+            self.assertEqual(state["active"], "green")
+            self.assertEqual(state["route"], "3011")
+            self.assertTrue(state["readyz_in_managed_block"])
+            self.assertEqual(state["readiness_port"], state["route"])
+
+    def test_websocket_smoke_connects_from_container_reachable_host(self):
+        temp, state = rollout("green")
+        with temp:
+            self.assertEqual(state["result"].returncode, 0, state["result"].stderr)
+            self.assertTrue(state["ws_connected"])
+            self.assertEqual(state["container_ws_url"], "ws://host.docker.internal:18080/api/v1/ws")
+
 
     def test_marker_and_caddy_disagreement_fails_closed(self):
         temp, _state = rollout("green")

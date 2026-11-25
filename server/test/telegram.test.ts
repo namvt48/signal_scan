@@ -109,7 +109,7 @@ test('formats absent optional values as chưa có and falls back to shortened CA
   assert.match(text, /CA: <a href="https:\/\/gmgn\.ai\/base\/token\/1234567890">Gmgn<\/a>/);
   assert.match(text, /<b>👌 Top100 increase: 0 → 2<\/b>/);
   assert.match(text, /Nansen: Top100 chưa có \| Low Float chưa có \| Fresh chưa có/);
-  assert.match(text, /Tracker holding: chưa có/);
+  assert.match(text, /\nHolders: chưa có\nTracker holding: chưa có/);
   assert.doesNotMatch(text, /undefined|null/);
 });
 test('formats Tracker Buying with wallet identity and the USD amount, escaping wallet-provided text', () => {

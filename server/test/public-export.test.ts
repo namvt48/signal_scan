@@ -1,10 +1,15 @@
+import type { PublicSnapshot } from '../src/public-api-contract.js';
 import { after, before, test } from 'node:test';
 import assert from 'node:assert/strict';
 import type { Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { createApp } from '../src/api.js';
 import { appendAlertMetricObservation, getDb, insertFomoTrade, insertFomoUser, insertTrackedCa, insertWallet, open, upsertFomoHolding, upsertFomoPosition, upsertFomoPositionSnapshot } from '../src/db.js';
-import { insertSnapshot, insertTrades, replaceWalletBalances, upsertTokenInfo } from '../src/ingest.js';
+import { cacheGmgnFw } from '../src/gmgn-fw.js';
+import { insertSnapshot, insertTrades, replaceWalletBalances, updateTokenAnalytics, updateTokenMetrics, upsertTokenInfo } from '../src/ingest.js';
+import { exportActivity, exportSnapshot, exportTrades } from '../src/public-export.js';
+import { assemblePublicSignals } from '../src/signals.js';
+import { setTokenDescription } from '../src/token-description.js';
 import { createTestAuth } from './auth-testkit.js';
 
 const exportToken = 'public-export-only-test-secret';
@@ -17,12 +22,15 @@ before(async () => {
   insertTrackedCa({ address: 'public-test-ca', chain: 'sol', note: 'must-not-export', entryUsd: 100 });
   const walletId = insertWallet({ address: 'public-test-wallet', name: 'PublicTest', tags: [], chain: 'sol', source: 'test' }).id;
   upsertTokenInfo({
-    ca: 'public-test-ca', chain: 'sol', price: 0.001, holders: 0, volume24h: 0, buyVol24h: 0,
+    ca: 'public-test-ca', chain: 'sol', symbol: 'PUBLIC', price: 0.001, holders: 0, volume24h: 0, buyVol24h: 0,
     sellVol24h: 0, marketCap: 0, liquidity: 0, supply: 1e9, freshCount: 0, top10Rate: 0,
   });
+  updateTokenMetrics('public-test-ca', 'sol', { nansenFreshPct: 0 }, now);
+  cacheGmgnFw('public-test-ca', 'sol', now - 300, 0);
+  updateTokenAnalytics('public-test-ca', 'sol', { t100Pct: 0, t100Multiple: 1, genesisBal: 0 });
   getDb().prepare('UPDATE token_state SET x_handle = ? WHERE ca = ? AND chain = ?').run('test_x', 'public-test-ca', 'sol');
-  replaceWalletBalances(walletId, 'sol', [{ ca: 'public-test-ca', amount: 1e7 }]);
   insertTrades(walletId, [{ tx: 'public-test-tx', ts: now, side: 'buy', ca: 'public-test-ca', chain: 'sol', amountUsd: 100, price: 0.001 }], 'watch');
+  replaceWalletBalances(walletId, 'sol', [{ ca: 'public-test-ca', amount: 1e7 }]);
   insertSnapshot('public-test-ca', 'sol', [{ address: 'holder-1', amountPct: 0.5, addrType: 1, isNew: false, usdValue: 500 }], now);
   appendAlertMetricObservation(getDb(), 'public-test-ca', 'sol', 'trackerBuy', 100, now);
   const auth = await createTestAuth();
@@ -57,6 +65,50 @@ test('internal export returns 404 for unknown tokens', async () => {
   assert.equal((await get('/api/internal/public-export?resource=detail&chain=sol&ca=missing-ca', exportToken)).status, 404);
 });
 
+test('public export preserves histories beyond former retention limits over HTTP', async () => {
+  const marketCapHistory = Array.from({ length: 300 }, (_, index) => ({ t: now + index, value: index + 0.5 }));
+  const holdersHistory = Array.from({ length: 300 }, (_, index) => ({ t: now + index, value: index }));
+  const freshHistory = Array.from({ length: 300 }, (_, index) => ({ t: now - 300 + index, value: index % 100 }));
+  for (const point of freshHistory.slice(1)) cacheGmgnFw('public-test-ca', 'sol', point.t, point.value);
+  freshHistory.push({ t: now, value: 0 }); // The retained Nansen sample joins the GMGN series.
+  const t100History = Array.from({ length: 300 }, (_, index) => ({
+    t: now + index, value: index / 10, peakBalance: index, troughBalance: index / 2,
+    ...(index > 0 ? { peakAt: now - 86_400_000, troughAt: now - 3_600_000 } : {}),
+  }));
+  getDb().prepare(`UPDATE token_state SET market_cap_history_json = ?, holders_history_json = ?,
+    t100_history_json = ? WHERE ca = ? AND chain = ?`).run(
+    JSON.stringify(marketCapHistory), JSON.stringify(holdersHistory), JSON.stringify(t100History), 'public-test-ca', 'sol',
+  );
+  insertTrackedCa({ address: 'public-missing-state-ca', chain: 'sol', note: '', entryUsd: 100 });
+  const signals = assemblePublicSignals(now);
+  const traced: string[] = [];
+  const database = getDb();
+  const originalPrepare = database.prepare;
+  database.prepare = ((sql: string) => {
+    if (/^\s*SELECT\b/i.test(sql) && /\bFROM\s+token_state\b/i.test(sql)) traced.push(sql);
+    return originalPrepare.call(database, sql);
+  }) as typeof database.prepare;
+  let snapshot: PublicSnapshot | undefined;
+  try {
+    snapshot = exportSnapshot(now, signals);
+  } finally {
+    database.prepare = originalPrepare;
+  }
+  assert.ok(traced.length < signals.length * 2, `expected batched token_state reads, observed ${traced.length} reads for ${signals.length} tokens`);
+  const token = snapshot.tokens.find((item) => item.ca === 'public-test-ca');
+  assert.ok(token);
+  assert.deepEqual(token.history, {
+    marketCap: marketCapHistory, holders: holdersHistory, fresh: freshHistory, t100: t100History,
+  });
+  const response = await get('/api/internal/public-export?resource=token&chain=sol&ca=public-test-ca', exportToken);
+  assert.equal(response.status, 200);
+  const body = await response.json() as { history: PublicSnapshot['tokens'][number]['history'] };
+  assert.deepEqual(body.history, {
+    marketCap: marketCapHistory, holders: holdersHistory, fresh: freshHistory, t100: t100History,
+  });
+  assert.equal(snapshot.tokens.some((item) => item.ca === 'public-missing-state-ca'), false);
+});
+
 test('exports tracked holding and dashboard token fields', async () => {
   const tokenResponse = await get('/api/internal/public-export?resource=token&chain=sol&ca=public-test-ca', exportToken);
   assert.equal(tokenResponse.status, 200);
@@ -76,8 +128,8 @@ test('exports tracked holding and dashboard token fields', async () => {
 
   const alertsResponse = await get('/api/internal/public-export?resource=alerts&limit=10', exportToken);
   assert.equal(alertsResponse.status, 200);
-  const alerts = await alertsResponse.json() as { data: Array<{ ca: string; snapshot: { trackedHoldingPct: number | null; iconUrl: string | null; xHandle: string | null } }> };
-  const alert = alerts.data.find((item) => item.ca === 'public-test-ca');
+  const alerts = await alertsResponse.json() as { data: Array<{ ca: string; metric: string; snapshot: { trackedHoldingPct: number | null; iconUrl: string | null; xHandle: string | null } }> };
+  const alert = alerts.data.find((item) => item.ca === 'public-test-ca' && item.metric === 'trackerBuy');
   assert.ok(alert);
   assert.equal(alert.snapshot.trackedHoldingPct, 1);
   assert.equal(alert.snapshot.iconUrl, '/api/token-avatar/sol/public-test-ca');
@@ -92,6 +144,10 @@ test('exports FOMO users, token stats, trades, positions and holdings', async ()
   insertFomoTrade({
     fomo_user_id: user.id, event_id: 'evt-public-1', ca: '0xfomopublic', chain: 'base', type: 'buy',
     usd_value: 200, trade_usd: 100, price: 0.001, token: 'FOMO', ts: now - 1_000,
+  });
+  upsertTokenInfo({
+    ca: '0xfomopublic', chain: 'base', symbol: 'FOMO', price: 0.25, holders: 0, volume24h: 0, buyVol24h: 0,
+    sellVol24h: 0, marketCap: 0, liquidity: 0, supply: 0, freshCount: 0, top10Rate: 0,
   });
   upsertFomoPosition({
     fomo_user_id: user.id, ca: '0xfomopublic', chain: 'base', trade_id: 'trade-public-1', status: 'open',
@@ -138,9 +194,9 @@ test('exports FOMO users, token stats, trades, positions and holdings', async ()
   assert.equal(stat.trades, 1);
   assert.equal(stat.lastTs, now - 1_000);
   assert.equal(stat.holdingAmount, 1000);
-  // balUsd = amount × the position's own price; holdingPct divides by market cap
-  // (token_state has a zero market cap here, so the percentage stays unknown).
-  assert.equal(stat.balUsd, 200);
+  // balUsd = amount × the shared token_state price; market cap is zero so the
+  // percentage stays unknown.
+  assert.equal(stat.balUsd, 250);
   assert.equal(stat.holdingPct, undefined);
 
   const tradesResponse = await get(`/api/internal/public-export?resource=fomoTrades&userId=${user.id}&from=${now - 86_400_000}&to=${now + 1}&limit=10`, exportToken);
@@ -217,4 +273,102 @@ test('exports token detail and balance series resources', async () => {
   const balance = await balanceResponse.json() as { source: string; points: Array<{ t: number; total: number; totalUsd: number | null; holders: number | null; inflow: number | null }> };
   assert.equal(balance.source, 'snapshots');
   assert.deepEqual(balance.points, [{ t: now, total: 5e8, totalUsd: 500, holders: null, inflow: null }]);
+});
+test('exported wallet activity leaves totals unknown when any trade amount is unresolved', () => {
+  const walletId = insertWallet({ address: 'public-unpriced-wallet', name: 'UnknownUSD', tags: [], chain: 'sol', source: 'test' }).id;
+  const ts = Date.now();
+  insertTrades(walletId, [
+    { tx: 'public-known-buy', ts: ts - 1, side: 'buy', ca: 'public-unpriced-activity-ca', chain: 'sol', amountUsd: 100, price: 0.001 },
+    { tx: 'public-unknown-sell', ts, side: 'sell', ca: 'public-unpriced-activity-ca', chain: 'sol', amountUsd: 0, price: 0 },
+  ], 'watch');
+
+  assert.deepEqual(exportActivity('sol', 'public-unpriced-activity-ca', ts - 1_000, ts + 1_000), {
+    chain: 'sol', ca: 'public-unpriced-activity-ca', from: ts - 1_000, to: ts + 1_000,
+    buys: 1, sells: 1, buyUsd: 100, sellUsd: null, netInflowUsd: null,
+  });
+  const trades = exportTrades(walletId, 0, 10, ts - 1_000, ts + 1_000).data;
+  assert.deepEqual(trades.find((item) => item.tx === 'public-unknown-sell'), {
+    id: trades.find((item) => item.tx === 'public-unknown-sell')?.id,
+    walletId, ca: 'public-unpriced-activity-ca', chain: 'sol', ts, side: 'sell',
+    amountUsd: null, price: null, valuationSource: null, priceAt: null, tx: 'public-unknown-sell',
+  });
+});
+test('wallet trade export preserves the estimated valuation label', () => {
+  const walletId = insertWallet({
+    address: 'public-estimated-wallet',
+    name: 'Estimated',
+    tags: [],
+    chain: 'sol',
+    source: 'test',
+  }).id;
+  const ts = Date.now();
+  const ca = 'public-estimated-ca';
+  insertTrades(walletId, [{
+    tx: 'public-estimated-trade',
+    ts,
+    side: 'buy',
+    ca,
+    chain: 'sol',
+    amountUsd: 25,
+    price: 0.01,
+  }], 'watch');
+  getDb().prepare('UPDATE wallet_trades SET valuation_source = ?, price_at = ? WHERE tx = ?')
+    .run('estimated', ts - 60_000, 'public-estimated-trade');
+
+  assert.deepEqual(exportTrades(walletId, 0, 10, ts - 1, ts + 1).data[0], {
+    id: getDb().prepare('SELECT id FROM wallet_trades WHERE tx = ?').get('public-estimated-trade')?.id,
+    walletId,
+    ca,
+    chain: 'sol',
+    ts,
+    side: 'buy',
+    amountUsd: 25,
+    price: 0.01,
+    valuationSource: 'estimated',
+    priceAt: ts - 60_000,
+    tx: 'public-estimated-trade',
+  });
+  assert.deepEqual(exportActivity('sol', ca, ts - 1, ts + 1), {
+    chain: 'sol',
+    ca,
+    from: ts - 1,
+    to: ts + 1,
+    buys: 1,
+    sells: 0,
+    buyUsd: 25,
+    sellUsd: 0,
+    netInflowUsd: 25,
+    estimated: true,
+  });
+});
+
+test('public export includes latest token description in snapshot, token, and fomoTokens', async () => {
+  setTokenDescription('public-test-ca', 'sol', 'exported summary', 'exported details');
+  const tokenResponse = await get('/api/internal/public-export?resource=token&chain=sol&ca=public-test-ca', exportToken);
+  assert.equal(tokenResponse.status, 200);
+  const token = await tokenResponse.json() as { description: { summary: string; details: string; updated_at: number } | null };
+  assert.ok(token.description);
+  assert.equal(token.description.summary, 'exported summary');
+  assert.equal(token.description.details, 'exported details');
+  assert.ok(token.description.updated_at > 0);
+
+  const tokensResponse = await get('/api/internal/public-export?resource=tokens', exportToken);
+  assert.equal(tokensResponse.status, 200);
+  const tokensBody = await tokensResponse.json() as { data: Array<{ ca: string; description: { summary: string; details: string; updated_at: number } | null }> };
+  const snapshotToken = tokensBody.data.find((t) => t.ca === 'public-test-ca');
+  assert.ok(snapshotToken?.description);
+  assert.equal(snapshotToken.description.summary, 'exported summary');
+
+  const fomoResponse = await get('/api/internal/public-export?resource=fomoTokens', exportToken);
+  assert.equal(fomoResponse.status, 200);
+  const fomoBody = await fomoResponse.json() as { data: Array<{ ca: string; description: { summary: string; details: string; updated_at: number } | null }> };
+  const fomoToken = fomoBody.data.find((t) => t.ca === 'public-test-ca');
+  assert.ok(fomoToken?.description);
+  assert.equal(fomoToken.description.summary, 'exported summary');
+
+  const singleFomoResponse = await get('/api/internal/public-export?resource=fomoToken&chain=sol&ca=public-test-ca', exportToken);
+  assert.equal(singleFomoResponse.status, 200);
+  const singleFomo = await singleFomoResponse.json() as { description: { summary: string; details: string; updated_at: number } | null };
+  assert.ok(singleFomo.description);
+  assert.equal(singleFomo.description.summary, 'exported summary');
 });

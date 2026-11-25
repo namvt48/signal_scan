@@ -3,6 +3,8 @@ export interface HistoryPoint {
   value: number;
   peakBalance?: number;
   troughBalance?: number;
+  peakAt?: number;
+  troughAt?: number;
 }
 
 export interface AggregatedHistoryPoint extends HistoryPoint {

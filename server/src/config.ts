@@ -16,6 +16,13 @@ function str(name: string, def: string): string {
   return process.env[name] || def;
 }
 
+function integerList(name: string, fallback: string): number[] {
+  return str(name, fallback).split(/[\s,]+/)
+    .filter((value) => value !== '')
+    .map(Number)
+    .filter((value) => Number.isSafeInteger(value) && value >= 0);
+}
+
 /** Positive-number env: default on missing/blank/NaN/≤0 — never throws (unlike num()). */
 function posNum(name: string, def: number): number {
   const v = process.env[name];
@@ -105,11 +112,13 @@ export const config = {
   /** Wallet HOLDINGS sweep — credit-free on EVERY chain since T5: sol via Solana
    * RPC (getTokenAccountsByOwner), base/bsc via one Multicall3 eth_call per wallet. */
   pollWalletsMs: num('POLL_WALLETS_MS', 900_000),
-  /** Official T100-series refresh interval and cache TTL (3h).
-   * LF is write-once; missing LF retries independently without re-buying T100.
+  /** Official T100-series refresh interval and cache TTL (24h).
+   * LF is write-once; missing LF retries independently without re-querying T100.
    * Gateway limits pace the queue independently of this interval.
    * Fresh% uses pollSetupMs (3h, browser door — 0 Nansen credits). */
-  pollFlowsMs: posNum('POLL_FLOWS_MS', 10_800_000),
+  pollFlowsMs: posNum('POLL_FLOWS_MS', 86_400_000),
+  /** Pause paid Low Float queries without disabling cached LF or T100. */
+  nansenLfPaused: str('NANSEN_LF_PAUSED', '') === '1',
   /** Credit-door retry: NANSEN_RETRIES attempts, spaced 1,1,2,3,5,8,13,… ×
    * NANSEN_RETRY_BASE_MS (fibonacci). 6 retries ≈ 20s/call, 7 ≈ 33s. */
   nansenRetries: num('NANSEN_RETRIES', 6),
@@ -182,6 +191,8 @@ export const config = {
    *  bridge owns the Privy token and the Chrome TLS fingerprint; this process
    *  never talks to prod-api.fomo.family directly. */
   fomoProdUrl: str('FOMO_PROD_URL', ''),
+  /** Networks requested by the FOMO bridge; missing balances outside this scope cannot be zero-filled. */
+  fomoSupportedNetworkIds: integerList('FOMO_SUPPORTED_CHAINS', '1,56,143,4663,5042,8453,1399811149'),
 
   // Auth (AUTH CONTRACT v1, src/auth.ts). All three default to '' = FAIL CLOSED:
   // no project id → browser tokens rejected; no roles → nobody is admin/viewer;
@@ -372,7 +383,7 @@ export const T100_MIN_MULTIPLE = num('T100_MIN_MULTIPLE', 1.2);
 export const LF_MIN = num('LF_MIN', 1_000_000);
 export const LF_MAX = num('LF_MAX', 300_000_000);
 /** Entry-size gate: CAs with entry_usd below this — or NULL — are skipped by assembleSignals. */
-export const MIN_USD = num('MIN_USD', 50);
+export const MIN_USD = num('MIN_USD', 120);
 /**
  * Market-cap gate (user 2026-09-21): CAs with a KNOWN market_cap below this are
  * skipped by assembleSignals — the MC column doubles as a size filter. 0 = gate

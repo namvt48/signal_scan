@@ -1,7 +1,7 @@
 // Fix D regression (2026-09-29): per-field crawl TTL. The marker means "we actually
 // OBTAINED this field's data at T", not "we made a call at T" — empty data must not
-// stamp. gini/fresh% uses the 3h clock (POLL_SETUP_MS); the T100 series also uses a
-// 3h clock (POLL_FLOWS_MS). Absence at runtime ⇒ never obtained ⇒ stale; legacy
+// stamp. gini/fresh% uses the 3h clock (POLL_SETUP_MS); the T100 series uses a
+// 24h clock (POLL_FLOWS_MS). Absence at runtime ⇒ never obtained ⇒ stale; legacy
 // entries (no marker) are backfilled from taken_at ONCE at load, not at read time.
 // Env BEFORE the src imports (node:test = one process per file): the crawl gate is
 // forced, the retry ladder is flattened to its 60s floor so a clock-advanced pass can
@@ -158,10 +158,11 @@ function tempCache(): string {
 
 test('isInfoFresh / isSeriesFresh: TTL boundaries — no marker means never obtained', () => {
   const now = Date.now();
-  const INFO = config.pollSetupMs; // 3h
-  const SERIES = config.pollFlowsMs; // 3h
-  assert.equal(INFO, 3 * HOUR, 'Fresh% defaults to a 3h refresh/cache TTL');
-  assert.equal(SERIES, 3 * HOUR, 'Top100 flow series defaults to a 3h refresh/cache TTL');
+  const INFO = config.pollSetupMs;
+  const SERIES = config.pollFlowsMs;
+
+  assert.equal(INFO, 3 * HOUR, 'Fresh% retains its 3h refresh/cache TTL');
+  assert.equal(SERIES, DAY, 'Top100 flow series uses a 24h refresh/cache TTL');
 
   assert.equal(isInfoFresh(entryFor('a', { info_at: now - (INFO - 1) }), now), true);
   assert.equal(isInfoFresh(entryFor('b', { info_at: now - INFO }), now), false);
@@ -289,7 +290,7 @@ test('needsSetup: info_at 4h old re-asks gini even though series_at is fresh', a
   await setupSweep(provider);
 
   assert.equal(metricCalls.get(ca), 1, 'gini 4h old (> 3h TTL) must be re-asked');
-  assert.equal(seriesCalls, 0, 'series 1h old (< 3h TTL) applies from cache — no flows fetch');
+  assert.equal(seriesCalls, 0, 'series 1h old (< 24h TTL) applies from cache — no flows fetch');
 });
 
 test('refreshSeries: stale series_at fetches; inside the TTL it applies from cache', async () => {
@@ -303,14 +304,14 @@ test('refreshSeries: stale series_at fetches; inside the TTL it applies from cac
   upsertTokenInfo(info(ca, now));
   updateTokenAnalytics(ca, CHAIN, { genesisBal: 120 }); // known LF → the exchange call is skipped
 
-  const young = config.pollFlowsMs - HOUR; // just inside the 3h TTL
+  const young = DAY - 1;
   putSetupCacheEntry(entryFor(ca, { taken_at: now - young, series_at: now - young }));
-  await refreshSeries(ca, CHAIN);
+  await atClock(now, () => refreshSeries(ca, CHAIN));
   assert.equal(seriesCalls, 0, 'series_at inside the TTL is applied from cache, never fetched');
 
-  const old = config.pollFlowsMs + HOUR; // just past the 3h TTL
+  const old = DAY;
   putSetupCacheEntry(entryFor(ca, { taken_at: now - old, series_at: now - old }));
-  await refreshSeries(ca, CHAIN);
+  await atClock(now, () => refreshSeries(ca, CHAIN));
   assert.equal(seriesCalls, 1, 'series_at past the TTL must trigger one T100 fetch');
   assert.equal(exchangeCalls, 0, 'a known genesis_bal keeps the LF write-once guard');
 });
@@ -458,7 +459,7 @@ test('marker-only entry: replay applies NOTHING — token_state bal/t100 untouch
   setPollerDeps(countingProvider(now, new Map()), null, installFakeFlows(flowRows([[2, 900], [1, 600], [0, 700]], now), flowRows([[2, 120], [1, 130]], now)));
   insertTrackedCa({ address: ca, chain: CHAIN, note: '' });
   upsertTokenInfo(info(ca, now));
-  updateTokenAnalytics(ca, CHAIN, { t100Pct: 42, genesisBal: 7, anchorAt: now - 1_000, bal: { d1: { peak: 100, trough: 50 } } });
+  updateTokenAnalytics(ca, CHAIN, { t100Pct: 42, t100Multiple: 1.25, genesisBal: 7, anchorAt: now - 1_000, bal: { d1: { peak: 100, trough: 50 } } });
 
   putSetupCacheEntry(markerOnlyEntry(ca, { info_at: now, series_at: now }));
   assert.notEqual(getSetupCacheEntry(ca, CHAIN), undefined, 'a marker-only entry must be cached and replayable');
@@ -470,6 +471,7 @@ test('marker-only entry: replay applies NOTHING — token_state bal/t100 untouch
   assert.equal(st.bal_peak_24h, 100, 'a payload-less replay must not wipe bal_peak_24h');
   assert.equal(st.bal_trough_24h, 50, 'a payload-less replay must not wipe bal_trough_24h');
   assert.equal(st.t100_pct, 42, 'a payload-less replay must not wipe t100_pct');
+  assert.equal(st.t100_multiple, 1.25, 'a payload-less replay must not wipe t100_multiple');
   assert.equal(seriesCalls, 0, 'a fresh marker applies from cache — no fetch');
 });
 

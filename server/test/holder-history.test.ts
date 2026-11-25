@@ -79,17 +79,16 @@ test('fill-only history samples only the value it actually fills', () => {
   assert.deepEqual(history.map((point) => point.value), [10]);
 });
 
-test('holder history keeps the latest 256 samples and ignores unrelated writes', () => {
-  const ca = `${CA}-bounded`;
+test('holder history keeps every measured sample beyond the former limit and ignores unrelated writes', () => {
+  const ca = `${CA}-full-history`;
   insertTrackedCa({ address: ca, chain: 'sol', note: '' });
   updateTokenMetrics(ca, 'sol', { price: 1 }, 1_000);
   assert.equal(getTokenState(ca, 'sol')?.holders_history_json, null);
 
-  for (let value = 0; value < 260; value += 1) {
-    updateTokenMetrics(ca, 'sol', { holders: value }, value + 2_000);
+  const expected = Array.from({ length: 300 }, (_, index) => ({ t: index + 2_000, value: index + 1 }));
+  for (const point of expected) {
+    updateTokenMetrics(ca, 'sol', { holders: point.value }, point.t);
   }
-  const history = JSON.parse(getTokenState(ca, 'sol')?.holders_history_json ?? '[]') as { t: number; value: number }[];
-  assert.equal(history.length, 256);
-  assert.equal(history[0]?.value, 4);
-  assert.equal(history.at(-1)?.value, 259);
+  const history = JSON.parse(getTokenState(ca, 'sol')?.holders_history_json ?? '[]');
+  assert.deepEqual(history, expected);
 });

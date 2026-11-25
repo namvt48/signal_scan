@@ -487,3 +487,104 @@ test('owner profile requires a valid following count for completeness checks', a
     assert.equal(result.profile?.following, null);
   });
 });
+
+test('balance 404 is diagnosed against the stable-ID profile before classifying the user', async () => {
+  const id = '83ea682c-3657-501f-a8d3-3082aa07397f';
+  const requests: string[] = [];
+  await withBridge((url) => {
+    requests.push(new URL(url).pathname);
+    if (url.endsWith('/balances')) return new Response('not found', { status: 404 });
+    return new Response(JSON.stringify({ success: true, message: 'User not found', statusCode: 404 }), { status: 404 });
+  }, async () => {
+    const result = await fetchFomoBalances(id);
+    assert.equal(result.outcome, 'profile_not_found');
+    assert.equal(result.status, 404);
+    assert.deepEqual(requests, [`/v2/users/${id}/balances`, `/v2/users/${id}`]);
+  });
+});
+
+test('balance 404 distinguishes an existing profile from a mismatched profile identity', async () => {
+  const id = '83ea682c-3657-501f-a8d3-3082aa07397f';
+  for (const [profileId, expected] of [
+    [id, 'balance_not_found'],
+    ['a0089c10-01f6-59f9-9318-808ed818db0e', 'profile_id_mismatch'],
+  ] as const) {
+    await withBridge((url) => {
+      if (url.endsWith('/balances')) return new Response('not found', { status: 404 });
+      return new Response(JSON.stringify({ success: true, responseObject: {
+        id: profileId, userHandle: 'some-handle', private: false,
+      } }), { status: 200 });
+    }, async () => {
+      const result = await fetchFomoBalances(id);
+      assert.equal(result.outcome, expected);
+      assert.equal(result.status, 404);
+    });
+  }
+});
+
+test('balance not-found preserves profile upstream cooldown and outcome', async () => {
+  const id = '83ea682c-3657-501f-a8d3-3082aa07397f';
+  await withBridge((url) => {
+    if (url.endsWith('/balances')) return new Response('not found', { status: 404 });
+    return new Response('upstream unavailable', { status: 503, headers: { 'retry-after': '210' } });
+  }, async () => {
+    const result = await fetchFomoBalances(id);
+    assert.equal(result.outcome, 'upstream_down');
+    assert.equal(result.status, 404);
+    assert.equal(result.retryAfterMs, 210_000);
+  });
+});
+
+test('balance not-found preserves profile 429 retry-after', async () => {
+  const id = '83ea682c-3657-501f-a8d3-3082aa07397f';
+  await withBridge((url) => {
+    if (url.endsWith('/balances')) return new Response('not found', { status: 404 });
+    return new Response('rate limited', { status: 429, headers: { 'retry-after': '180' } });
+  }, async () => {
+    const result = await fetchFomoBalances(id);
+    assert.equal(result.outcome, 'rate_limited');
+    assert.equal(result.status, 404);
+    assert.equal(result.retryAfterMs, 180_000);
+  });
+});
+
+test('balance not-found preserves profile guard Retry-After', async () => {
+  const id = '83ea682c-3657-501f-a8d3-3082aa07397f';
+  await withBridge((url) => {
+    if (url.endsWith('/balances')) return new Response('not found', { status: 404 });
+    return new Response('guard blocked', {
+      status: 403,
+      headers: { 'x-fomo-guard': 'cooldown', 'retry-after': '240' },
+    });
+  }, async () => {
+    const result = await fetchFomoBalances(id);
+    assert.equal(result.outcome, 'guard_blocked');
+    assert.equal(result.retryAfterMs, 240_000);
+  });
+});
+
+test('exact duplicate balance rows collapse but conflicting duplicates remain invalid', async () => {
+  const row = { tokenFilterResult: { token: { address: CA, networkId: NET_SOL }, priceUSD: '0.13' },
+    userToken: { humanAmountRemaining: '8', totalCostBasisUsd: 12 } };
+  await withBridge(() => new Response(JSON.stringify({
+    success: true, responseObject: { balances: [row, { ...row, tokenFilterResult: { ...row.tokenFilterResult, token: { ...row.tokenFilterResult.token } }, userToken: { ...row.userToken } }] },
+  }), { status: 200 }), async () => {
+    const result = await fetchFomoBalances('stable-fomo-id');
+    assert.equal(result.outcome, 'success');
+    assert.equal(result.value?.length, 1);
+  });
+});
+
+test('balance lookup distinguishes an HTTP not-found from transient HTTP failure', async () => {
+  await withBridge(() => new Response('not found', { status: 404 }), async () => {
+    const result = await fetchFomoBalances('missing-user-id');
+    assert.equal(result.outcome, 'user_not_found');
+    assert.equal(result.status, 404);
+    assert.equal(result.value, null);
+  });
+  await withBridge(() => new Response('unavailable', { status: 503 }), async () => {
+    const result = await fetchFomoBalances('temporarily-unavailable-user');
+    assert.equal(result.outcome, 'http_error');
+    assert.equal(result.status, 503);
+  });
+});

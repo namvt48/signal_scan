@@ -1,3 +1,5 @@
+import type { HistoryPoint } from './lib/chartHistory';
+
 export const CHAINS = ['sol', 'base', 'bsc', 'robinhood', 'eth'] as const;
 export type Chain = (typeof CHAINS)[number];
 // Wallet-group import networks; adding `evm` expands to every supported EVM chain.
@@ -58,8 +60,8 @@ export interface NansenSetup {
   rawFresh?: number;
   /** Top100 sliding max drawdown: pct = max (peak−trough)/peak×100, multiple = peak/trough (optional until first series write). */
   t100?: { pct: number; multiple?: number };
-  /** Timestamped T100 multiple observations; legacy samples may lack balance provenance. */
-  t100History?: { t: number; value: number; peakBalance?: number; troughBalance?: number }[];
+  /** Timestamped T100 multiple observations; legacy samples may lack balances or dates. */
+  t100History?: HistoryPoint[];
   /**
    * Low float: the top-100 cohort balance AT price=0 (genesis series A), in
    * TOKEN UNITS — not a market cap (semantics changed 2026-09-10).
@@ -75,6 +77,8 @@ export interface BalRange {
 
 /** One tracked wallet's activity on a token, within the watch window. */
 export interface TrackedWalletStat {
+  /** On-chain wallet address. Local seed rows may omit it. */
+  address?: string;
   /** Wallet display name. */
   name: string;
   /** Display-only clan label (user 2026-09-24). Absent/empty = unlabelled. */
@@ -84,8 +88,10 @@ export interface TrackedWalletStat {
   /** PnL cohort rank and all qualifying behavior groups, refreshed hourly. */
   rank?: string;
   groups?: string[];
-  /** Net USD this wallet put into the CA over the window: Σ buys − Σ sells. May be negative. */
-  inflow: number;
+  /** Net USD this wallet put into the CA over the window; null when any trade USD amount is unresolved. */
+  inflow: number | null;
+  /** Present when at least one included trade uses a historical-price estimate. */
+  inflowEstimated?: boolean;
   /** watch BUY count in the window. */
   buys: number;
   /** watch SELL count in the window. */
@@ -144,7 +150,8 @@ export interface TokenSignal {
   note?: string;
   buyVol24h?: number;
   sellVol24h?: number;
-  nansen: NansenSetup & { freshCurrent: boolean; freshHistory?: { t: number; value: number }[]; freshUpdatedAt?: number; t100History?: { t: number; value: number; peakBalance?: number; troughBalance?: number }[] };
+  nansen: NansenSetup & { freshCurrent: boolean; freshHistory?: { t: number; value: number }[]; freshUpdatedAt?: number };
+  gmgnFw?: { pct: number; updatedAt: number; current: boolean; history: { t: number; value: number }[] };
   holders: number;
   /** Historical displayed holder counts, from successful existing metric writes. */
   holdersHistory?: { t: number; value: number }[];
@@ -161,18 +168,19 @@ export interface TokenSignal {
     symbol?: number;
     icon?: number;
   };
-  /** Net USD tracked wallets put in over the last 24h (buys − sells); may be negative. */
-  trackedInflow: number;
+  /** Net USD from displayed members over the last 24h; null if any included amount is unresolved. */
+  trackedInflow: number | null;
+  /** Present when trackedInflow includes at least one native historical-price estimate. */
+  trackedInflowEstimated?: boolean;
   /**
    * Epoch ms of the newest buy OR sell from a displayed native wallet in the 24h window;
-   * chain-scoped, with 0 when no displayed member trade exists.
-   * Dashboard A uses this as its default sort key; FOMO-user activity is merged by the UI.
+   * chain-scoped, with 0 when no displayed native member trade exists.
    */
   trackedActivityAt: number;
   /** Latest captured FOMO buy/sell or native watch trade for this (chain, CA), across all history. */
   fomoActivityAt?: number;
-  /** Percentage of token supply held across linked tracked wallets; native-wallet metric. */
-  trackedHolding: number;
+  /** Percentage of token supply held by displayed members; null when any amount or supply is unknown. */
+  trackedHolding: number | null;
   /** DEX 24h buy + sell volume in USD. */
   volume24h: number;
   /** Trailing-1h DEX volume, USD. Absent until the 1h sweep has written one. */
@@ -180,6 +188,35 @@ export interface TokenSignal {
   tier: Tier | null;
   /** Balance-distribution extremes per lookback window (absent window = no snapshot data yet). */
   balanceRange?: { d1?: BalRange; d7?: BalRange; d30?: BalRange };
+}
+
+/** Search result from the tracked-CA inventory; status is the persisted lifecycle state. */
+export interface CaSearchResult {
+  id: string;
+  address: string;
+  chain: Chain;
+  symbol: string | null;
+  iconUrl: string;
+  status: string;
+}
+
+/** Public CA description, stored independently from the tracked-token payload. */
+export interface TokenDescription {
+  chain: Chain;
+  ca: string;
+  summary: string;
+  details: string;
+  updated_at?: number;
+}
+
+export interface TokenDescriptionHistoryEntry {
+  id: number;
+  chain: Chain;
+  ca: string;
+  summary: string;
+  details: string;
+  author: string;
+  created_at: number;
 }
 
 
@@ -200,7 +237,8 @@ export interface TokenDetail {
   price: number;
   supply: number;
   holders: number;
-  freshSupplyPct?: number;
+  gmgnFreshPct?: number;
+  gmgnFreshCurrent?: boolean;
   top100SupplyPct?: number;
   medianHolderAmount?: number;
   medianHolderUsd?: number;

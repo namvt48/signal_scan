@@ -5,13 +5,14 @@ suy ra từng BƯỚC swap (side/amount/base-quote), cộng nhóm event TRANSFER
 Tách từ scripts/wallet_watch.py (T7) — dời nguyên văn.
 """
 
+import math
 import time
 from collections import defaultdict
 from datetime import datetime
 from typing import Any
 
 from watchers.common.config import ICT, USDC, USDT, WSOL, quotes_map
-from watchers.common.price import _info, _info_miss, _sol_px
+from watchers.common.price import _info, _info_at, _info_miss, _sol_px
 
 
 def dbase(mint, decimals):
@@ -132,12 +133,14 @@ def _sym(mint) -> str:
 # ---------- per-step swap detector (GMGN row parity — plan §3 Bước 1-5) ----------
 #
 # detect_swaps(): 1 event = 1 bước swap qua 1 pool (đúng semantics 1 row GMGN,
-# §2.1). Nguồn sự thật DUY NHẤT: parsed SPL transfer legs + pre/postTokenBalances.
+# §2.1). Nguồn sự thật: parsed SPL transfer legs + explicit parsed SystemProgram
+# lamport transfers; pre/postTokenBalances chỉ xác định token owner/role, không
+# suy quote từ delta balance hay field GMGN.
 # Đã thử và LOẠI (đừng thử lại): Jupiter logMessages/SwapEvent (chỉ 2/9 tx;
 # 58pWphuG có 5 SwapEvent vs 4 row oracle) và `Program data:` base64 (không chứa
 # net/fee). Amount = GROSS leg: LP fee KHÔNG tồn tại trong payload getTransaction
-# (§2.2) ⇒ amount_basis="gross_leg" là HẰNG SỐ trên mọi event, cấm suy per-row từ
-# delta balance hay field GMGN (MB1). Không network — chỉ đọc cache _info/_sol_px.
+# (§2.2) ⇒ amount_basis="gross_leg" là HẰNG SỐ trên mọi event. Không network —
+# chỉ đọc cache _info/_sol_px.
 
 
 def _frames(msg, meta):
@@ -211,9 +214,11 @@ def _fee_candidate(
 
 
 def _legs_with_roles(tx, wallet, trace=None, rejected=None, anchored=None):
-    """Collect ordinary pool/wallet legs, then admit POOL→POOL settlement only
-    when one unique, different-mint wallet leg in the same CPI frame proves the
-    handoff's direction and common pool owner."""
+    """Build observed wallet/pool legs from parsed transfers.
+
+    A native transfer is a WSOL leg only when it uniquely matches an opposite
+    wallet SPL leg on the same known pool; account-balance deltas are not quotes.
+    """
     meta = tx.get("meta") or {}
     msg = tx["transaction"]["message"]
     keys = _keys(msg, meta)  # giữ ALT merge cho tx v0 thật; fixture: 0 ALT
@@ -267,10 +272,53 @@ def _legs_with_roles(tx, wallet, trace=None, rejected=None, anchored=None):
     deny = _PLUMBING | _TOKEN_PROGS | _AGGREGATORS
     legs = []
     pool_handoffs = []
+    custody_handoffs = []
+    native_transfers = []
+    router_handoffs = []
+    router_settlements = []
     for ti, seq, h, ix, stack in _frames(msg, meta):
         parent = stack[-2] if len(stack) >= 2 else (None, None)
         frame = (ti, h, parent[0], parent[1])
         p = ix.get("parsed")
+        if (
+            ix.get("programId") in _TOKEN_PROGS
+            and isinstance(p, dict)
+            and p.get("type")
+            in {"initializeAccount", "initializeAccount2", "initializeAccount3"}
+        ):
+            info = p.get("info") or {}
+            account, owner, mint = (
+                info.get("account"),
+                info.get("owner"),
+                info.get("mint"),
+            )
+            if isinstance(account, str) and isinstance(owner, str):
+                own.setdefault(account, owner)
+            if isinstance(account, str) and isinstance(mint, str):
+                mint_of.setdefault(account, mint)
+            continue
+        if ix.get("programId") == "11111111111111111111111111111111":
+            info = (p or {}).get("info") or {}
+            lamports = info.get("lamports")
+            source, destination = info.get("source"), info.get("destination")
+            if (
+                isinstance(p, dict)
+                and p.get("type") == "transfer"
+                and isinstance(lamports, int)
+                and not isinstance(lamports, bool)
+                and lamports > 0
+                and (source == wallet or destination == wallet)
+            ):
+                native_transfers.append(
+                    {
+                        "source": source,
+                        "destination": destination,
+                        "raw": lamports,
+                        "frame": frame,
+                        "seq": seq,
+                    }
+                )
+            continue
         if not (
             isinstance(p, dict)
             and p.get("type") in _XFER_TYPES
@@ -306,6 +354,35 @@ def _legs_with_roles(tx, wallet, trace=None, rejected=None, anchored=None):
             rej(frame, mint, why)
             continue
         rs, rd = role(src), role(dst)
+        if rs == "WALLET" and rd == "RELAY" and own.get(src) == wallet:
+            custody_handoffs.append(
+                {
+                    "mint": mint,
+                    "raw": raw,
+                    "dec": dec,
+                    "src": src,
+                    "dst": dst,
+                    "seq": seq,
+                }
+            )
+        if (
+            rs == "POOL"
+            and rd == "RELAY"
+            and own.get(src)
+            and own.get(dst)
+            and own[src] != own[dst]
+            and any(q in _SWAP_PROGRAMS for q, _s in stack)
+        ):
+            router_handoffs.append(
+                (
+                    mint,
+                    raw,
+                    own.get(dst),
+                    next(q for q, _s in reversed(stack) if q in _SWAP_PROGRAMS),
+                )
+            )
+        if rd == "WALLET" and own.get(src) and mint:
+            router_settlements.append((mint, raw, own.get(src)))
         if rs == rd == "POOL":
             if encl not in _PUMP_ROUTE:
                 cap_fee(src, dst, mint, raw, dec, frame, seq, "no_pool_endpoint", stack, parent, ix)
@@ -334,23 +411,111 @@ def _legs_with_roles(tx, wallet, trace=None, rejected=None, anchored=None):
             cap_fee(src, dst, mint, raw, dec, frame, seq, "no_pool_endpoint", stack, parent, ix)
             rej(frame, mint, "no_pool_endpoint")
             continue
+        leg = {
+            "mint": mint,
+            "src": src,
+            "dst": dst,
+            "raw": raw,
+            "dec": dec,
+            "frame": frame,
+            "encl": encl,
+            "seq": seq,
+            "rs": rs,
+            "rd": rd,
+            "wflat": (rs == "WALLET" and wflat(src))
+            or (rd == "WALLET" and wflat(dst)),
+            "pool": own.get(src if rs == "POOL" else dst),
+            "src_owner": own.get(src),
+            "dst_owner": own.get(dst),
+        }
+        legs.append(leg)
+    for transfer in native_transfers:
+        side = "BUY" if transfer["source"] == wallet else "SELL"
+        pool = transfer["destination"] if side == "BUY" else transfer["source"]
+        candidates = [
+            leg
+            for leg in legs
+            if leg["pool"] == pool
+            and leg["encl"] in _SWAP_PROGRAMS
+            and leg["mint"] not in (WSOL, USDC, USDT)
+            and (
+                (side == "BUY" and leg["rs"] == "POOL" and leg["rd"] == "WALLET")
+                or (side == "SELL" and leg["rs"] == "WALLET" and leg["rd"] == "POOL")
+            )
+        ]
+        matching_transfers = [
+            item
+            for item in native_transfers
+            if (
+                item["destination"] if side == "BUY" else item["source"]
+            ) == pool
+            and ("BUY" if item["source"] == wallet else "SELL") == side
+        ]
+        if len(candidates) != 1 or len(matching_transfers) != 1:
+            continue
+        base_leg = candidates[0]
         legs.append(
             {
-                "mint": mint,
-                "src": src,
-                "dst": dst,
-                "raw": raw,
-                "dec": dec,
-                "frame": frame,
-                "encl": encl,
-                "seq": seq,
-                "rs": rs,
-                "rd": rd,
-                "wflat": (rs == "WALLET" and wflat(src))
-                or (rd == "WALLET" and wflat(dst)),
-                "pool": own.get(src if rs == "POOL" else dst),
+                **base_leg,
+                "mint": WSOL,
+                "src": transfer["source"],
+                "dst": transfer["destination"],
+                "raw": transfer["raw"],
+                "dec": 9,
+                "seq": transfer["seq"],
+                "rs": "WALLET" if side == "BUY" else "POOL",
+                "rd": "POOL" if side == "BUY" else "WALLET",
+                "pool": pool,
+                "src_owner": wallet if side == "BUY" else None,
+                "dst_owner": wallet if side == "SELL" else None,
             }
         )
+    for handoff in custody_handoffs:
+        handoff_key = (handoff["mint"], handoff["raw"], handoff["src"], handoff["dst"])
+        if sum(
+            (item["mint"], item["raw"], item["src"], item["dst"]) == handoff_key
+            for item in custody_handoffs
+        ) != 1:
+            continue
+        matches = [
+            leg
+            for leg in legs
+            if leg["mint"] == handoff["mint"]
+            and leg["raw"] == handoff["raw"]
+            and leg["src"] == handoff["dst"]
+            and leg["rd"] == "POOL"
+            and leg["encl"] in _SWAP_PROGRAMS
+        ]
+        if len(matches) != 1:
+            continue
+        settlement = matches[0]
+        legs.append(
+            {
+                **settlement,
+                "src": handoff["src"],
+                "raw": handoff["raw"],
+                "dec": handoff["dec"],
+                "seq": handoff["seq"],
+                "rs": "WALLET",
+                "rd": "POOL",
+                "wflat": False,
+                "pool": settlement["dst_owner"],
+                "src_owner": wallet,
+            }
+        )
+        if anchored is not None:
+            anchored.add(handoff["mint"])
+    for mint, raw, escrow_owner, _program in router_handoffs:
+        if (
+            sum(
+                1 for settled_mint, settled_raw, settled_owner in router_settlements
+                if (settled_mint, settled_raw, settled_owner)
+                == (mint, raw, escrow_owner)
+            )
+            == 1
+            and anchored is not None
+        ):
+            anchored.add(mint)
     handoff_matches = []
     for handoff in pool_handoffs:
         matches = []
@@ -394,34 +559,57 @@ def _legs_with_roles(tx, wallet, trace=None, rejected=None, anchored=None):
     return legs
 
 
-def _match_pairs(cands):
-    """Ghép greedy các cặp distinct-mint chưa used theo min |Δseq| (tie-break
-    seq ⇒ deterministic). Trả (pairs, n_candidate) — n_candidate > 1 ⇒ nhãn
-    by=seq_gap."""
+
+def _route_connected(a, b):
+    return (
+        (a.get("dst_owner") is not None and a["dst_owner"] == b.get("src_owner"))
+        or (b.get("dst_owner") is not None and b["dst_owner"] == a.get("src_owner"))
+    )
+
+
+def _pair_route_compatible(a, b):
+    opposing_roles = a["rs"] == b["rd"] and a["rd"] == b["rs"]
+    return opposing_roles or _route_connected(a, b)
+
+
+def _match_pairs(cands, net_by_mint=None, *, require_route_compatibility=False):
+    """Greedy distinct-mint pairing; optionally require explicit route evidence."""
     free = [lg for lg in cands if not lg.get("used")]
+    route_mints = _ROUTE_MINTS
     pairs = sorted(
-        (abs(a["seq"] - b["seq"]), a["seq"], b["seq"], a, b)
+        (
+            0
+            if net_by_mint is not None
+            and any(
+                lg["mint"] not in route_mints and net_by_mint.get(lg["mint"], 0) != 0
+                for lg in (a, b)
+            )
+            else 1,
+            abs(a["seq"] - b["seq"]),
+            a["seq"],
+            b["seq"],
+            a,
+            b,
+        )
         for i, a in enumerate(free)
         for b in free[i + 1 :]
         if a["mint"] != b["mint"]
+        and (
+            not require_route_compatibility or _pair_route_compatible(a, b)
+        )
     )
     out = []
-    for _gap, _sa, _sb, a, b in pairs:
+    for _net_priority, _gap, _sa, _sb, a, b in pairs:
         if not a.get("used") and not b.get("used"):
             a["used"] = b["used"] = True
             out.append((a, b))
     return out, len(pairs)
 
 
-def _pair_steps(legs, trace=None):
-    """Bước 3 pairing: primary = CÙNG frame_id + 2 mint phân biệt (plan §3:
-    'pair 2 leg thành 1 step khi chúng ở cùng frame_id'); fallback khi frame
-    không tách được = cùng pool_key + 2 mint phân biệt; nhiều ứng viên ⇒ greedy
-    min |Δseq|. KHÔNG đòi cùng pool_key ở primary — đã đo: escrow-DEX
-    (ZERo/ALPHA/MNFST) có vault owner KHÁC NHAU giữa 2 leg của cùng 1 swap
-    (FyhWbqUr vs 2Xfc8WFf, 5e7YKt vs GJrFmC), pool-shared chỉ đúng với
-    AMM vault (pAMM/CPMMoo/CAMM/LBUZ/BiSoNH/QuaNt). Leg thừa ⇒ REJECT
-    same_mint / unpaired."""
+def _pair_steps(legs, trace=None, net_by_mint=None):
+    """Primary pairs distinct mints in one frame with opposing roles or owner
+    continuity. Fallback uses exact pool_key to preserve existing route steps.
+    Net activity only ranks candidates; it never supplies amounts."""
     steps, by_pool, by_frame = [], defaultdict(list), defaultdict(list)
     for lg in legs:
         by_pool[lg["pool"]].append(lg)
@@ -429,7 +617,7 @@ def _pair_steps(legs, trace=None):
     for frame, fg in by_frame.items():
         if len(fg) < 2:
             continue
-        got, nc = _match_pairs(fg)
+        got, nc = _match_pairs(fg, net_by_mint, require_route_compatibility=True)
         steps += [
             (a, b, frame, a["pool"], "frame" if nc == 1 else "seq_gap") for a, b in got
         ]
@@ -437,7 +625,7 @@ def _pair_steps(legs, trace=None):
         left = [lg for lg in group if not lg.get("used")]
         if len(left) < 2:
             continue
-        got, nc = _match_pairs(left)
+        got, nc = _match_pairs(left, net_by_mint)
         for a, b in got:
             f = a["frame"] if a["seq"] <= b["seq"] else b["frame"]
             steps.append((a, b, f, pool, "pool_key" if nc == 1 else "seq_gap"))
@@ -486,6 +674,29 @@ def _base_quote(m1, m2, rank):
         return (m1, m2, False) if r1 > r2 else (m2, m1, False)
     return (m1, m2, True) if m1 < m2 else (m2, m1, True)
 
+def _wallet_route_base_quote(sa, sb, rank, wallet):
+    direct = [
+        leg
+        for leg in (sa, sb)
+        if leg["mint"] not in _ROUTE_MINTS
+        and ((leg.get("src_owner") == wallet) != (leg.get("dst_owner") == wallet))
+    ]
+    if len(direct) == 1:
+        base_leg = direct[0]
+        other_leg = sb if base_leg is sa else sa
+        connected = (
+            base_leg.get("src_owner") == wallet
+            and base_leg.get("dst_owner") is not None
+            and base_leg["dst_owner"] == other_leg.get("src_owner")
+        ) or (
+            base_leg.get("dst_owner") == wallet
+            and base_leg.get("src_owner") is not None
+            and base_leg["src_owner"] == other_leg.get("dst_owner")
+        )
+        if connected:
+            return base_leg["mint"], other_leg["mint"], False
+    return _base_quote(sa["mint"], sb["mint"], rank)
+
 
 def _dsym(mint) -> str:
     """Symbol cache-first: _info (fixture/DexScreener) rồi mới quotes_map qua
@@ -496,14 +707,21 @@ def _dsym(mint) -> str:
 
 def _quote_px(qm):
     """Giá quote theo đúng cache của `_swap_event`; fee leg kế thừa path này."""
-    return (
-        _sol_px["v"]
-        if qm == WSOL
-        else 1.0
-        if qm in (USDC, USDT)
-        else (_info.get(qm) or (None, 0.0))[1]
-    )
+    if qm == WSOL:
+        at = _info_at.get(qm)
+        if at is not None and time.time() - at > 3600:
+            return None
+        return _sol_px["v"]
+    if qm in (USDC, USDT):
+        return 1.0
+    at = _info_at.get(qm)
+    if at is not None and time.time() - at > 3600:
+        return None
+    return (_info.get(qm) or (None, 0.0))[1]
 
+
+def _price_at_ms(timestamp):
+    return int(timestamp * 1000) if isinstance(timestamp, (int, float)) and not isinstance(timestamp, bool) and math.isfinite(timestamp) and timestamp > 0 else None
 
 def _symbol_pending(m):
     return m not in quotes_map and (m not in _info or m in _info_miss)
@@ -528,14 +746,37 @@ def _swap_event(tx, wallet, sig, ts, sa, sb, pool, rank, net_map=None, tot_map=N
     (§5.3/§9.2: ngưỡng detect = 0 hằng số; gate $50 nằm ở server
     POST /api/wallet-watch/trades — detector không được tự bỏ trade thật).
     Trả (event, base_leg, base_mint, quote_mint)."""
-    bm, qm, inferred = _base_quote(sa["mint"], sb["mint"], rank)
+    bm, qm, inferred = _wallet_route_base_quote(sa, sb, rank, wallet)
     bl, ql = (sa, sb) if sa["mint"] == bm else (sb, sa)
     qty = bl["raw"] / 10 ** bl["dec"]
     qq = ql["raw"] / 10 ** ql["dec"]
     # USDC/USDT neo $1 — _info không cache stablecoin ⇒ hardcode, không network
     px = _quote_px(qm)
-    qusd = qq * px if px else None  # None = chưa biết giá, KHÔNG phải giá 0
-    if qusd and qm not in (WSOL, USDC, USDT) and net_map:
+    qusd = qq * px if isinstance(px, (int, float)) and math.isfinite(px) and px > 0 else None
+    valuation_source = None
+    price_at = None
+    cache_fallback = False
+    if qusd is not None:
+        if qm in (USDC, USDT):
+            valuation_source = "route"
+            price_at = _price_at_ms(ts)
+        else:
+            valuation_source = "cache"
+            price_at = _price_at_ms(_info_at.get(qm))
+    if qusd is None:
+        base_px = (_info.get(bm) or (None, 0.0))[1]
+        base_at = _info_at.get(bm)
+        if (
+            isinstance(base_px, (int, float))
+            and math.isfinite(base_px)
+            and base_px > 0
+            and (base_at is None or time.time() - base_at <= 3600)
+        ):
+            qusd = qty * base_px
+            valuation_source = "cache"
+            price_at = _price_at_ms(base_at)
+            cache_fallback = True
+    if qusd is not None and (cache_fallback or qm not in (WSOL, USDC, USDT)) and net_map:
         anchor = (
             abs(net_map.get(USDC, 0.0))
             + abs(net_map.get(USDT, 0.0))
@@ -545,6 +786,8 @@ def _swap_event(tx, wallet, sig, ts, sa, sb, pool, rank, net_map=None, tot_map=N
             anchor / QUOTE_USD_GUARD <= qusd <= anchor * QUOTE_USD_GUARD
         ):
             qusd = None
+            valuation_source = None
+            price_at = None
     pend = _symbol_pending
 
     # net ví cho mint này (chain truth) — None khi ví không đổi số dư mint đó
@@ -563,8 +806,11 @@ def _swap_event(tx, wallet, sig, ts, sa, sb, pool, rank, net_map=None, tot_map=N
         "quote_mint": qm,
         "quote_sym": _dsym(qm),
         "quote_qty": qq,
+        "_route_index": bl["frame"][0],
         "quote_qty_net": net_map.get(qm) if net_map else None,
         "quote_usd": qusd,
+        "valuation_source": valuation_source if qusd is not None else None,
+        "price_at": price_at if qusd is not None else None,
         "qty_net": qty_net,
         "unit_price": qq / qty if qty else 0.0,
         "pool": pool,
@@ -579,16 +825,24 @@ def _swap_event(tx, wallet, sig, ts, sa, sb, pool, rank, net_map=None, tot_map=N
 
 
 def _fee_event(tx, wallet, sig, ts, cand, buy_ev):
-    """Fee-leg Option A: leg phí bị reject nhưng là SELL thật của ví, gắn với BUY
-    step cùng base mint gần nhất. Không suy quote/unit_price riêng — kế thừa BUY
-    event để giữ parity Nansen. `qty_net` luôn bằng gross fee vì `net_adj` đã cộng
-    phần phí này trở lại net owner trước khi chia cho các step thường."""
+    """Build a fee SELL valued at the proportional price of its paired BUY."""
     qty = cand["raw"] / 10 ** cand["dec"]
+    buy_qty = buy_ev.get("qty") or 0.0
+    buy_usd = buy_ev.get("quote_usd")
+    unit_usd = (
+        buy_usd / buy_qty
+        if (
+            buy_qty > 0
+            and isinstance(buy_usd, (int, float))
+            and math.isfinite(buy_usd)
+            and buy_usd > 0
+        )
+        else None
+    )
+    quote_usd = qty * unit_usd if unit_usd is not None else None
     qm = buy_ev["quote_mint"]
     up = buy_ev["unit_price"]
     qq = qty * up
-    px = _quote_px(qm)
-    qusd = qq * px if px else None
     return {
         "ts": ts,
         "slot": tx.get("slot"),
@@ -601,7 +855,7 @@ def _fee_event(tx, wallet, sig, ts, cand, buy_ev):
         "quote_mint": qm,
         "quote_sym": buy_ev["quote_sym"],
         "quote_qty": qq,
-        "quote_usd": qusd,
+        "quote_usd": quote_usd,
         "qty_net": qty,
         "unit_price": up,
         "pool": "",
@@ -609,13 +863,15 @@ def _fee_event(tx, wallet, sig, ts, cand, buy_ev):
         "amount_basis": "gross_leg",
         "quote_inferred": buy_ev["quote_inferred"],
         "symbol_pending": buy_ev["symbol_pending"],
-        "usd_pending": not qusd,
+        "usd_pending": quote_usd is None,
         "type": "SWAP",
         "fee_leg": True,
+        "valuation_source": buy_ev.get("valuation_source") if quote_usd is not None else None,
+        "price_at": buy_ev.get("price_at") if quote_usd is not None else None,
     }
 
 
-def _promote_fee_candidates(rejected, steps, rank):
+def _promote_fee_candidates(rejected, steps, rank, wallet=None):
     """B1 + (c): candidate chỉ promote khi dst/dst_owner không phải pool account/pool
     owner của bất kỳ paired step nào trong chính tx, và có BUY step cùng base mint.
     Chọn BUY base leg gần nhất theo |Δseq|, tie-break seq (giống `_match_pairs`)."""
@@ -629,7 +885,7 @@ def _promote_fee_candidates(rejected, steps, rank):
                 pool_refs.add(lg["src"])
             if lg["rd"] == "POOL" and lg["dst"] is not None:
                 pool_refs.add(lg["dst"])
-        bm, _qm, _inf = _base_quote(sa["mint"], sb["mint"], rank)
+        bm, _qm, _inf = _wallet_route_base_quote(sa, sb, rank, wallet)
         bl = sa if sa["mint"] == bm else sb
         if bl["rs"] == "POOL":
             buy_base_legs.setdefault(bm, []).append(bl)
@@ -653,36 +909,39 @@ def _promote_fee_candidates(rejected, steps, rank):
 
 
 def _reprice_route_legs(evs, majors) -> None:
-    """Route trung gian (USDC→MEME→TOKEN): priceUsd của MEME ở pool mỏng lệch
-    nhiều lần so với giá trị thật của khối MEME đó. Leg nối tiếp của cùng một route
-    dùng CHUNG một khối MEME (qty == quote_qty) nên USD phải bằng nhau — lấy theo
-    leg có quote tin được (SOL/USDC/USDT) thay vì tin DexScreener của MEME.
+    """Reprice intermediate-token quote legs from matching major-quote legs.
 
-    Khối MEME có thể bị CHIA qua nhiều leg (Jupiter split): cộng dồn các leg anh em
-    theo `qty` rồi so với `quote_qty` — sự cố 2026-09-25 (id=4289 GOCAT→GO): parcel
-    GO 347.075 chia 2 leg SOL ($213,21 + $71,37 = $284,58) nhưng leg quote-GO vẫn
-    giữ giá DexScreener $1.778,07 (6,25×). Lặp tối đa 3 chặng để route dài
-    (A→MEME1→MEME2→SOL) truyền giá trị dần về leg gốc."""
+    A route can sell the CA for an unpriced bridge mint, then sell that bridge
+    for USDC/SOL. The CA leg still has a verifiable USD value when its quote
+    amount matches the bridge leg's base amount.
+    """
     done: set[int] = set()  # leg đã lấy giá từ chain (được dùng làm mốc chặng sau)
     for _ in range(3):
         changed = False
         for e in evs:
             qm = e.get("quote_mint")
-            if qm in majors or not e.get("quote_usd") or not e.get("quote_qty"):
+            if qm in majors or not e.get("quote_qty"):
                 continue
             tot_q = tot_usd = 0.0
+            matched = []
             for b in evs:
                 if b is e or b.get("mint") != qm or not b.get("quote_usd"):
                     continue
                 if b.get("quote_mint") in majors or id(b) in done:
                     tot_q += b.get("qty") or 0.0
                     tot_usd += b["quote_usd"]
+                    matched.append(b)
             if not tot_usd or abs(tot_q - e["quote_qty"]) > (
                 1e-6 * max(1.0, abs(e["quote_qty"]))
             ):
                 continue
-            if tot_usd != e["quote_usd"]:
+            if not e.get("quote_usd") or tot_usd != e["quote_usd"]:
                 e["quote_usd"] = tot_usd
+                e["usd_pending"] = False
+                sources = {b.get("valuation_source") for b in matched}
+                e["valuation_source"] = "cache" if "cache" in sources else "route"
+                times = [b["price_at"] for b in matched if b.get("price_at")]
+                e["price_at"] = min(times) if times else _price_at_ms(e.get("ts"))
                 done.add(id(e))
                 changed = True
         if not changed:
@@ -731,6 +990,64 @@ def _net_swap_event(tx, wallet, sig, ts, m, v, qm, net_map):
     }
 
 
+def _unpriced_route_swap_event(tx, wallet, sig, ts, mint, net_qty, leg):
+    """Classify an anchored wallet/pool token leg without inventing its quote."""
+    return {
+        "ts": ts,
+        "slot": tx.get("slot"),
+        "sig": sig,
+        "wallet": wallet,
+        "side": "BUY" if net_qty > 0 else "SELL",
+        "mint": mint,
+        "sym": _dsym(mint),
+        "qty": abs(net_qty),
+        "quote_mint": None,
+        "quote_sym": None,
+        "quote_qty": 0.0,
+        "quote_usd": None,
+        "qty_net": net_qty,
+        "unit_price": None,
+        "pool": leg["pool"],
+        "program": leg["encl"],
+        "amount_basis": "net_delta",
+        "quote_inferred": False,
+        "symbol_pending": bool(_symbol_pending(mint)),
+        "usd_pending": True,
+        "type": "SWAP",
+    }
+
+
+def _unpriced_route_has_unique_dex_call(tx, leg):
+    """Require one parsed SPL transfer and explicit DEX-call accounts."""
+    frame = leg.get("frame")
+    if not isinstance(frame, tuple) or len(frame) != 4 or not isinstance(frame[3], int):
+        return False
+    meta = tx.get("meta") or {}
+    message = tx["transaction"]["message"]
+    transfer_count = 0
+    declared_accounts = False
+    for _, seq, _, instruction, _ in _frames(message, meta):
+        parsed = instruction.get("parsed")
+        if (
+            instruction.get("programId") in _TOKEN_PROGS
+            and isinstance(parsed, dict)
+            and parsed.get("type") in _XFER_TYPES
+        ):
+            transfer_count += 1
+            if transfer_count > 1:
+                return False
+        if seq == frame[3] and instruction.get("programId") == leg.get("encl"):
+            accounts = instruction.get("accounts")
+            declared_accounts = (
+                isinstance(accounts, list)
+                and leg.get("src") in accounts
+                and leg.get("dst") in accounts
+            )
+    return transfer_count == 1 and declared_accounts
+
+
+
+
 def detect_swaps(tx, wallet, trace=None, with_transfers=False) -> list[dict[str, Any]]:
     """1 tx của ví → 1 event cho MỖI bước swap qua 1 pool (parity row GMGN —
     spec §3 Bước 1-5). Không network, không state ngoài cache _info/_sol_px.
@@ -751,7 +1068,7 @@ def detect_swaps(tx, wallet, trace=None, with_transfers=False) -> list[dict[str,
     anchored: set[str] = set()
     legs = _legs_with_roles(tx, wallet, trace, rejected, anchored)
     steps, majors = [], TIER_A | TIER_B
-    for sa, sb, frame, pool, by in _pair_steps(legs, trace):
+    for sa, sb, frame, pool, by in _pair_steps(legs, trace, net):
         # major↔major = route conversion (USDC↔WSOL…), không phải token trade:
         # GMGN không list — đã đo trên 9 tx fixture, chỉ 1 pair rơi vào
         # (QuaNt USDC↔WSOL ở 58pWphuG); bỏ nó khớp đúng role distribution 29,
@@ -774,7 +1091,9 @@ def detect_swaps(tx, wallet, trace=None, with_transfers=False) -> list[dict[str,
     if steps:
         keep = []
         for st in steps:
-            bm0, _qm0, _inf0 = _base_quote(st[0]["mint"], st[1]["mint"], rank)
+            bm0, _qm0, _inf0 = _wallet_route_base_quote(
+                st[0], st[1], rank, wallet
+            )
             bl0 = st[0] if st[0]["mint"] == bm0 else st[1]
             if bl0["wflat"] and bl0["encl"] in _PUMP_ROUTE:
                 if trace:
@@ -785,10 +1104,10 @@ def detect_swaps(tx, wallet, trace=None, with_transfers=False) -> list[dict[str,
     # gross leg base theo từng mint = mẫu số chia qty_net (tỉ lệ) cho mỗi hop
     gross: dict[str, float] = {}
     for sa, sb, *_ in steps:
-        bm, _qm, _inf = _base_quote(sa["mint"], sb["mint"], rank)
+        bm, _qm, _inf = _wallet_route_base_quote(sa, sb, rank, wallet)
         bl = sa if sa["mint"] == bm else sb
         gross[bm] = gross.get(bm, 0.0) + bl["raw"] / 10 ** bl["dec"]
-    promoted, fee_out = _promote_fee_candidates(rejected, steps, rank)
+    promoted, fee_out = _promote_fee_candidates(rejected, steps, rank, wallet)
     net_adj = dict(net)
     for m, extra in fee_out.items():
         net_adj[m] = net_adj.get(m, 0.0) + extra
@@ -821,15 +1140,39 @@ def detect_swaps(tx, wallet, trace=None, with_transfers=False) -> list[dict[str,
                 cand,
             )
         )
-    # Fallback: mint ví đổi số dư mà leg-pairing bỏ sót. `anchored` (leg trong
-    # frame program ∈ _SWAP_PROGRAMS) giết withdraw/unstake; không anchored ⇒ TRANSFER.
+    # Fallback: retain a swap only when quote pairing missed but one explicit
+    # wallet/pool SPL leg inside a known swap program matches the wallet net.
     seen = {ev["mint"] for ev, *_ in built}
     for m, v in net_adj.items():
         if not v or m in majors or m in seen:
             continue
         qm = _opp_quote(net_adj, m, majors) if m in anchored else None
+        pool_legs = [
+            leg
+            for leg in legs
+            if leg["mint"] == m
+            and leg["encl"] in _SWAP_PROGRAMS
+            and (
+                (leg["rs"] == "WALLET" and leg["rd"] == "POOL")
+                or (leg["rs"] == "POOL" and leg["rd"] == "WALLET")
+            )
+        ]
+        route_legs = [
+            leg
+            for leg in pool_legs
+            if (v < 0 and leg["rs"] == "WALLET" and leg["rd"] == "POOL")
+            or (v > 0 and leg["rs"] == "POOL" and leg["rd"] == "WALLET")
+        ]
         if qm is not None:
             ev = _net_swap_event(tx, wallet, sig, ts, m, v, qm, net_adj)
+        elif (
+            len(pool_legs) == 1
+            and len(route_legs) == 1
+            and _unpriced_route_has_unique_dex_call(tx, route_legs[0])
+        ):
+            ev = _unpriced_route_swap_event(
+                tx, wallet, sig, ts, m, v, route_legs[0]
+            )
         elif with_transfers:
             ev = _recv_event(tx, wallet, m, abs(v))
             ev.update(

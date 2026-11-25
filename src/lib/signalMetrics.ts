@@ -28,7 +28,7 @@ export function netInflowUsd(buyUsd: number | null, sellUsd: number | null): num
   return buyUsd - sellUsd;
 }
 
-/** Total tracked balance is complete only when every member balance is measured. */
+/** Missing FOMO member balances contribute zero; unknown native-wallet balances stay incomplete. */
 export function totalBalanceUsd(
   wallets: readonly { balUsd?: number }[],
   fomoUsers?: readonly { balUsd?: number }[],
@@ -40,7 +40,8 @@ export function totalBalanceUsd(
   }
   if (fomoUsers) {
     for (const member of fomoUsers) {
-      if (member.balUsd === undefined || !Number.isFinite(member.balUsd)) return undefined;
+      if (member.balUsd === undefined) continue;
+      if (!Number.isFinite(member.balUsd)) return undefined;
       total += member.balUsd;
     }
   }
@@ -58,19 +59,12 @@ export function percentageInRange(value: number | undefined, min: string, max: s
   return true;
 }
 
-interface FreshMetric { fresh?: number; rawFresh?: number; freshCurrent: boolean }
-
-/** Blank bounds disable filtering; active bounds require an explicitly current FW reading. */
-export function freshPercentageInRange(metric: FreshMetric, min: string, max: string): boolean {
+/** Blank bounds disable filtering; active bounds require a current GMGN FW reading. */
+export function freshPercentageInRange(
+  metric: { pct: number; current: boolean } | undefined, min: string, max: string,
+): boolean {
   if (min.trim() === '' && max.trim() === '') return true;
-  if (!metric.freshCurrent) return false;
-  return percentageInRange(metric.rawFresh ?? metric.fresh, min, max);
-}
-
-/** Hide below-threshold FW in the normal dashboard while preserving raw debug values. */
-export function freshDisplayValue(value: number | undefined, minPct: number | null, allFactors: boolean): number | undefined {
-  if (value === undefined || !Number.isFinite(value)) return undefined;
-  return allFactors || (minPct !== null && Number.isFinite(minPct) && value >= minPct) ? value : undefined;
+  return metric?.current === true && percentageInRange(metric.pct, min, max);
 }
 
 /** Shared USD emphasis for BAL and tracked inflow; thresholds use unrounded USD. */

@@ -12,10 +12,11 @@ import {
   open,
   sharedAlertMetricImportCursor,
 } from '../src/db.js';
+import { cacheGmgnFw } from '../src/gmgn-fw.js';
 import { createTestAuth } from './auth-testkit.js';
 
 interface FeedPayload {
-  observations: Array<{ id: number; metric: string; value: number; snapshot: { trackedHoldingPct: number | null } }>;
+  observations: Array<{ id: number; metric: string; value: number; snapshot: { trackedHoldingPct: number | null; freshSource?: string } }>;
   nextId: number;
 }
 
@@ -53,6 +54,7 @@ async function readAndAckFeed(dbPath: string, marketPath: string, tokenAmount: n
       { metric: 'fresh', value: 42 },
       { metric: 't100', value: 1.5 },
     ]);
+    assert.equal(payload.observations[0]?.snapshot.freshSource, 'gmgn');
     assert.deepEqual(payload.observations.map(({ snapshot }) => snapshot.trackedHoldingPct), [
       tokenAmount / 10,
       tokenAmount / 10,
@@ -90,7 +92,7 @@ test('shared Fresh observation reaches feed with local holdings and compacts on 
     market.prepare(`INSERT INTO token_state (ca, chain, supply, symbol, fetched_at)
       VALUES (?, 'sol', 1_000, 'SHARED', ?)`)
       .run(ca, Date.now());
-    appendAlertMetricObservation(market, ca, 'sol', 'fresh', 42, Date.now());
+    cacheGmgnFw(ca, 'sol', Date.now(), 42);
     appendAlertMetricObservation(market, ca, 'sol', 't100', 1.5, Date.now());
 
     const a = await readAndAckFeed(join(dir, 'a.db'), marketPath, 10);

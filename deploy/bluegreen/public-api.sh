@@ -8,7 +8,8 @@ NETWORK=signal-scan-gateway
 ACTIVE_FILE="$ROOT/deploy/bluegreen/public-api-active"
 CADDYFILE=/etc/caddy/Caddyfile
 LOCK=/run/lock/signal-scan-public-api-deploy.lock
-DOMAIN=signal-scan.duckdns.org
+EDGE_URL=${PUBLIC_API_EDGE_URL:-http://127.0.0.1:18080}
+CONTAINER_EDGE_URL=${PUBLIC_API_CONTAINER_EDGE_URL:-http://host.docker.internal:18080}
 
 cd "$ROOT"
 mkdir -p "$(dirname "$ACTIVE_FILE")" "$(dirname "$LOCK")"
@@ -129,11 +130,12 @@ switch_caddy_route() {
   if ! awk -v port="$port" '
     /# BEGIN signal-scan public API blue-green/ { skipping=1; begins++; next }
     /# END signal-scan public API blue-green/ { skipping=0; ends++; next }
-    !skipping && /^signal-scan\.duckdns\.org[[:space:]]*\{[[:space:]]*$/ {
+    !skipping && /^:18080[[:space:]]*\{[[:space:]]*$/ {
       sites++
       print
       print "    # BEGIN signal-scan public API blue-green"
-      print "    handle /api/v1/* {"
+      print "    @public_api path /api/v1/* /readyz"
+      print "    handle @public_api {"
       print "        reverse_proxy 127.0.0.1:" port
       print "    }"
       print "    # END signal-scan public API blue-green"
@@ -166,11 +168,11 @@ switch_caddy_route "$candidate_port"
 candidate_slot=$([[ "$candidate" == public-api-green ]] && echo green || echo blue)
 write_active_slot "$candidate_slot"
 
-curl --silent --show-error --fail --max-time 20 "https://$DOMAIN/api/v1/status" >/dev/null
+curl --silent --show-error --fail --max-time 20 "$EDGE_URL/api/v1/status" >/dev/null
 
-docker exec "$candidate_id" node -e '
+docker exec -e PUBLIC_API_WS_URL="${CONTAINER_EDGE_URL/http:/ws:}/api/v1/ws" "$candidate_id" node -e '
 const WebSocket = require("ws");
-const ws = new WebSocket("wss://signal-scan.duckdns.org/api/v1/ws");
+const ws = new WebSocket(process.env.PUBLIC_API_WS_URL);
 const timer = setTimeout(() => { console.error("websocket readiness timed out"); ws.terminate(); process.exit(1); }, 20000);
 ws.on("message", raw => {
   let message;

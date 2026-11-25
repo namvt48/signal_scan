@@ -1,10 +1,18 @@
 import { after, before, test } from 'node:test';
 import assert from 'node:assert/strict';
 import express from 'express';
-import type { Server } from 'node:http';
+import { Agent, request as httpRequest, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { createPublicApiApp } from '../src/public-api.js';
 
+const tokenHistory = {
+  marketCap: Array.from({ length: 300 }, (_, index) => ({ t: index, value: index })),
+  holders: Array.from({ length: 300 }, (_, index) => ({ t: index, value: index })),
+  fresh: Array.from({ length: 300 }, (_, index) => ({ t: index, value: index })),
+  t100: Array.from({ length: 300 }, (_, index) => ({
+    t: index, value: index, peakBalance: index + 1, troughBalance: index,
+  })),
+};
 let source: Server;
 let service: Server;
 let sourceUrl = '';
@@ -19,7 +27,7 @@ before(async () => {
     if (req.query.resource === 'tokens') res.json({ generatedAt: 123, data: [{ id: 'sol:CA', ca: 'CA', chain: 'sol', fomoUsers: undefined }], nextOffset: null });
     else if (req.query.resource === 'token') {
       if (req.query.ca === 'missing') { res.status(404).end(); return; }
-      res.json({ market: { marketCap: 10 }, metrics: { score: 2 }, history: { marketCap: [] } });
+      res.json({ market: { marketCap: 10 }, metrics: { score: 2, t100: { pct: 45.287, multiple: null }, lf: null }, history: tokenHistory });
     }
     else if (req.query.resource === 'alerts') res.json({ data: [], nextId: 0, oldestAvailableId: null, gap: false });
     else if (req.query.resource === 'wallets') res.json({ data: [], nextOffset: null });
@@ -34,7 +42,7 @@ before(async () => {
     else if (req.query.resource === 'fomoTokens') res.json({ generatedAt: 123, data: [{ id: 'sol:CA', ca: 'CA', chain: 'sol', fomoUsers: [{ handle: '@u1' }] }], nextOffset: null });
     else if (req.query.resource === 'fomoToken') {
       if (req.query.ca === 'missing') { res.status(404).end(); return; }
-      res.json({ id: 'sol:CA', ca: 'CA', chain: 'sol', fomoUsers: [{ handle: '@u1' }] });
+      res.json({ id: 'sol:CA', ca: 'CA', chain: 'sol', metrics: { t100: { pct: 45.287, multiple: null }, lf: null }, history: tokenHistory, fomoUsers: [{ handle: '@u1' }] });
     }
     else if (req.query.resource === 'fomoTrades') res.json({ data: [], nextId: null });
     else if (req.query.resource === 'fomoTokenStats') res.json({ data: [] });
@@ -59,6 +67,18 @@ after(() => { source.close(); service.close(); });
 async function get(path: string): Promise<Response> {
   return fetch(`${publicUrl}${path}`);
 }
+function getConditional(path: string, etag: string): Promise<{ status: number; body: string }> {
+  return new Promise((resolve, reject) => {
+    const request = httpRequest(`${publicUrl}${path}`, { headers: { 'If-None-Match': etag } }, (response) => {
+      let body = '';
+      response.setEncoding('utf8');
+      response.on('data', (chunk: string) => { body += chunk; });
+      response.on('end', () => resolve({ status: response.statusCode ?? 0, body }));
+    });
+    request.on('error', reject);
+    request.end();
+  });
+}
 
 test('serves data without client authentication while keeping private backend auth', async () => {
   const beforeCalls = internalCalls;
@@ -79,6 +99,26 @@ test('paginates token list and exposes allowlisted metrics routes', async () => 
   assert.equal((await get('/api/v1/chains')).status, 200);
   assert.equal((await get('/api/v1/tiers')).status, 200);
   assert.equal((await get('/api/v1/status')).status, 200);
+});
+
+test('token, history subresource, and FOMO token routes preserve partial metrics and complete histories', async () => {
+  const tokenResponse = await get('/api/v1/tokens/sol/CA');
+  assert.equal(tokenResponse.status, 200);
+  const tokenBody = await tokenResponse.json() as { history: typeof tokenHistory; metrics: { t100: { multiple: number | null }; lf: number | null } };
+  assert.deepEqual(tokenBody.history, tokenHistory);
+  assert.equal(tokenBody.metrics.t100.multiple, null);
+  assert.equal(tokenBody.metrics.lf, null);
+
+  const historyResponse = await get('/api/v1/tokens/sol/CA/history');
+  assert.equal(historyResponse.status, 200);
+  assert.deepEqual((await historyResponse.json() as { data: typeof tokenHistory }).data, tokenHistory);
+
+  const fomoResponse = await get('/api/v1/fomo/tokens/sol/CA');
+  assert.equal(fomoResponse.status, 200);
+  const fomoBody = await fomoResponse.json() as { history: typeof tokenHistory; metrics: { t100: { multiple: number | null }; lf: number | null } };
+  assert.deepEqual(fomoBody.history, tokenHistory);
+  assert.equal(fomoBody.metrics.t100.multiple, null);
+  assert.equal(fomoBody.metrics.lf, null);
 });
 
 test('validates bounds and serves alerts, activity, wallets and trades', async () => {
@@ -188,6 +228,27 @@ test('coalesces concurrent public requests and reuses the short response cache',
     ]);
   }
 });
+test('cached JSON keeps ETag, conditional GET, and HEAD behavior', async () => {
+  const path = '/api/v1/tokens?limit=19&offset=987654';
+  const beforeCalls = internalCalls;
+  const first = await get(path);
+  assert.equal(first.status, 200);
+  const body = await first.text();
+  assert.match(first.headers.get('content-type') ?? '', /^application\/json\b/i);
+  const etag = first.headers.get('etag');
+  assert.ok(etag);
+  assert.equal(JSON.parse(body).generatedAt, 123);
+
+  const conditional = await getConditional(path, etag);
+  assert.equal(conditional.status, 304);
+  assert.equal(conditional.body, '');
+
+  const head = await fetch(`${publicUrl}${path}`, { method: 'HEAD' });
+  assert.equal(head.status, 200);
+  assert.equal(head.headers.get('content-length'), String(Buffer.byteLength(body)));
+  assert.equal(await head.text(), '');
+  assert.equal(internalCalls, beforeCalls + 1, 'conditional and HEAD responses use the cached representation');
+});
 test('uses bounded freshness by resource and keeps FOMO responses separate', async (t) => {
   let now = Date.now();
   t.mock.method(Date, 'now', () => now);
@@ -281,14 +342,49 @@ test('keeps an explicit recent from valid when to uses the current time', async 
 });
 
 
-test('applies a global quota without requiring a client credential', async () => {
+test('allows 240 requests on one keep-alive connection and isolates quota by client IP', async () => {
+  const local = createPublicApiApp({ internalUrl: sourceUrl, internalToken: 'internal-secret', trustedProxyIp: '127.0.0.1' }).listen(0);
+  await new Promise((resolve) => local.once('listening', resolve));
+  const base = `http://127.0.0.1:${(local.address() as AddressInfo).port}`;
+  const agent = new Agent({ keepAlive: true, maxSockets: 1 });
+  const sockets = new Set<object>();
+  const requestFrom = (ip: string) => new Promise<{ status: number; retryAfter: string | string[] | undefined }>((resolve, reject) => {
+    const request = httpRequest(`${base}/api/v1/status`, { agent, headers: { 'X-Forwarded-For': ip } }, (response) => {
+      const result = { status: response.statusCode ?? 0, retryAfter: response.headers['retry-after'] };
+      response.resume();
+      response.once('end', () => resolve(result));
+    });
+    request.on('socket', (socket) => sockets.add(socket));
+    request.once('error', reject);
+    request.end();
+  });
+  try {
+    let last: { status: number; retryAfter: string | string[] | undefined } | undefined;
+    for (let i = 1; i <= 241; i++) {
+      last = await requestFrom('198.51.100.10');
+      if (i === 121 || i === 240) assert.equal(last.status, 200);
+    }
+    assert.equal(last?.status, 429);
+    assert.match(String(last?.retryAfter ?? ''), /^[1-9]\d*$/);
+    assert.equal((await requestFrom('198.51.100.11')).status, 200);
+    assert.equal(sockets.size, 1, 'all requests must traverse one persistent client connection');
+  } finally {
+    agent.destroy();
+    await new Promise<void>((resolve) => local.close(() => resolve()));
+  }
+});
+
+test('ignores X-Forwarded-For from an untrusted direct peer', async () => {
   const local = createPublicApiApp({ internalUrl: sourceUrl, internalToken: 'internal-secret' }).listen(0);
   await new Promise((resolve) => local.once('listening', resolve));
   const base = `http://127.0.0.1:${(local.address() as AddressInfo).port}`;
   try {
     let last!: Response;
-    for (let i = 0; i < 121; i++) last = await fetch(`${base}/api/v1/status`);
+    for (let i = 0; i < 241; i++) {
+      last = await fetch(`${base}/api/v1/status`, { headers: { 'X-Forwarded-For': '198.51.100.10' } });
+    }
     assert.equal(last.status, 429);
-    assert.ok(last.headers.has('retry-after'));
+    const spoofed = await fetch(`${base}/api/v1/status`, { headers: { 'X-Forwarded-For': '198.51.100.11' } });
+    assert.equal(spoofed.status, 429);
   } finally { local.close(); }
 });

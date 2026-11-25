@@ -1,20 +1,22 @@
 # Signal Scan Public API — User Guide
 
 **API version:** v1  
-**Base URL:** `https://signal-scan.duckdns.org/api/v1`  
-**WebSocket URL:** `wss://signal-scan.duckdns.org/api/v1/ws` (market + tracked-wallet) · `wss://signal-scan.duckdns.org/api/v1/fomo/ws` (FOMO-user alerts)
+**Base URL:** `http://167.86.101.228:18080/api/v1`
+**WebSocket URL:** `ws://167.86.101.228:18080/api/v1/ws` (market + tracked-wallet) · `ws://167.86.101.228:18080/api/v1/fomo/ws` (FOMO-user alerts)
 **API type:** Read-only. Responses are built from data currently stored by Signal Scan.
 
 This guide is for API consumers. Public endpoints do not require an account, API key, or `Authorization` header.
 
 > **Privacy notice:** The API does not identify callers. Wallet addresses, wallet profiles, wallet-watch trades, FOMO handles, FOMO trades, FOMO positions, FOMO tokens, FOMO alerts, and FOMO wallets are publicly accessible. Do not send internal credentials or user login credentials to these endpoints.
 
+> **Transport warning:** the API is unauthenticated, but dashboard login uses authentication credentials/tokens. Plain HTTP exposes those tokens in transit. Prefer a VPN or TLS-protected access for sensitive sessions.
+
 ## Quick start
 
 Check the public service:
 
 ```bash
-curl -sS https://signal-scan.duckdns.org/api/v1/status
+curl -sS http://167.86.101.228:18080/api/v1/status
 ```
 
 Successful response:
@@ -26,13 +28,13 @@ Successful response:
 Fetch one page of tokens:
 
 ```bash
-curl -sS 'https://signal-scan.duckdns.org/api/v1/tokens?limit=10&offset=0'
+curl -sS 'http://167.86.101.228:18080/api/v1/tokens?limit=10&offset=0'
 ```
 
 Connect to the live inflow stream from a browser:
 
 ```js
-const ws = new WebSocket('wss://signal-scan.duckdns.org/api/v1/ws');
+const ws = new WebSocket('ws://167.86.101.228:18080/api/v1/ws');
 
 ws.addEventListener('message', (event) => {
   const message = JSON.parse(event.data);
@@ -40,6 +42,8 @@ ws.addEventListener('message', (event) => {
     console.log('Connected. Alert cursor:', message.afterId);
   } else if (message.type === 'inflow') {
     console.log('New inflow:', message.data);
+  } else if (message.type === 'outflow') {
+    console.log('New outflow:', message.data);
   }
 });
 
@@ -50,7 +54,7 @@ ws.addEventListener('close', (event) => {
 
 ## General behavior
 
-- REST uses HTTPS; WebSocket uses WSS.
+- REST uses HTTP; WebSocket uses WS.
 - Query parameters are passed in the URL. GET endpoints do not require a request body.
 - Responses are JSON with `camelCase` fields, except for the `after_id` query parameter.
 - Timestamps are Unix epoch time in **milliseconds**.
@@ -61,13 +65,13 @@ ws.addEventListener('close', (event) => {
 
 ### Browser CORS policy
 
-The REST API does **not** enable cross-origin browser access. A page served from another origin cannot call these REST endpoints directly with browser `fetch`; the browser blocks the response because it has no `Access-Control-Allow-Origin` header. This was verified against the deployed endpoint from an external browser origin.
+The REST API does **not** enable cross-origin browser access. A page served from another origin cannot call these REST endpoints directly with browser `fetch`; the browser blocks the response because it has no `Access-Control-Allow-Origin` header.
 
 Use one of these patterns:
 
-1. **Same-origin page:** if the page is served from `https://signal-scan.duckdns.org`, call REST with a relative URL such as `/api/v1/alerts`.
+1. **Same-origin page:** if the page is served from the dashboard, call REST with a relative URL such as `/api/v1/alerts`.
 2. **External website:** call the public REST API from your own backend, then expose only the data your frontend needs through your own origin. Do not add an unrestricted CORS proxy.
-3. **Live WebSocket:** a browser on another origin can connect to the public WSS endpoint for live events. REST catch-up after reconnect must still run server-side unless the page is same-origin.
+3. **Live WebSocket:** a browser on another origin can connect to the public WS endpoint for live events. REST catch-up after reconnect must still run server-side unless the page is same-origin.
 
 `curl`, Node.js, and other server-side HTTP clients are not subject to browser CORS enforcement.
 
@@ -83,10 +87,10 @@ Use one of these patterns:
 | `GET` | `/tokens/{chain}/{address}/market` | Token market fields. |
 | `GET` | `/tokens/{chain}/{address}/metrics` | Token metrics. |
 | `GET` | `/tokens/{chain}/{address}/history` | Stored token history. |
+| `GET` | `/tokens/{chain}/{address}/description` | Stored CA summary and details. |
 | `GET` | `/tokens/{chain}/{address}/detail` | Distribution metrics and top-100 holder table. |
 | `GET` | `/tokens/{chain}/{address}/balance-chart` | Top-100 balance series (`day`, `week`, `month`). |
-| `GET` | `/tokens/{chain}/{address}/activity` | Time-bounded wallet-watch activity aggregates. |
-| `GET` | `/alerts` | Alert observations ordered by ID. |
+
 | `GET` | `/wallets` | Paginated tracked-wallet records. |
 | `GET` | `/wallets/{id}/trades` | Time-bounded wallet-watch trades ordered by ID. |
 | `GET` | `/fomo/tokens` | Paginated token table with `fomoUsers`. |
@@ -98,10 +102,41 @@ Use one of these patterns:
 | `GET` | `/fomo/users/{id}/positions` | Stored FOMO positions, balance measurements, and refresh metadata. |
 | `GET` | `/fomo/wallets` | Paginated FOMO tracked wallets. |
 | `GET` | `/fomo/wallets/{id}/trades` | Time-bounded FOMO wallet watch trades. |
-| `WS` | `/ws` | Live stream of market and tracked-wallet `trackerBuy` inflows. |
-| `WS` | `/fomo/ws` | Live stream of FOMO-user `trackerBuy` alerts. |
+| `WS` | `/ws` | Live stream of tracked-wallet `trackerBuy` (inflow) and `trackerSell` (outflow) alerts. |
+| `WS` | `/fomo/ws` | Live stream of FOMO-user `trackerBuy` (inflow) and `trackerSell` (outflow) alerts across supported chains. |
+ 
+Supported chain values for token description: `sol`, `base`, `bsc`, `robinhood`, `eth`. Address/CA length is 1–128 characters.
 
-Append each path to the Base URL. For example, `/tokens/sol/So111...` becomes `https://signal-scan.duckdns.org/api/v1/tokens/sol/So111...`.
+### CA description — `GET /tokens/{chain}/{address}/description`
+
+The public endpoint returns a stored description whether or not the CA is tracked or scan data is complete:
+
+```bash
+curl -sS 'http://167.86.101.228:18080/api/v1/tokens/base/0x1234567890abcdef1234567890abcdef12345678/description'
+```
+
+```json
+{"data":{"chain":"base","ca":"0x1234567890abcdef1234567890abcdef12345678","summary":"Project summary","details":"Longer project description."}}
+```
+
+`data` contains `chain`, canonical `ca`, `summary`, and `details`. Valid EVM CAs are canonicalized; Solana casing is preserved. Missing descriptions return `404 {"error":"description not found"}`; invalid identities return `400 {"error":"invalid token identity"}`; unavailable sources return `502 {"error":"data source unavailable"}`. Reads are uncached for fresh updates.
+In the dashboard, a stored non-empty `summary` appears as a single line spanning the ticker identity columns through CA. Hovering or keyboard-focusing that line opens the full `details` preview. The dashboard reads this resource lazily as rows approach the viewport.
+
+
+Descriptions are read from `token_descriptions` in the main database. Normal writer database initialization creates this table. Before deploying a read-only public reader that requires it, initialize/migrate the database by opening it through the normal writer path first; the reader must not be the first process to open an uninitialized database. Private dashboard `note` and `user_note` fields are never published.
+
+The public API remains read-only. Administrators write descriptions through the separate private dashboard API (not `/api/v1`), authenticated with Firebase:
+
+```bash
+curl -sS -X PUT 'https://<dashboard-origin>/api/tokens/base/0x1234567890abcdef1234567890abcdef12345678/description' \
+  -H "Authorization: Bearer ${FIREBASE_ID_TOKEN}" \
+  -H 'Content-Type: application/json' \
+  --data '{"summary":"Project summary","details":"Longer project description."}'
+```
+
+The body must be a JSON object containing exactly the required string properties `summary` and `details`. Each can be empty to clear its value; sending both as empty strings clears the description. Whitespace is preserved. Maximum lengths are 2,000 UTF-16 code units for `summary` and 100,000 for `details`. Invalid input returns `400` without changing the database. Admin upsert works even for untracked CAs and incomplete scan records.
+
+Append each path to the Base URL. For example, `/tokens/sol/So111...` becomes `http://167.86.101.228:18080/api/v1/tokens/sol/So111...`.
 
 ## Service and catalogs
 
@@ -137,7 +172,7 @@ This reports that the public API process is responding. It does not confirm that
 Example:
 
 ```bash
-curl -sS 'https://signal-scan.duckdns.org/api/v1/tokens?limit=50&offset=0'
+curl -sS 'http://167.86.101.228:18080/api/v1/tokens?limit=50&offset=0'
 ```
 
 Response:
@@ -182,6 +217,7 @@ Response:
         "lf": 69000000,
         "trackedHolding": 4.2,
         "trackedInflow": 1250,
+        "trackedInflowEstimated": true,
         "trackedActivityAt": 1700000000000
       },
       "balanceRange": {
@@ -215,15 +251,17 @@ GET /tokens/{chain}/{address}/history
 Examples:
 
 ```bash
-curl -sS 'https://signal-scan.duckdns.org/api/v1/tokens/sol/So11111111111111111111111111111111111111112'
-curl -sS 'https://signal-scan.duckdns.org/api/v1/tokens/sol/So11111111111111111111111111111111111111112/market'
+curl -sS 'http://167.86.101.228:18080/api/v1/tokens/sol/So11111111111111111111111111111111111111112'
+curl -sS 'http://167.86.101.228:18080/api/v1/tokens/sol/So11111111111111111111111111111111111111112/market'
 ```
 
-Token detail returns the token object directly. Each subresource returns `{ "data": ... }`. Fields may be `null` if the source has no value. `chain` must be supported; address/CA must be 1–128 characters. A token, subresource, or detail request returns `404` when the token has no stored state; `502` means the private backend is unavailable.
+Token, market, metrics, history, single FOMO-token, detail, balance-chart, and activity lookups match the exact chain and address. Removing a CA from the dashboard does not hide it from these lookups if the database retains a tracking row or public token data (token state, holder snapshots, a balance series, a description, or watch/FOMO trades). Lookups do not restore tracking; token lists still include only complete, actively tracked CAs. Missing scalars remain `null`; absent history and series points remain empty arrays. `/detail` still requires a `token_state` row. Unknown CAs, CAs marked Pass, and known unit prices above $5 return `404`; `502` means the private backend is unavailable.
 
-`metrics.trackedHolding` is the tracked-wallet token amount as a percentage of token supply (`0` when supply is unknown). Alert `snapshot.trackedHoldingPct` is the same measure captured when the alert was stored (`null` when no token state was available).
+The `history` arrays contain every snapshot currently retained for that CA; they are not downsampled for the token lookup, including `/history`. New successful observations are appended even when market cap is unchanged. There is no point-count retention cap, so DB storage and response size grow with observation volume. Data previously discarded by the former 96-point market-cap and 256-point other-history caps cannot be reconstructed; no backfill is performed.
 
-`metrics.fresh` is the gated Fresh-wallet percentage the dashboard emits (`null` when the factor is hidden); `metrics.rawFresh` is the ungated measurement. `metrics.trackedInflow` is net USD over the trailing 24h (may be negative) and `metrics.trackedActivityAt` is the newest tracked buy/sell timestamp (`0` when none). `balanceRange` is `null` until balance snapshots exist, and each window is `null` independently. `iconUrl` is relative to the API origin; the dashboard serves `/api/token-avatar/...` publicly.
+`metrics.trackedHolding` is the tracked-wallet token amount as a percentage of token supply (`null` when supply is unknown). Alert `snapshot.trackedHoldingPct` is the same measure captured when the alert was stored (`null` when no token state was available).
+
+`metrics.fresh` is the gated Fresh-wallet percentage the dashboard emits (`null` when the factor is hidden); `metrics.rawFresh` is the ungated measurement. `metrics.trackedInflow` is net USD over the trailing 24h (may be negative); `metrics.trackedInflowEstimated: true` marks a total containing historical OHLCV estimates, shown with `≈` on the dashboard. `metrics.trackedActivityAt` is the newest tracked buy/sell timestamp (`0` when none). `balanceRange` is `null` until balance snapshots exist, and each window is `null` independently. `iconUrl` is relative to the API origin; the dashboard serves `/api/token-avatar/...` publicly.
 
 ### Token detail and balance chart
 
@@ -246,7 +284,7 @@ Detail returns distribution metrics plus the top-100 holder table:
 }
 ```
 
-Missing scalars are `null`; `top100` is empty when no snapshot exists. `addrType` is the source classification. Detail returns `404` when the token has no stored state. Top-100 addresses/labels are public on-chain data but reveal wallet correlation; handle them accordingly.
+Missing scalars are `null`; `top100` is empty when no snapshot exists. `addrType` is the source classification. A CA with a `token_state` row returns available detail fields even after untracking, unless it is marked Pass or has a known unit price above $5. Without a `token_state` row, detail returns `404`. Top-100 addresses/labels are public on-chain data but reveal wallet correlation; handle them accordingly.
 
 Balance chart returns the top-100 cohort's total balance series:
 
@@ -269,7 +307,7 @@ Balance chart returns the top-100 cohort's total balance series:
 Example:
 
 ```bash
-curl -sS 'https://signal-scan.duckdns.org/api/v1/tokens/sol/So11111111111111111111111111111111111111112/activity?from=1700000000000&to=1700086400000'
+curl -sS 'http://167.86.101.228:18080/api/v1/tokens/sol/So11111111111111111111111111111111111111112/activity?from=1700000000000&to=1700086400000'
 ```
 
 ```json
@@ -282,11 +320,12 @@ curl -sS 'https://signal-scan.duckdns.org/api/v1/tokens/sol/So111111111111111111
   "sells": 1,
   "buyUsd": 1200,
   "sellUsd": 300,
-  "netInflowUsd": 900
+  "netInflowUsd": 900,
+  "estimated": true
 }
 ```
 
-Aggregates use stored wallet-watch trades, not FOMO activity. `netInflowUsd = buyUsd - sellUsd`.
+Aggregates use stored wallet-watch trades, not FOMO activity. `netInflowUsd = buyUsd - sellUsd`; `estimated: true` marks totals that include historical OHLCV estimates, not exact execution values.
 
 ## Alerts REST
 
@@ -300,7 +339,7 @@ Aggregates use stored wallet-watch trades, not FOMO activity. `netInflowUsd = bu
 Example:
 
 ```bash
-curl -sS 'https://signal-scan.duckdns.org/api/v1/alerts?after_id=0&limit=50'
+curl -sS 'http://167.86.101.228:18080/api/v1/alerts?after_id=0&limit=50'
 ```
 
 ```json
@@ -333,23 +372,23 @@ curl -sS 'https://signal-scan.duckdns.org/api/v1/alerts?after_id=0&limit=50'
 }
 ```
 
-`metric` can be `fresh`, `t100`, or `trackerBuy`. REST returns all alert types; WebSocket streams only `trackerBuy`. `nextId` is the cursor for the next request. If there are no newer rows, it remains at the supplied cursor. `oldestAvailableId` can be `null` when no alerts are stored.
+`metric` can be `fresh`, `t100`, `trackerBuy`, or `trackerSell`. REST returns all alert types; WebSocket streams `trackerBuy` (as `inflow`) and `trackerSell` (as `outflow`). `nextId` is the cursor for the next request. If there are no newer rows, it remains at the supplied cursor. `oldestAvailableId` can be `null` when no alerts are stored.
 
 `gap: true` means the supplied cursor predates the retained alert range, commonly because older rows were pruned. Pruned rows cannot be recovered; continue from the retained range and record that a gap occurred.
 
 Alert DTOs exclude buyer identities, FOMO metadata, and dashboard notes.
 
-## Live inflow WebSocket
+## Live inflow & outflow WebSocket
 
 ### Connect
 
 ```text
-wss://signal-scan.duckdns.org/api/v1/ws
+ws://167.86.101.228:18080/api/v1/ws
 ```
 
 No API key is required. The stream is server-to-client; clients must not send commands or subscription messages.
 
-The FOMO-user stream is at `wss://signal-scan.duckdns.org/api/v1/fomo/ws`. It uses the same protocol and streams only `fomo`-origin `trackerBuy` alerts; recover with `GET /fomo/alerts?after_id=<id>`. Both paths share the per-process connection limit and use the same merged database with independent feed filters. Reset saved B-instance alert cursors after the one-time feed migration.
+The FOMO-user stream is at `ws://167.86.101.228:18080/api/v1/fomo/ws`. It uses the same protocol and streams `fomo`-origin `trackerBuy` (inflow) and `trackerSell` (outflow) alerts; recover with `GET /fomo/alerts?after_id=<id>`. Both paths share the per-process connection limit and use the same merged database with independent feed filters. Reset saved B-instance alert cursors after the one-time feed migration.
 
 The server sends one `ready` message after connection setup:
 
@@ -357,7 +396,9 @@ The server sends one `ready` message after connection setup:
 {"type":"ready","afterId":42}
 ```
 
-`afterId` is the latest stored alert ID at connection initialization. After that, each newly stored alert with `metric: "trackerBuy"` is sent as:
+`afterId` is the latest stored alert ID at connection initialization. After that, each newly stored alert is streamed:
+- `metric: "trackerBuy"` is sent as type `"inflow"`.
+- `metric: "trackerSell"` is sent as type `"outflow"`.
 
 ```json
 {
@@ -385,14 +426,42 @@ The server sends one `ready` message after connection setup:
 }
 ```
 
-`value` is the USD value stored on the alert; `responseAt` is the timestamp of the stored trade event. An inflow is sent only after the alert has been stored successfully. A duplicate trade that is deduplicated does not create a new alert. Sells, `fresh`, and `t100` alerts are not streamed.
+Or for a tracked-wallet sell:
+
+```json
+{
+  "type": "outflow",
+  "data": {
+    "id": 44,
+    "ca": "token-address",
+    "chain": "sol",
+    "metric": "trackerSell",
+    "value": 250,
+    "responseAt": 1700000000000,
+    "snapshot": {
+      "capturedAt": 1700000000000,
+      "symbol": "TICKER",
+      "marketCap": 1000000,
+      "marketCapAt": 1700000000000,
+      "freshPct": 24.7,
+      "t100Multiple": 1.25,
+      "lf": 69000000,
+      "trackedHoldingPct": 4.2,
+      "iconUrl": "/api/token-avatar/sol/token-address",
+      "xHandle": "token_x"
+    }
+  }
+}
+```
+
+`value` is the USD value stored on the alert; `responseAt` is the timestamp of the stored trade event. An event is sent only after the alert has been stored successfully. A duplicate trade that is deduplicated does not create a new alert. Market alerts (`fresh` and `t100`) are not streamed.
 
 ### Browser: receive live events
 
 A browser on any origin can open the public WebSocket and receive live events:
 
 ```js
-const ws = new WebSocket('wss://signal-scan.duckdns.org/api/v1/ws');
+const ws = new WebSocket('ws://167.86.101.228:18080/api/v1/ws');
 
 ws.addEventListener('message', (event) => {
   const message = JSON.parse(event.data);
@@ -400,6 +469,8 @@ ws.addEventListener('message', (event) => {
     console.log('Connected. Alert cursor:', message.afterId);
   } else if (message.type === 'inflow') {
     console.log('New inflow:', message.data);
+  } else if (message.type === 'outflow') {
+    console.log('New outflow:', message.data);
   }
 });
 ```
@@ -410,19 +481,19 @@ With `?after_id=<last-cursor>`, the WebSocket replays durable inflows after the 
 
 For durable reconnect, connect to either WebSocket path with `?after_id=<last-cursor>`. Without the parameter the connection remains live-only. Persist `cursor` message `afterId` values as well as inflow IDs; filtered rows still advance the durable consumer position. Delivery is at-least-once, so deduplicate inflows by `data.id`. A `cursor_gap` or `invalid_cursor` message means the cursor cannot be replayed (retention gap or future ID); the server closes with `1008` and supplies the oldest retained ID when available. `1012` means the service is draining for replacement; reconnect with the last persisted cursor.
 
-`GET https://signal-scan.duckdns.org/readyz` is the deployment readiness probe. It returns `200` with `{ "status": "ready", "release": "<RELEASE_ID>" }` only when token configuration is present and authenticated real exports from both main and FOMO backends succeed. It is bounded, omits backend details, and does not consume public rate-limit quota. `/api/v1/status` remains a shallow process-only check.
+`GET http://167.86.101.228:18080/readyz` is the deployment readiness probe. It returns `200` with `{ "status": "ready", "release": "<RELEASE_ID>" }` only when token configuration is present and authenticated real exports from both main and FOMO backends succeed. It is bounded, omits backend details, and does not consume public rate-limit quota. `/api/v1/status` remains a shallow process-only check.
 
 ### Recover missed events after reconnect
 
-Use `GET /alerts?after_id=<saved-id>` to catch up after reconnect. The REST request is subject to browser CORS. For a browser page hosted on `signal-scan.duckdns.org`, use a same-origin relative URL such as `/api/v1/alerts`. A page hosted on a different origin cannot fetch this REST endpoint directly; perform catch-up in your application backend and return the result to your frontend through your own same-origin endpoint.
+Use `GET /alerts?after_id=<saved-id>` to catch up after reconnect. The REST request is subject to browser CORS. For a browser page hosted on the dashboard, use a same-origin relative URL such as `/api/v1/alerts`. A page hosted on a different origin cannot fetch this REST endpoint directly; perform catch-up in your application backend and return the result to your frontend through your own same-origin endpoint.
 
 The following Node.js 20+ example runs in a backend process. It uses the `ws` package for WebSocket and Node’s built-in `fetch`, so browser CORS does not apply. Install the client dependency with `npm install ws`.
 
 ```js
 import { WebSocket } from 'ws';
 
-const API = 'https://signal-scan.duckdns.org/api/v1';
-const WS_URL = `${API.replace('https:', 'wss:')}/ws`;
+const API = 'http://167.86.101.228:18080/api/v1';
+const WS_URL = `${API.replace('http:', 'ws:').replace('https:', 'wss:')}/ws`;
 let lastProcessedId = null; // Replace with durable storage if restart recovery is required.
 let queue = Promise.resolve();
 let retryDelayMs = 1000;
@@ -510,7 +581,7 @@ This example keeps its cursor in memory; persist `lastProcessedId` durably if th
 `limit` defaults to `50` and is bounded to `1–100`; `offset` defaults to `0` and is bounded to `1000000`.
 
 ```bash
-curl -sS 'https://signal-scan.duckdns.org/api/v1/wallets?limit=50&offset=0'
+curl -sS 'http://167.86.101.228:18080/api/v1/wallets?limit=50&offset=0'
 ```
 
 ```json
@@ -536,7 +607,7 @@ Wallet addresses, names, and tags are public. Offset pages can shift when the wa
 The interval must be positive and no longer than 31 days. Only stored `source=watch` trades are returned; the interval is `[from, to)`.
 
 ```bash
-curl -sS 'https://signal-scan.duckdns.org/api/v1/wallets/wallet-id/trades?from=1700000000000&to=1700086400000&after_id=0&limit=50'
+curl -sS 'http://167.86.101.228:18080/api/v1/wallets/wallet-id/trades?from=1700000000000&to=1700086400000&after_id=0&limit=50'
 ```
 
 ```json
@@ -569,7 +640,7 @@ FOMO routes read from the merged dashboard database. They return `502` when the 
 Returns the merged dashboard's tracked tokens. Each entry is the same payload as `GET /tokens` plus `fomoUsers`, the rows the dashboard's FOMO sub-table renders:
 
 ```bash
-curl -sS 'https://signal-scan.duckdns.org/api/v1/fomo/tokens?limit=50&offset=0'
+curl -sS 'http://167.86.101.228:18080/api/v1/fomo/tokens?limit=50&offset=0'
 ```
 
 ```json
@@ -582,7 +653,7 @@ curl -sS 'https://signal-scan.duckdns.org/api/v1/fomo/tokens?limit=50&offset=0'
 }
 ```
 
-`GET /fomo/tokens/{chain}/{address}` returns one entry with the same shape, or `404` when the merged dashboard does not track that token.
+`GET /fomo/tokens/{chain}/{address}` returns one entry with the same shape, including for removed or inactive CAs retained by the FOMO data source. The same point-lookup rules apply as for `/tokens/{chain}/{address}`.
 
 ### Alerts and wallets — `GET /fomo/alerts`, `/fomo/wallets`
 
@@ -591,7 +662,7 @@ curl -sS 'https://signal-scan.duckdns.org/api/v1/fomo/tokens?limit=50&offset=0'
 ### FOMO users — `GET /fomo/users`
 
 ```bash
-curl -sS 'https://signal-scan.duckdns.org/api/v1/fomo/users?limit=50&offset=0'
+curl -sS 'http://167.86.101.228:18080/api/v1/fomo/users?limit=50&offset=0'
 ```
 
 ```json
@@ -683,6 +754,7 @@ API-generated errors commonly use this shape:
 | HTTP/status | Common cause | Consumer action |
 | ---: | --- | --- |
 | `400` | Invalid chain/address, pagination, or time range. | Correct the path/query; do not retry the same invalid request. |
+| `404` | Unknown CA, Pass, or known unit price above $5; `/detail` also needs a `token_state` row. | Do not retry in a loop; ask an operator to inspect the request ID and reason. |
 | `429` | HTTP quota exceeded; `Retry-After` is included. | Wait at least the indicated duration, then retry with backoff. |
 | `502` | Private backend export failed, is unconfigured, or timed out. | Retry with backoff; avoid tight loops. |
 | `503` | HTTP concurrency limit or WebSocket connection cap. | Retry HTTP later; wait before reconnecting WebSocket. |
@@ -690,6 +762,12 @@ API-generated errors commonly use this shape:
 | WebSocket `1013` | Consumer is reading too slowly. | Reduce processing/backlog, reconnect, then catch up via REST. |
 
 Network/proxy failures may not return JSON. A successful `GET /status` does not guarantee that every backend data endpoint is ready.
+
+## Diagnosing requests
+
+Every HTTP response includes `X-Request-ID`. Include it with the endpoint, query parameters, status, request start/end time, and response bytes when reporting a problem. Token 404 responses share the generic body `{ "error": "token not found" }`; a point-lookup 404 can indicate an unknown CA, Pass, a known price above $5, or missing `token_state` for `/detail`. Missing or stale metrics alone do not cause a point-lookup 404.
+
+Operators with deployment-host access can search the request ID across `public_api_request`, `public_api_upstream`, and `public_export_request` using `make public-api-logs`. Exporter diagnostics include the token lookup reason and any `missingFields`; `sharedFetchId` links concurrent calls that shared one upstream fetch. API `durationMs` excludes client network transfer and JSON parsing, so report caller-side elapsed time separately. Logs do not include request/response bodies or credentials.
 
 ## Data and security notes
 

@@ -1,0 +1,21 @@
+
+{
+    http_port 8090
+    auto_https disable_redirects
+}
+
+# BEGIN signal-scan IP edge
+:18080 {
+    # BEGIN signal-scan public API blue-green
+    @public_api path /api/v1/* /readyz
+    handle @public_api {
+        reverse_proxy 127.0.0.1:3010
+    }
+    # END signal-scan public API blue-green
+    handle {
+        reverse_proxy 127.0.0.1:8124
+    }
+}
+# END signal-scan IP edge
+
+import /etc/caddy/monitor.caddy

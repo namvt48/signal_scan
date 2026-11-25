@@ -1202,6 +1202,9 @@ export async function freshWalletBrowserPostJson<T = unknown>(
   body: unknown,
   options?: DoorRequestOptions,
 ): Promise<{ status: number; json: T | null; classification: DoorClassification }> {
+  if (process.env.NANSEN_FW_ENABLED !== '1') {
+    return { status: 503, json: null, classification: 'unavailable' };
+  }
   return timed('crawl fw postJson', { path: pathKey(url) }, async () => {
     const { status, json, classification } = await getFreshWalletPool().postJson(url, body, options);
     return { status, json: json as T | null, classification };

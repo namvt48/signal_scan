@@ -11,6 +11,7 @@ import { type Tier } from './shared/tier.js';
 import { config } from './config.js';
 import { MOCK_CA_POOL } from './providers/mock.js';
 import type { AlertMetric, AlertMetricObservation, AlertMetricSnapshot, AlertOrigin } from './alert-feed.js';
+import { restoreT100HistoryDates } from './t100-evidence.js';
 
 export interface WalletRow {
   id: string;
@@ -43,6 +44,8 @@ export interface TokenStateRow {
   ca: string;
   chain: Chain;
   price: number | null;
+  /** Epoch ms when this exact positive token price was last measured. */
+  price_updated_at: number | null;
   holders: number | null;
   volume24h: number | null;
   buy_vol24h: number | null;
@@ -148,6 +151,24 @@ CREATE TABLE IF NOT EXISTS tracked_cas (
   entry_usd REAL,
   UNIQUE(address, chain)
 );
+CREATE TABLE IF NOT EXISTS token_descriptions (
+  chain TEXT NOT NULL CHECK(chain IN ('sol', 'base', 'bsc', 'robinhood', 'eth')),
+  ca TEXT NOT NULL CHECK(length(ca) BETWEEN 1 AND 128),
+  summary TEXT NOT NULL,
+  details TEXT NOT NULL,
+  updated_at INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (chain, ca)
+);
+CREATE TABLE IF NOT EXISTS token_description_history (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  chain TEXT NOT NULL CHECK(chain IN ('sol', 'base', 'bsc', 'robinhood', 'eth')),
+  ca TEXT NOT NULL CHECK(length(ca) BETWEEN 1 AND 128),
+  summary TEXT NOT NULL,
+  details TEXT NOT NULL,
+  author TEXT NOT NULL DEFAULT '',
+  created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_token_description_history_lookup ON token_description_history(chain, ca, created_at DESC);
 CREATE TABLE IF NOT EXISTS market_subscriptions (
   caller TEXT NOT NULL CHECK(caller IN ('a', 'b')),
   ca TEXT NOT NULL,
@@ -169,6 +190,7 @@ CREATE TABLE IF NOT EXISTS token_state (
   ca TEXT,
   chain TEXT,
   price REAL,
+  price_updated_at INTEGER,
   holders INTEGER,
   volume24h REAL,
   buy_vol24h REAL,
@@ -223,7 +245,7 @@ CREATE TABLE IF NOT EXISTS alert_metric_observations (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   ca TEXT NOT NULL,
   chain TEXT NOT NULL,
-  metric TEXT NOT NULL CHECK(metric IN ('fresh', 't100', 'trackerBuy')),
+  metric TEXT NOT NULL CHECK(metric IN ('fresh', 't100', 'trackerBuy', 'trackerSell')),
   value REAL NOT NULL,
   response_at INTEGER NOT NULL,
   snapshot_json TEXT NOT NULL,
@@ -272,6 +294,8 @@ CREATE TABLE IF NOT EXISTS wallet_trades (
   side TEXT CHECK(side IN ('buy','sell')),
   amount_usd REAL,
   price REAL,
+  valuation_source TEXT,
+  price_at INTEGER,
   tx TEXT,
   source TEXT NOT NULL DEFAULT 'nansen',
   chain TEXT NOT NULL DEFAULT 'sol',
@@ -287,6 +311,23 @@ CREATE TABLE IF NOT EXISTS nansen_series (
   taken_at INTEGER NOT NULL,
   points_json TEXT NOT NULL,
   PRIMARY KEY (ca, chain, window)
+);
+
+CREATE TABLE IF NOT EXISTS t100_fetch_evidence (
+  id TEXT PRIMARY KEY,
+  ca TEXT NOT NULL,
+  chain TEXT NOT NULL,
+  received_at INTEGER NOT NULL,
+  status TEXT NOT NULL CHECK (status IN ('review', 'baseline', 'eligible')),
+  payload_json TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_t100_evidence_target ON t100_fetch_evidence(ca, chain, received_at DESC);
+CREATE INDEX IF NOT EXISTS idx_t100_evidence_retention ON t100_fetch_evidence(received_at);
+CREATE TABLE IF NOT EXISTS t100_alert_gate (
+  ca TEXT NOT NULL,
+  chain TEXT NOT NULL,
+  status TEXT NOT NULL CHECK (status IN ('review', 'baseline', 'eligible')),
+  PRIMARY KEY (ca, chain)
 );
 
 -- Runtime-adjustable settings (key/value strings). Currently holds the Nansen
@@ -462,6 +503,21 @@ CREATE TABLE IF NOT EXISTS fomo_position_snapshots (
   checked_at INTEGER NOT NULL
 );
 
+-- Durable retry state for bounded FOMO position-detail verification.
+CREATE TABLE IF NOT EXISTS fomo_position_detail_state (
+  fomo_user_id TEXT NOT NULL REFERENCES fomo_users(id) ON DELETE CASCADE,
+  ca TEXT NOT NULL,
+  chain TEXT NOT NULL,
+  last_attempt_at INTEGER NOT NULL,
+  next_eligible_at INTEGER NOT NULL,
+  consecutive_failures INTEGER NOT NULL DEFAULT 0,
+  last_outcome TEXT NOT NULL,
+  PRIMARY KEY (fomo_user_id, ca, chain)
+);
+CREATE INDEX IF NOT EXISTS idx_fomo_position_detail_due
+  ON fomo_position_detail_state(next_eligible_at, last_attempt_at);
+
+
 -- Zero-holding tracking: records when a wallet (instance A) or FOMO user (instance B)
 -- first hit 0% holding of a CA. After 24h at zero holding, the member is removed from Tracked by / FOMO by.
 CREATE TABLE IF NOT EXISTS zero_holdings (
@@ -491,6 +547,29 @@ export function open(path: string, sharedMarketPath = ''): void {
   instance.exec(SCHEMA);
   const followSyncCols = (instance.pragma('table_info(fomo_follow_sync)') as { name: string }[]).map((c) => c.name);
   if (!followSyncCols.includes('last_complete')) instance.exec('ALTER TABLE fomo_follow_sync ADD COLUMN last_complete INTEGER NOT NULL DEFAULT 0');
+  const descCols = (instance.pragma('table_info(token_descriptions)') as { name: string }[]).map((c) => c.name);
+  if (!descCols.includes('updated_at')) instance.exec('ALTER TABLE token_descriptions ADD COLUMN updated_at INTEGER NOT NULL DEFAULT 0');
+  instance.exec(`
+    CREATE TABLE IF NOT EXISTS token_description_history (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      chain TEXT NOT NULL CHECK(chain IN ('sol', 'base', 'bsc', 'robinhood', 'eth')),
+      ca TEXT NOT NULL CHECK(length(ca) BETWEEN 1 AND 128),
+      summary TEXT NOT NULL,
+      details TEXT NOT NULL,
+      author TEXT NOT NULL DEFAULT '',
+      created_at INTEGER NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_token_description_history_lookup ON token_description_history(chain, ca, created_at DESC);
+  `);
+  const historyCount = (instance.prepare('SELECT count(*) as count FROM token_description_history').get() as { count: number }).count;
+  if (historyCount === 0) {
+    const now = Date.now();
+    instance.prepare(`
+      INSERT INTO token_description_history (chain, ca, summary, details, author, created_at)
+      SELECT chain, ca, summary, details, 'initial', CASE WHEN updated_at > 0 THEN updated_at ELSE ? END
+      FROM token_descriptions
+    `).run(now);
+  }
   const metricPollCols = (instance.pragma('table_info(metric_poll_cache)') as { name: string }[]).map((c) => c.name);
   if (!metricPollCols.includes('retry_class')) instance.exec('ALTER TABLE metric_poll_cache ADD COLUMN retry_class TEXT');
   instance.exec(`
@@ -567,7 +646,7 @@ export function open(path: string, sharedMarketPath = ''): void {
           id INTEGER PRIMARY KEY AUTOINCREMENT,
           ca TEXT NOT NULL,
           chain TEXT NOT NULL,
-          metric TEXT NOT NULL CHECK(metric IN ('fresh', 't100', 'trackerBuy')),
+          metric TEXT NOT NULL CHECK(metric IN ('fresh', 't100', 'trackerBuy', 'trackerSell')),
           value REAL NOT NULL,
           response_at INTEGER NOT NULL,
           snapshot_json TEXT NOT NULL
@@ -588,6 +667,49 @@ export function open(path: string, sharedMarketPath = ''): void {
       }
     });
     migrateAlertMetric();
+  }
+  // Migration: add 'trackerSell' to the CHECK constraint (DBs that already have 'trackerBuy').
+  const alertTableAfter = instance.prepare(
+    "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'alert_metric_observations'",
+  ).get() as { sql: string } | undefined;
+  if (alertTableAfter !== undefined && !alertTableAfter.sql.includes("'trackerSell'")) {
+    const migrateTrackerSell = instance.transaction(() => {
+      const oldSequence = instance!.prepare(
+        "SELECT seq FROM sqlite_sequence WHERE name = 'alert_metric_observations'",
+      ).get() as { seq: number } | undefined;
+      const oldMaxId = instance!.prepare(
+        'SELECT COALESCE(MAX(id), 0) AS id FROM alert_metric_observations',
+      ).get() as { id: number };
+      const highWatermark = Math.max(oldSequence?.seq ?? 0, oldMaxId.id);
+      instance!.exec(`
+        DROP INDEX IF EXISTS idx_alert_metric_observations_feed;
+        ALTER TABLE alert_metric_observations RENAME TO alert_metric_observations_old;
+        CREATE TABLE alert_metric_observations (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          ca TEXT NOT NULL,
+          chain TEXT NOT NULL,
+          metric TEXT NOT NULL CHECK(metric IN ('fresh', 't100', 'trackerBuy', 'trackerSell')),
+          value REAL NOT NULL,
+          response_at INTEGER NOT NULL,
+          snapshot_json TEXT NOT NULL,
+          origin TEXT NOT NULL DEFAULT 'market'
+        );
+        INSERT INTO alert_metric_observations SELECT * FROM alert_metric_observations_old;
+        DROP TABLE alert_metric_observations_old;
+        CREATE INDEX idx_alert_metric_observations_feed ON alert_metric_observations(id);
+      `);
+      const newSequence = instance!.prepare(
+        "SELECT seq FROM sqlite_sequence WHERE name = 'alert_metric_observations'",
+      ).get() as { seq: number } | undefined;
+      if (highWatermark > (newSequence?.seq ?? 0)) {
+        if (newSequence === undefined) {
+          instance!.prepare('INSERT INTO sqlite_sequence (name, seq) VALUES (?, ?)').run('alert_metric_observations', highWatermark);
+        } else {
+          instance!.prepare('UPDATE sqlite_sequence SET seq = ? WHERE name = ?').run(highWatermark, 'alert_metric_observations');
+        }
+      }
+    });
+    migrateTrackerSell();
   }
   const alertCols = (instance.pragma('table_info(alert_metric_observations)') as { name: string }[]).map((c) => c.name);
   if (!alertCols.includes('origin')) {
@@ -618,6 +740,10 @@ export function open(path: string, sharedMarketPath = ''): void {
   if (!cols.includes('deployed_at')) instance.exec('ALTER TABLE token_state ADD COLUMN deployed_at INTEGER');
   if (!cols.includes('anchor_at')) instance.exec('ALTER TABLE token_state ADD COLUMN anchor_at INTEGER');
   if (!cols.includes('vol_24h_prev_at')) instance.exec('ALTER TABLE token_state ADD COLUMN vol_24h_prev_at INTEGER');
+  if (!cols.includes('price_updated_at')) {
+    instance.exec('ALTER TABLE token_state ADD COLUMN price_updated_at INTEGER');
+    instance.exec('UPDATE token_state SET price_updated_at = fetched_at WHERE price > 0 AND price_updated_at IS NULL');
+  }
   // symbol is the ticker string — TEXT affinity.
   if (!cols.includes('symbol')) instance.exec('ALTER TABLE token_state ADD COLUMN symbol TEXT');
   // icon_url is the validated DexScreener logo URL — TEXT affinity too.
@@ -672,6 +798,8 @@ export function open(path: string, sharedMarketPath = ''): void {
   if (!tradeCols.includes('source')) {
     instance.exec("ALTER TABLE wallet_trades ADD COLUMN source TEXT NOT NULL DEFAULT 'nansen'");
   }
+  if (!tradeCols.includes('valuation_source')) instance.exec('ALTER TABLE wallet_trades ADD COLUMN valuation_source TEXT');
+  if (!tradeCols.includes('price_at')) instance.exec('ALTER TABLE wallet_trades ADD COLUMN price_at INTEGER');
   // fomo_trades.trade_usd — the USD actually traded. Absent on ~72% of alerts (the
   // feed resolves it on-chain), so it is nullable and Buy-$ falls back (user 2026-10-01).
   const fomoTradeCols = (instance.pragma('table_info(fomo_trades)') as { name: string }[]).map((c) => c.name);
@@ -708,6 +836,13 @@ export function open(path: string, sharedMarketPath = ''): void {
   if ((instance.pragma('user_version', { simple: true }) as number) < 1) {
     instance.exec("UPDATE wallets SET clan = '' WHERE lower(trim(clan)) = 'a'");
     instance.pragma('user_version = 1');
+  }
+  if ((instance.pragma('user_version', { simple: true }) as number) < 2) {
+    const db = instance;
+    db.transaction(() => {
+      restoreT100HistoryDates(db);
+      db.pragma('user_version = 2');
+    }).immediate();
   }
   // T3 (evm-base-bsc): chain-aware wallet keys — SQLite can't drop UNIQUE/PK via
   // ALTER, so rebuild the 3 tables (copy with chain='sol') in ONE transaction
@@ -760,14 +895,16 @@ export function open(path: string, sharedMarketPath = ''): void {
             side TEXT CHECK(side IN ('buy','sell')),
             amount_usd REAL,
             price REAL,
+            valuation_source TEXT,
+            price_at INTEGER,
             tx TEXT,
             source TEXT NOT NULL DEFAULT 'nansen',
             chain TEXT NOT NULL DEFAULT 'sol',
             UNIQUE(wallet_id, ca, chain, tx, side),
             FOREIGN KEY (wallet_id) REFERENCES wallets(id) ON DELETE CASCADE
           );
-          INSERT INTO wallet_trades_new (id, wallet_id, ca, ts, side, amount_usd, price, tx, source, chain)
-            SELECT id, wallet_id, ca, ts, side, amount_usd, price, tx, source, 'sol' FROM wallet_trades;
+          INSERT INTO wallet_trades_new (id, wallet_id, ca, ts, side, amount_usd, price, valuation_source, price_at, tx, source, chain)
+            SELECT id, wallet_id, ca, ts, side, amount_usd, price, valuation_source, price_at, tx, source, 'sol' FROM wallet_trades;
           DROP TABLE wallet_trades;
           ALTER TABLE wallet_trades_new RENAME TO wallet_trades;
 
@@ -796,6 +933,7 @@ export function open(path: string, sharedMarketPath = ''): void {
     CREATE INDEX IF NOT EXISTS idx_trades_source_ts ON wallet_trades(source, ts);
     CREATE INDEX IF NOT EXISTS idx_trades_wallet_ca_side_src ON wallet_trades(wallet_id, ca, side, source);
     CREATE INDEX IF NOT EXISTS idx_trades_wallet_chain_ca_src_ts ON wallet_trades(wallet_id, chain, ca, source, ts);
+    CREATE INDEX IF NOT EXISTS idx_trades_watch_ca_chain_ts ON wallet_trades(ca, chain, ts) WHERE source = 'watch';
   `);
   // One-time LF re-resolve (user 2026-09-11): the LF rule became "the exchange
   // chart's LEFTMOST point", so every stored genesis_bal is stale — and stale is
@@ -1156,6 +1294,33 @@ export function listTrackedCas(includeInactive = false): TrackedCaRow[] {
   }
   return getDb().prepare("SELECT * FROM tracked_cas WHERE status != 'inactive' ORDER BY added_at DESC").all() as TrackedCaRow[];
 }
+export interface CaSearchRow {
+  id: string;
+  address: string;
+  chain: Chain;
+  symbol: string | null;
+  status: string;
+}
+
+/** Search the full tracked inventory (including inactive rows) without assembling signal histories. */
+export function searchTrackedCas(query: string, limit = 50): CaSearchRow[] {
+  const needle = query.trim().replace(/^\$/, '').toLocaleLowerCase();
+  if (needle === '') return [];
+  const pattern = `%${needle.replace(/[\\%_]/g, '\\$&')}%`;
+  return getDb().prepare(
+    `SELECT c.id, c.address, c.chain, s.symbol, c.status
+       FROM tracked_cas c
+       LEFT JOIN token_state s ON s.ca = c.address AND s.chain = c.chain
+      WHERE lower(c.address) LIKE ? ESCAPE '\\'
+         OR lower(COALESCE(s.symbol, '')) LIKE ? ESCAPE '\\'
+      ORDER BY CASE WHEN lower(COALESCE(s.symbol, '')) = ? THEN 0
+                    WHEN lower(c.address) = ? THEN 0 ELSE 1 END,
+               CASE WHEN lower(COALESCE(s.symbol, '')) LIKE ? ESCAPE '\\' THEN 0 ELSE 1 END,
+               c.added_at DESC
+      LIMIT ?`,
+  ).all(pattern, pattern, needle, needle, pattern, limit) as CaSearchRow[];
+}
+
 
 /** Only dashboard CAs admitted on or after the persisted deployment boundary. */
 export function listTrackedCasSinceSystemDeploy(includeInactive = false): TrackedCaRow[] {
@@ -1316,6 +1481,9 @@ export function insertTrackedCa(input: TrackedCaInput): TrackedCaRow {
   if (isPassTier(address, input.chain)) {
     throw new Error(`cannot track CA ${address} on ${input.chain}: tier is Pass`);
   }
+  if (!isTrackedCaPriceAllowed(address, input.chain)) {
+    throw new Error(`cannot track CA ${address} on ${input.chain}: price exceeds $5`);
+  }
   const existing = findTrackedCa(address, input.chain, true);
   if (existing) {
     if (existing.status === 'inactive') {
@@ -1338,6 +1506,28 @@ export function insertTrackedCa(input: TrackedCaInput): TrackedCaRow {
     .run(row.id, row.address, row.chain, row.note, row.added_at, row.status, row.entry_usd);
   return row;
 }
+
+export const MAX_TRACKED_CA_PRICE_USD = 5;
+
+/** Trusted persisted token price gate shared by manual and automated admission. */
+export function isTrackedCaPriceAllowed(address: string, chain: Chain): boolean {
+  const price = getDb().prepare('SELECT price FROM token_state WHERE ca = ? AND chain = ?')
+    .get(canonicalCa(address, chain), chain) as { price: number | null } | undefined;
+  return price?.price == null || !Number.isFinite(price.price) || price.price <= MAX_TRACKED_CA_PRICE_USD;
+}
+
+/** Remove only tracked rows; trade and other audit history remain untouched. */
+export function pruneOverpricedTrackedCas(): number {
+  return getDb().prepare(
+    `DELETE FROM tracked_cas
+      WHERE EXISTS (
+        SELECT 1 FROM token_state s
+         WHERE s.ca = tracked_cas.address AND s.chain = tracked_cas.chain
+           AND s.price > ?
+      )`,
+  ).run(MAX_TRACKED_CA_PRICE_USD).changes;
+}
+
 
 /**
  * Fills entry_usd for a CA whose entry value was unknown at insert time (NULL),
@@ -1370,6 +1560,7 @@ export function reactivateTrackedCa(
 ): TrackedCaRow | undefined {
   const db = getDb();
   const canon = canonicalCa(address, chain);
+  if (!isTrackedCaPriceAllowed(canon, chain)) return findTrackedCa(canon, chain, true);
   const now = new Date().toISOString();
   db.prepare(`
     UPDATE tracked_cas
@@ -1762,6 +1953,19 @@ export function getTokenState(ca: string, chain: Chain): TokenStateRow | undefin
     .get(canonicalCa(ca, chain), chain) as TokenStateRow | undefined;
 }
 
+/** Point identity backed by data the public token subresources can serve. */
+export function hasPublicTokenData(ca: string, chain: Chain): boolean {
+  return getDb().prepare(`
+    SELECT 1 FROM token_state WHERE ca = @ca AND chain = @chain
+    UNION ALL SELECT 1 FROM holder_snapshots WHERE ca = @ca AND chain = @chain
+    UNION ALL SELECT 1 FROM nansen_series WHERE ca = @ca AND chain = @chain
+    UNION ALL SELECT 1 FROM token_descriptions WHERE ca = @ca AND chain = @chain
+    UNION ALL SELECT 1 FROM wallet_trades WHERE ca = @ca AND chain = @chain AND source = 'watch'
+    UNION ALL SELECT 1 FROM fomo_trades WHERE ca = @ca AND chain = @chain
+    LIMIT 1
+  `).get({ ca: canonicalCa(ca, chain), chain }) !== undefined;
+}
+
 /**
  * Batched getTokenState for the /api/signals pass (N+1 fix): ONE full-table read
  * keyed `${chain}:${ca}` — the key shape the assembleSignals loop and tierByCa use.
@@ -1846,6 +2050,7 @@ export function saveMetricPollResponse(
   responseAt: number,
   nextAllowedAt: number,
   response: unknown,
+  gmgnFreshPct?: number,
 ): void {
   const db = getDb();
   db.transaction(() => {
@@ -1861,17 +2066,10 @@ export function saveMetricPollResponse(
          response_json = excluded.response_json,
          retry_class = NULL`,
     ).run(canonicalCa(ca, chain), chain, kind, responseAt, responseAt, nextAllowedAt, JSON.stringify(response));
-    const fresh = kind === 'gini' ? freshValue(response) : undefined;
-    if (fresh !== undefined) appendAlertMetricObservation(db, ca, chain, 'fresh', fresh, responseAt);
+    if (gmgnFreshPct !== undefined) {
+      appendAlertMetricObservation(db, ca, chain, 'fresh', gmgnFreshPct, responseAt, undefined, undefined, 'gmgn');
+    }
   })();
-}
-
-function freshValue(response: unknown): number | undefined {
-  if (typeof response !== 'object' || response === null || Array.isArray(response)) return undefined;
-  const value = Reflect.get(response, 'nansenFreshPct');
-  return typeof value === 'number' && Number.isFinite(value) && value >= 0 && value <= 100
-    ? value
-    : undefined;
 }
 
 function earliestT100Multiple(raw: string | null): number | null {
@@ -1897,6 +2095,7 @@ export function appendAlertMetricObservation(
   responseAt: number,
   trackerBuyer?: { name: string; address?: string },
   forcedOrigin?: AlertOrigin,
+  freshSource?: AlertMetricSnapshot['freshSource'],
 ): void {
   const canonical = canonicalCa(ca, chain);
   const state = db.prepare(`
@@ -1967,6 +2166,7 @@ export function appendAlertMetricObservation(
     marketCap: state?.market_cap ?? null,
     marketCapAt,
     freshPct: metric === 'fresh' ? value : state?.nansen_fresh_pct ?? null,
+    ...(freshSource === undefined ? {} : { freshSource }),
     t100Multiple: metric === 't100' ? value : state?.t100_multiple ?? null,
     ...(holderCount === null ? {} : { holders: holderCount }),
     ...(firstT100 === null ? {} : { t100First: firstT100 }),
@@ -1976,7 +2176,7 @@ export function appendAlertMetricObservation(
       : state.supply != null && state.supply > 0
         ? (holdings.amount / state.supply) * 100
         : 0,
-    ...(metric === 'trackerBuy' && trackerBuyer
+    ...(((metric === 'trackerBuy' || metric === 'trackerSell') && trackerBuyer)
       ? {
         trackerBuyer: {
           name: trackerBuyer.name.slice(0, 128),
@@ -1985,7 +2185,11 @@ export function appendAlertMetricObservation(
       }
       : {}),
   };
-  const origin: AlertOrigin = forcedOrigin ?? (metric === 'trackerBuy' ? (trackerBuyer?.address || chain === 'sol' || !trackerBuyer ? 'wallet' : 'fomo') : 'market');
+  const origin: AlertOrigin = forcedOrigin ?? (
+    (metric === 'trackerBuy' || metric === 'trackerSell')
+      ? (trackerBuyer?.address || !trackerBuyer ? 'wallet' : 'fomo')
+      : 'market'
+  );
   db.prepare(`
     INSERT INTO alert_metric_observations (ca, chain, metric, value, response_at, snapshot_json, origin)
     VALUES (?, ?, ?, ?, ?, ?, ?)
@@ -2047,7 +2251,8 @@ export function importSharedAlertMetricObservations(limit = 500): number {
       'SELECT imported_id FROM shared_alert_metric_import_state WHERE singleton = 1',
     ).get() as { imported_id: number };
     const rows = db.prepare(`
-      SELECT id, ca, chain, metric, value, response_at
+      SELECT id, ca, chain, metric, value, response_at,
+             json_extract(snapshot_json, '$.freshSource') AS fresh_source
       FROM market_data.alert_metric_observations
       WHERE id > ? ORDER BY id LIMIT ?
     `).all(cursor.imported_id, limit) as {
@@ -2057,6 +2262,7 @@ export function importSharedAlertMetricObservations(limit = 500): number {
       metric: string;
       value: number;
       response_at: number;
+      fresh_source: unknown;
     }[];
     const last = rows.at(-1);
     if (last === undefined) return 0;
@@ -2066,6 +2272,7 @@ export function importSharedAlertMetricObservations(limit = 500): number {
           !CHAINS.includes(row.chain as Chain) || !Number.isFinite(row.value)) continue;
       appendAlertMetricObservation(
         db, row.ca, row.chain as Chain, row.metric, row.value, row.response_at,
+        undefined, undefined, row.metric === 'fresh' && row.fresh_source === 'gmgn' ? 'gmgn' : undefined,
       );
       imported++;
     }
@@ -2153,13 +2360,23 @@ export function deferMetricPoll(ca: string, chain: Chain, kind: string, nextAllo
 }
 
 /** One read for the signal DTO and fair poll ordering. */
-export function listMetricPollCache(kind?: string): MetricPollCacheRow[] {
-  if (kind === undefined) {
-    return getDb().prepare('SELECT * FROM metric_poll_cache').all() as MetricPollCacheRow[];
+export function listMetricPollCache(kind?: string, chain?: string, ca?: string): MetricPollCacheRow[] {
+  const predicates: string[] = [];
+  const params: string[] = [];
+  if (kind !== undefined) {
+    predicates.push('kind = ?');
+    params.push(kind);
   }
-  return getDb()
-    .prepare('SELECT * FROM metric_poll_cache WHERE kind = ?')
-    .all(kind) as MetricPollCacheRow[];
+  if (chain !== undefined) {
+    predicates.push('chain = ?');
+    params.push(chain);
+  }
+  if (ca !== undefined) {
+    predicates.push('ca = ?');
+    params.push(ca);
+  }
+  const where = predicates.length > 0 ? ` WHERE ${predicates.join(' AND ')}` : '';
+  return getDb().prepare(`SELECT * FROM metric_poll_cache${where}`).all(...params) as MetricPollCacheRow[];
 }
 
 /** Newest fetched_at across token_state — health endpoint freshness signal. */
@@ -2711,7 +2928,7 @@ export function updateFomoTradeUsd(fomoUserId: string, eventId: string, amount: 
     `).get(fomoUserId, eventId) as { ca: string; chain: Chain; ts: number; handle: string };
     appendAlertMetricObservation(db, trade.ca, trade.chain, 'trackerBuy', amount, trade.ts, {
       name: trade.handle,
-    });
+    }, 'fomo');
     return true;
   })();
 }
@@ -2897,9 +3114,18 @@ export function listFomoBalanceRefillUsers(now: number, limit = 4): FomoUserRow[
       SELECT DISTINCT u.*
         FROM fomo_users u
         JOIN (
-          SELECT fomo_user_id, ca, chain FROM fomo_trades WHERE type = 'buy'
+          SELECT b.fomo_user_id, b.ca, b.chain FROM fomo_trades b
+           WHERE b.type = 'buy'
+             AND NOT EXISTS (
+               SELECT 1 FROM fomo_positions closed
+                WHERE closed.fomo_user_id = b.fomo_user_id AND closed.ca = b.ca AND closed.chain = b.chain
+                  AND closed.status = 'closed' AND COALESCE(closed.amount, 0) <= 0
+                  AND COALESCE(closed.verified_at, closed.fetched_at) >= b.ts
+             )
           UNION
-          SELECT fomo_user_id, ca, chain FROM fomo_positions WHERE cost_basis_usd > 0 OR amount > 0
+          SELECT fomo_user_id, ca, chain FROM fomo_positions
+           WHERE (cost_basis_usd > 0 OR amount > 0)
+             AND NOT (status = 'closed' AND COALESCE(amount, 0) <= 0)
         ) m ON m.fomo_user_id = u.id
         JOIN tracked_cas tc ON tc.address = m.ca AND tc.chain = m.chain AND tc.status != 'inactive'
         LEFT JOIN fomo_positions p ON p.fomo_user_id = u.id AND p.ca = m.ca AND p.chain = m.chain
@@ -2936,9 +3162,18 @@ export function listFomoPositionTargets(fomoUserId: string, now = Date.now()): F
   return getDb().prepare(
     `SELECT DISTINCT targets.ca, targets.chain
        FROM (
-         SELECT ca, chain FROM fomo_trades WHERE fomo_user_id = ? AND type = 'buy'
+         SELECT b.ca, b.chain FROM fomo_trades b
+          WHERE b.fomo_user_id = ? AND b.type = 'buy'
+            AND NOT EXISTS (
+              SELECT 1 FROM fomo_positions closed
+               WHERE closed.fomo_user_id = b.fomo_user_id AND closed.ca = b.ca AND closed.chain = b.chain
+                 AND closed.status = 'closed' AND COALESCE(closed.amount, 0) <= 0
+                 AND COALESCE(closed.verified_at, closed.fetched_at) >= b.ts
+            )
          UNION
-         SELECT ca, chain FROM fomo_positions WHERE fomo_user_id = ? AND (cost_basis_usd > 0 OR amount > 0)
+         SELECT ca, chain FROM fomo_positions
+          WHERE fomo_user_id = ? AND (cost_basis_usd > 0 OR amount > 0)
+            AND NOT (status = 'closed' AND COALESCE(amount, 0) <= 0)
        ) targets
       WHERE NOT EXISTS (
         SELECT 1 FROM zero_holdings zh
@@ -3012,6 +3247,7 @@ export function syncFomoApiBalancesSnapshot(
   positions: readonly FomoPositionInput[],
   checkedAt: number,
   complete: boolean,
+  supportedChains: ReadonlySet<Chain>,
 ): void {
   const db = getDb();
   db.transaction(() => {
@@ -3022,11 +3258,21 @@ export function syncFomoApiBalancesSnapshot(
       ON CONFLICT(fomo_user_id, ca, chain) DO UPDATE SET
         amount = excluded.amount, pct = excluded.pct, captured_at = excluded.captured_at
     `);
+    const observed = new Set<string>();
     for (const position of positions) {
-      if (position.amount === null) continue;
       const ca = canonicalCa(position.ca, position.chain);
-      if (!tracked.has(`${position.chain}:${ca}`)) continue;
+      const key = `${position.chain}:${ca}`;
+      observed.add(key);
+      if (position.amount === null || !tracked.has(key)) continue;
       upsert.run(fomoUserId, ca, position.chain, position.amount, checkedAt);
+    }
+    // Missing positions use the caller's explicit zero-balance policy. Keep
+    // them in the API snapshot table without recording a verified-close marker.
+    for (const target of listFomoPositionTargets(fomoUserId, checkedAt)) {
+      const ca = canonicalCa(target.ca, target.chain);
+      const key = `${target.chain}:${ca}`;
+      if (!supportedChains.has(target.chain) || !tracked.has(key) || observed.has(key)) continue;
+      upsert.run(fomoUserId, ca, target.chain, 0, checkedAt);
     }
     upsertFomoApiBalanceSnapshot({
       fomo_user_id: fomoUserId,
@@ -3039,6 +3285,7 @@ export function syncFomoApiBalancesSnapshot(
   })();
 }
 
+ 
 export interface FomoPositionSnapshot {
   fomo_user_id: string;
   checked_at: number;

@@ -1,5 +1,5 @@
 // User 2026-09-23: a CA keeps being queried for setup (fresh% / T100 / LF /
-// series) until it is FULLY populated — only then does it enter the 3h cadence —
+// series) until fully populated; afterward Fresh uses 3h and T100 uses 24h.
 // and a CA that keeps coming back EMPTY (brand-new token, no data yet) backs off
 // instead of being hammered on every pass.
 // Env BEFORE the src imports (node:test = one process per file). POLL_SETUP_MS
@@ -103,7 +103,7 @@ function countingProvider(now: number, metricCalls: Map<string, number>): Market
   };
 }
 
-test('setup retry: missing setup is re-queried every pass; a COMPLETE CA sits on the 3h cache', async () => {
+test('setup retry: missing setup is re-queried every pass; a complete CA honors the 24h T100 cache', async () => {
   open(':memory:');
   loadSetupCache(join(mkdtempSync(join(tmpdir(), 'setup-retry-')), 'nansen-cache.json'));
   const now = Date.now();
@@ -138,16 +138,16 @@ test('setup retry: missing setup is re-queried every pass; a COMPLETE CA sits on
   });
 
   await setupSweep(provider);
-  assert.equal(metricCalls.get(DONE) ?? 0, 0, 'COMPLETE + fresh cache: must NOT be re-queried (3h cadence)');
+  assert.equal(metricCalls.get(DONE) ?? 0, 0, 'complete + fresh cache: must NOT be re-queried');
   assert.equal(metricCalls.get(TODO), 1, 'INCOMPLETE setup: must be re-queried');
   assert.ok(getSetupCacheEntry(TODO, CHAIN), 'the retry must actually fetch + cache the missing setup');
   assert.ok(getTokenState(TODO, CHAIN)?.t100_multiple != null, 'and write T100 into the row');
 
   await setupSweep(provider);
-  assert.equal(metricCalls.get(TODO), 1, 'now complete → on the 3h cadence, no further retry');
+  assert.equal(metricCalls.get(TODO), 1, 'now complete → T100 waits for its 24h cadence');
 });
 
-test('setup TTL authoritative: a FRESH cache entry with an INCOMPLETE row is NOT re-asked', async () => {
+test('fresh cached setup repairs an incomplete row without upstream requests', async () => {
   open(':memory:');
   loadSetupCache(join(mkdtempSync(join(tmpdir(), 'setup-fresh-incomplete-')), 'nansen-cache.json'));
   const now = Date.now();
@@ -174,13 +174,15 @@ test('setup TTL authoritative: a FRESH cache entry with an INCOMPLETE row is NOT
     series_at: now,
   });
 
-  // Precondition: the row really IS incomplete (no T100/LF) — otherwise the
-  // old re-ask-every-pass rule would not have queried it either.
+  // Precondition: the row really IS incomplete before its fresh cache is replayed.
+
   assert.equal(getTokenState(FRESH_INCOMPLETE, CHAIN)?.t100_multiple, null);
   assert.equal(getTokenState(FRESH_INCOMPLETE, CHAIN)?.genesis_bal, null);
 
   await setupSweep(provider);
-  assert.equal(metricCalls.get(FRESH_INCOMPLETE) ?? 0, 0, 'a FRESH cache entry means no setup — even when the row is still incomplete');
+  assert.equal(metricCalls.get(FRESH_INCOMPLETE) ?? 0, 0, 'Fresh remains within its cache TTL');
+  assert.equal(getTokenState(FRESH_INCOMPLETE, CHAIN)?.t100_multiple, 1.5, 'cached T100 repairs the row without another provider request');
+  assert.equal(getTokenState(FRESH_INCOMPLETE, CHAIN)?.genesis_bal, 120, 'cached LF repairs the row without another provider request');
 });
 
 test('setup spam guard: a CA whose setup keeps coming back EMPTY backs off after one attempt', async () => {
@@ -203,6 +205,92 @@ test('setup spam guard: a CA whose setup keeps coming back EMPTY backs off after
 
   await setupSweep(provider);
   assert.equal(metricCalls.get(EMPTY), 1, 'empty CA must NOT be hammered on the next pass (backoff)');
+});
+
+test('a one-point chart does not complete T100 freshness and retries for a drawdown', async () => {
+  open(':memory:');
+  loadSetupCache(join(mkdtempSync(join(tmpdir(), 'setup-retry-partial-t100-')), 'nansen-cache.json'));
+  const realNow = Date.now;
+  let now = realNow();
+  Date.now = () => now;
+  try {
+    await installFakeDoor();
+    const ca = 'CA-RETRY-PARTIAL-T100';
+    let seriesCalls = 0;
+    const flows: TokenFlowsClient = {
+      tokenFlows: async (request) => {
+        if (request.label === 'exchange') return flowRows([[2, 120], [1, 130]], now);
+        seriesCalls++;
+        return seriesCalls === 1
+          ? flowRows([[2, 900]], now)
+          : flowRows([[2, 900], [1, 600], [0, 700]], now);
+      },
+    };
+    const provider = countingProvider(now, new Map());
+    setPollerDeps(provider, null, flows);
+    insertTrackedCa({ address: ca, chain: CHAIN, note: '' });
+    upsertTokenInfo(info(ca, now));
+
+    await setupSweep(provider);
+    assert.equal(seriesCalls, 1);
+    assert.equal(getTokenState(ca, CHAIN)?.t100_multiple, null);
+    assert.equal(getSetupCacheEntry(ca, CHAIN)?.series.length, 1, 'retain the partial chart points');
+    const retry = getSetupRetry(ca, CHAIN, 'series');
+    assert.equal(retry?.misses, 1);
+    assert.equal(retry?.nextAt, now + 60_000, 'partial data uses the bounded retry floor');
+    await setupSweep(provider);
+    assert.equal(seriesCalls, 1, 'the partial source is not hammered before the retry deadline');
+
+    now += 60_001;
+    await setupSweep(provider);
+    assert.equal(seriesCalls, 2, 'incomplete T100 is retried after the bounded setup backoff');
+    assert.ok(getTokenState(ca, CHAIN)?.t100_multiple != null, 'the later complete drawdown is stored');
+  } finally {
+    Date.now = realNow;
+  }
+});
+
+test('missing T100 retries stay isolated by chain for the same CA', async () => {
+  open(':memory:');
+  loadSetupCache(join(mkdtempSync(join(tmpdir(), 'setup-retry-chain-scope-')), 'nansen-cache.json'));
+  const now = Date.now();
+  const ca = 'CA-RETRY-CHAIN-SCOPE';
+  const flowRequests: string[] = [];
+  const flows: TokenFlowsClient = {
+    tokenFlows: async (request) => {
+      flowRequests.push(`${request.chain}:${request.label}`);
+      return request.label === 'exchange' ? [] : flowRows([[2, 900], [1, 600], [0, 700]], now);
+    },
+  };
+  const provider = countingProvider(now, new Map());
+  setPollerDeps(provider, null, flows);
+
+  for (const chain of ['sol', 'base'] as const) {
+    insertTrackedCa({ address: ca, chain, note: '' });
+    upsertTokenInfo({ ...info(ca, now), chain });
+    putSetupCacheEntry({
+      ca,
+      chain,
+      taken_at: now,
+      window: 'week',
+      series: [],
+      exchange: [],
+      t100_pct: chain === 'base' ? 40 : undefined,
+      t100_multiple: chain === 'base' ? 1.5 : undefined,
+      anchor_at: now,
+      genesis_bal: 120,
+      lf_rule: 'bucket-hour-v2',
+      info_at: now,
+      series_at: now,
+    });
+  }
+  updateTokenAnalytics(ca, 'base', { t100Pct: 40, t100Multiple: 1.5, genesisBal: 120, anchorAt: now });
+
+  await setupSweep(provider);
+
+  assert.deepEqual(flowRequests, ['sol:top_100_holders'], 'only the chain with missing T100 should request source history');
+  assert.equal(getTokenState(ca, 'base')?.t100_multiple, 1.5, 'the other chain remains unchanged');
+  assert.ok(getTokenState(ca, 'sol')?.t100_multiple != null, 'the missing chain receives T100');
 });
 test('Fresh retry uses the durable metric gate after consecutive failures', async () => {
   open(':memory:');

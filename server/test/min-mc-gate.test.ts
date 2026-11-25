@@ -18,12 +18,12 @@ function signalCas(): string[] {
 
 before(() => {
   open(':memory:');
-  // entry_usd=60 on every row clears the parallel minUsd gate, so only minMc can drop them.
-  insertTrackedCa({ address: CA_LOW, chain: 'sol', note: '', entryUsd: 60 });
-  insertTrackedCa({ address: CA_OK, chain: 'sol', note: '', entryUsd: 60 });
-  insertTrackedCa({ address: CA_EDGE, chain: 'sol', note: '', entryUsd: 60 });
-  insertTrackedCa({ address: CA_NONE, chain: 'sol', note: '', entryUsd: 60 });
-  insertTrackedCa({ address: CA_TINY, chain: 'sol', note: '', entryUsd: 60 });
+  // entry_usd=120 on rows clears the parallel minUsd gate; only minMc can drop them.
+  insertTrackedCa({ address: CA_LOW, chain: 'sol', note: '', entryUsd: 120 });
+  insertTrackedCa({ address: CA_OK, chain: 'sol', note: '', entryUsd: 120 });
+  insertTrackedCa({ address: CA_EDGE, chain: 'sol', note: '', entryUsd: 120 });
+  insertTrackedCa({ address: CA_NONE, chain: 'sol', note: '', entryUsd: 120 });
+  insertTrackedCa({ address: CA_TINY, chain: 'sol', note: '', entryUsd: 120 });
 
   updateTokenMetrics(CA_LOW, 'sol', { marketCap: 1_000_000 });
   updateTokenMetrics(CA_OK, 'sol', { marketCap: 10_000_000 });
@@ -132,7 +132,7 @@ test('MC band: armed but inverted minMc=15000 + maxMc=1000 is rejected', () => {
 
 test('allFactors debug lists EVERY tracked CA: the minUsd + MC display gates are skipped', () => {
   const CA_CHEAP = 'caCheap-below-minusd-006';
-  insertTrackedCa({ address: CA_CHEAP, chain: 'sol', note: '', entryUsd: 10 }); // below minUsd 50
+  insertTrackedCa({ address: CA_CHEAP, chain: 'sol', note: '', entryUsd: 10 }); // below minUsd 120
   updateTokenMetrics(CA_CHEAP, 'sol', { marketCap: 1_000_000 });
   updateThresholds({ maxMc: FLOOR }); // armed ceiling: CA_OK (10M) is above it
 

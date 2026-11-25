@@ -1,12 +1,15 @@
-import { getDb, getAlertMetricObservations, getFomoApiBalanceSnapshot, getFomoPositionSnapshot, getTokenState, listFomoHoldingsForUser, listFomoPositionsForUser, listFomoTradesForUser, listFomoUsers, listWallets } from './db.js';
+import { allTokenStates, getDb, getAlertMetricObservations, getFomoApiBalanceSnapshot, getFomoPositionSnapshot, getMetricPollCache, getTokenState, listFomoHoldingsForUser, listFomoPositionsForUser, listFomoTradesForUser, listFomoUsers, listWallets, type TokenStateRow } from './db.js';
 import { buildTokenDetail } from './detail.js';
 import { balanceSeries } from './crawl.js';
-import { assembleSignals, fomoUserStats, type TokenSignal } from './signals.js';
+import { assemblePublicSignals, fomoUserStats, type TokenSignal } from './signals.js';
+import { GMGN_FW_CACHE_KIND, isGmgnFwCurrent, readCachedGmgnFw } from './gmgn-fw.js';
+import { allTokenDescriptions, getTokenDescription, type TokenDescription } from './token-description.js';
 import type { AlertOrigin } from './alert-feed.js';
 import type { Chain } from './shared/chain.js';
 import type {
   PublicActivity, PublicAlert, PublicBalancePoint, PublicBalanceSeries, PublicFomoFreshness, PublicFomoHolding, PublicFomoPosition,
-  PublicFomoPositionsPage, PublicFomoToken, PublicFomoTrade, PublicFomoUser, PublicFomoUserStat, PublicSnapshot, PublicToken, PublicTokenDetail, PublicTrade,
+  PublicFomoPositionsPage, PublicFomoToken, PublicFomoTrade, PublicFomoUser, PublicFomoUserStat, PublicSnapshot, PublicToken,
+  HistoryPoint, PublicTokenDetail, PublicTrade,
   PublicWallet, T100HistoryPoint,
 } from './public-api-contract.js';
 
@@ -36,10 +39,16 @@ function t100Points(raw: string | undefined): T100HistoryPoint[] {
     if (typeof t !== 'number' || !Number.isSafeInteger(t) || typeof value !== 'number' || !Number.isFinite(value)) continue;
     const peakBalance = Reflect.get(item, 'peakBalance');
     const troughBalance = Reflect.get(item, 'troughBalance');
+    const peakAt = Reflect.get(item, 'peakAt');
+    const troughAt = Reflect.get(item, 'troughAt');
     out.push({
       t, value,
       ...(typeof peakBalance === 'number' && Number.isFinite(peakBalance) ? { peakBalance } : {}),
       ...(typeof troughBalance === 'number' && Number.isFinite(troughBalance) ? { troughBalance } : {}),
+      ...(typeof peakAt === 'number' && typeof troughAt === 'number'
+        && Number.isSafeInteger(peakAt) && Number.isSafeInteger(troughAt) && peakAt <= troughAt
+        ? { peakAt, troughAt }
+        : {}),
     });
   }
   return out;
@@ -49,35 +58,119 @@ function iconPath(chain: Chain, ca: string): string {
   return `/api/token-avatar/${chain}/${encodeURIComponent(ca)}`;
 }
 
-function toPublicToken(signal: TokenSignal): PublicToken {
-  const db = getDb();
-  const state = db.prepare('SELECT price, market_cap, holders, volume24h, vol_1h, buy_vol24h, sell_vol24h FROM token_state WHERE ca = ? AND chain = ?')
-    .get(signal.ca, signal.chain) as { price: number | null; market_cap: number | null; holders: number | null; volume24h: number | null; vol_1h: number | null; buy_vol24h: number | null; sell_vol24h: number | null } | undefined;
-  const history = db.prepare('SELECT market_cap_history_json, holders_history_json, fresh_history_json, t100_history_json FROM token_state WHERE ca = ? AND chain = ?')
-    .get(signal.ca, signal.chain) as { market_cap_history_json: string | null; holders_history_json: string | null; fresh_history_json: string | null; t100_history_json: string | null } | undefined;
+type PublicExportState = Pick<
+  TokenStateRow,
+  | 'price' | 'holders' | 'nansen_holders' | 'volume24h' | 'vol_1h' | 'supply'
+  | 'market_cap_history_json' | 'holders_history_json' | 't100_history_json'
+  | 'nansen_fresh_pct' | 'fresh_updated_at' | 'fresh_history_json'
+>;
+
+type PublicExportStates = ReadonlyMap<string, PublicExportState>;
+
+
+function stateKey(signal: Pick<TokenSignal, 'ca' | 'chain'>): string {
+  return `${signal.chain}:${signal.ca}`;
+}
+
+function latestFresh(
+  gmgn: TokenSignal['gmgnFw'],
+  nansenPct: number | null | undefined,
+  nansenAt: number | null | undefined,
+  now: number,
+): HistoryPoint | undefined {
+  const nansenValid = nansenPct != null && nansenPct >= 0 && nansenPct <= 100
+    && nansenAt != null && Number.isSafeInteger(nansenAt) && nansenAt > 0 && nansenAt <= now;
+  // Exact timestamp ties use the same precedence as the merged history.
+  if (gmgn && Number.isSafeInteger(gmgn.updatedAt) && gmgn.updatedAt > 0 && gmgn.updatedAt <= now
+    && (!nansenValid || gmgn.updatedAt >= nansenAt)) {
+    return { t: gmgn.updatedAt, value: gmgn.pct };
+  }
+  return nansenValid ? { t: nansenAt, value: nansenPct } : undefined;
+}
+
+function mergeFreshHistory(state: PublicExportState | undefined, signal: TokenSignal, latest: HistoryPoint | undefined, now: number): HistoryPoint[] {
+  const merged = new Map<number, HistoryPoint>();
+  for (const point of points(state?.fresh_history_json ?? undefined)) {
+    if (point.t <= now && point.value >= 0 && point.value <= 100) merged.set(point.t, point);
+  }
+  for (const point of signal.gmgnFw?.history ?? []) {
+    if (Number.isSafeInteger(point?.t) && point.t > 0 && point.t <= now
+      && Number.isFinite(point.value) && point.value >= 0 && point.value <= 100) merged.set(point.t, point);
+  }
+  if (latest) merged.set(latest.t, latest);
+  return [...merged.values()].sort((a, b) => a.t - b.t);
+}
+
+export function readPublicFresh(state: TokenStateRow, now: number): HistoryPoint | undefined {
+  const gmgn = readCachedGmgnFw(getMetricPollCache(state.ca, state.chain, GMGN_FW_CACHE_KIND), now);
+  let nansenAt = state.fresh_updated_at;
+  if (nansenAt == null && state.nansen_fresh_pct != null) {
+    const cached = getMetricPollCache(state.ca, state.chain, 'gini');
+    if (cached?.response_at != null && cached.response_json != null) {
+      try {
+        const payload = JSON.parse(cached.response_json) as { nansenFreshPct?: unknown } | null;
+        if (payload?.nansenFreshPct === state.nansen_fresh_pct) nansenAt = cached.response_at;
+      } catch {
+        // A corrupt legacy cache cannot establish a measurement time.
+      }
+    }
+  }
+  return latestFresh(gmgn, state.nansen_fresh_pct, nansenAt, now);
+}
+
+function signalFresh(signal: TokenSignal, state: PublicExportState | undefined, now: number): HistoryPoint | undefined {
+  const legacy = signal.publicLegacyNansenFresh;
+  return latestFresh(signal.gmgnFw, state?.nansen_fresh_pct,
+    state?.fresh_updated_at ?? (legacy?.value === state?.nansen_fresh_pct ? legacy?.t : undefined), now);
+}
+
+function freshFields(fw: HistoryPoint | undefined, now: number): Pick<PublicToken['metrics'], 'fresh' | 'rawFresh' | 'freshCurrent' | 'freshUpdatedAt'> {
+  const freshCurrent = fw !== undefined && isGmgnFwCurrent(fw.t, now);
+  return {
+    fresh: freshCurrent ? fw.value : null, rawFresh: fw?.value ?? null,
+    freshCurrent, freshUpdatedAt: fw?.t ?? null,
+  };
+}
+
+
+function toPublicToken(
+  signal: TokenSignal,
+  states: PublicExportStates,
+  now: number,
+  descriptions?: ReadonlyMap<string, TokenDescription>,
+): PublicToken {
+  const state = states.get(stateKey(signal));
   const freshness = signal.dataUpdatedAt;
+  const fw = signalFresh(signal, state, now);
+  const desc = descriptions ? descriptions.get(stateKey(signal)) : getTokenDescription(signal.ca, signal.chain);
   return {
     id: signal.id, ca: signal.ca, chain: signal.chain, symbol: signal.symbol ?? null, tier: signal.tier,
     iconUrl: signal.iconUrl ?? iconPath(signal.chain, signal.ca),
     xHandle: signal.xHandle ?? null,
+    description: desc ? {
+      summary: desc.summary,
+      details: desc.details,
+      ...(desc.updated_at ? { updated_at: desc.updated_at } : {}),
+    } : null,
     market: {
-      price: state?.price ?? null, marketCap: signal.marketCap ?? null, holders: signal.holders,
-      volume24h: signal.volume24h, volume1h: signal.volume1h ?? null,
+      price: state?.price ?? null, marketCap: signal.marketCap ?? null,
+      holders: state?.holders || state?.nansen_holders || null,
+      volume24h: state?.volume24h ?? null, volume1h: state?.vol_1h ?? null,
       buyVol24h: signal.buyVol24h ?? null, sellVol24h: signal.sellVol24h ?? null,
       dataUpdatedAt: {
         marketCap: freshness?.marketCap ?? null, volume24h: freshness?.volume24h ?? null,
-        holders: freshness?.holders ?? null, fresh: freshness?.fresh ?? null,
+        holders: freshness?.holders ?? null, fresh: fw?.t ?? null,
         symbol: freshness?.symbol ?? null, icon: freshness?.icon ?? null,
       },
     },
     metrics: {
       score: signal.nansen.score, pass: { ...signal.nansen.pass },
-      fresh: signal.nansen.fresh ?? null, rawFresh: signal.nansen.rawFresh ?? null,
-      freshCurrent: signal.nansen.freshCurrent, freshUpdatedAt: signal.nansen.freshUpdatedAt ?? null,
+      ...freshFields(fw, now),
       t100: signal.nansen.t100 ? { pct: signal.nansen.t100.pct, multiple: signal.nansen.t100.multiple ?? null } : null,
       lf: signal.nansen.lf ?? null,
-      trackedHolding: signal.trackedHolding,
+      trackedHolding: state?.supply != null && state.supply > 0 ? signal.trackedHolding : null,
       trackedInflow: signal.trackedInflow,
+      ...(signal.trackedInflowEstimated ? { trackedInflowEstimated: true } : {}),
       trackedActivityAt: signal.trackedActivityAt,
     },
     balanceRange: signal.balanceRange
@@ -88,45 +181,128 @@ function toPublicToken(signal: TokenSignal): PublicToken {
       }
       : null,
     history: {
-      marketCap: points(history?.market_cap_history_json ?? undefined), holders: points(history?.holders_history_json ?? undefined),
-      fresh: points(history?.fresh_history_json ?? undefined), t100: t100Points(history?.t100_history_json ?? undefined),
+      marketCap: points(state?.market_cap_history_json ?? undefined), holders: points(state?.holders_history_json ?? undefined),
+      fresh: mergeFreshHistory(state, signal, fw, now), t100: t100Points(state?.t100_history_json ?? undefined),
     },
   };
 }
 
 export function exportSnapshot(now = Date.now(), signals?: readonly TokenSignal[]): PublicSnapshot {
-  return { generatedAt: now, tokens: (signals ?? assembleSignals(now, true)).map(toPublicToken) };
+  const selected = signals ?? assemblePublicSignals(now);
+  const states = allTokenStates();
+  const eligible = completeSignals(selected, states, now);
+  const descriptions = allTokenDescriptions();
+  return { generatedAt: now, tokens: eligible.map((signal) => toPublicToken(signal, states, now, descriptions)) };
+}
+
+function completeSignals(
+  signals: readonly TokenSignal[],
+  states: ReadonlyMap<string, TokenStateRow>,
+  now: number,
+): TokenSignal[] {
+  return signals.filter((signal) => isCompleteSignal(signal, states.get(stateKey(signal)), now));
+}
+
+function isCompleteSignal(signal: TokenSignal, state: TokenStateRow | undefined, now: number): boolean {
+  if (!state?.symbol?.trim() || state.supply == null || state.price == null || state.price > 5
+    || state.t100_multiple == null || state.genesis_bal == null) return false;
+  const fw = signalFresh(signal, state, now);
+  return fw !== undefined && isGmgnFwCurrent(fw.t, now);
 }
 
 export function exportToken(chain: Chain, ca: string, now = Date.now(), signals?: readonly TokenSignal[]): PublicToken | undefined {
-  const found = (signals ?? assembleSignals(now, true)).find((item) => item.chain === chain && item.ca === ca);
-  return found ? toPublicToken(found) : undefined;
+  const selected = signals ?? assemblePublicSignals(now);
+  const found = selected.find((item) => item.chain === chain && item.ca === ca);
+  if (!found) return undefined;
+  const state = getTokenState(ca, chain);
+  if (!isCompleteSignal(found, state, now)) return undefined;
+  const description = getTokenDescription(ca, chain);
+  const descriptions = description ? new Map([[stateKey(found), description]]) : undefined;
+  return toPublicToken(found, new Map(state ? [[stateKey(found), state]] : []), now, descriptions);
 }
 
-function toPublicFomoToken(signal: TokenSignal): PublicFomoToken {
-  return { ...toPublicToken(signal), fomoUsers: signal.fomoUsers };
+/** Point projection for a selected CA; missing score inputs remain null in the DTO. */
+export function exportTrackedToken(chain: Chain, ca: string, now = Date.now(), signals?: readonly TokenSignal[]): PublicToken | undefined {
+  const selected = signals ?? assemblePublicSignals(now);
+  const found = selected.find((item) => item.chain === chain && item.ca === ca);
+  if (!found) return undefined;
+  const state = getTokenState(ca, chain);
+  if (state?.price != null && state.price > 5) return undefined;
+  const description = getTokenDescription(ca, chain);
+  const descriptions = description ? new Map([[stateKey(found), description]]) : undefined;
+  return toPublicToken(found, new Map(state ? [[stateKey(found), state]] : []), now, descriptions);
+}
+
+/** FOMO point projection for a selected CA; list exports remain complete-only. */
+export function exportTrackedFomoToken(chain: Chain, ca: string, now = Date.now(), signals?: readonly TokenSignal[]): PublicFomoToken | undefined {
+  const selected = signals ?? assemblePublicSignals(now);
+  const token = exportTrackedToken(chain, ca, now, selected);
+  const found = selected.find((item) => item.chain === chain && item.ca === ca);
+  return token && found ? { ...token, fomoUsers: found.fomoUsers } : undefined;
+}
+
+
+function toPublicFomoToken(
+  signal: TokenSignal,
+  states: PublicExportStates,
+  now: number,
+  descriptions?: ReadonlyMap<string, TokenDescription>,
+): PublicFomoToken {
+  return { ...toPublicToken(signal, states, now, descriptions), fomoUsers: signal.fomoUsers };
 }
 
 /** FOMO-instance token table: same token payload as `exportSnapshot`, plus
  *  each token's FOMO watch-list rows (the dashboard's main table). */
 export function exportFomoTokens(now = Date.now(), signals?: readonly TokenSignal[]): { generatedAt: number; tokens: PublicFomoToken[] } {
-  return { generatedAt: now, tokens: (signals ?? assembleSignals(now, true)).map(toPublicFomoToken) };
+  const selected = signals ?? assemblePublicSignals(now);
+  const states = allTokenStates();
+  const eligible = completeSignals(selected, states, now);
+  const descriptions = allTokenDescriptions();
+  return { generatedAt: now, tokens: eligible.map((signal) => toPublicFomoToken(signal, states, now, descriptions)) };
+}
+
+/** Build both complete list projections from one shared signal/state read. */
+export function exportTrackedTokenSnapshots(now = Date.now(), signals?: readonly TokenSignal[]): {
+  tokens: PublicToken[];
+  fomoTokens: PublicFomoToken[];
+} {
+  const selected = signals ?? assemblePublicSignals(now);
+  const states = allTokenStates();
+  const descriptions = allTokenDescriptions();
+  const complete = completeSignals(selected, states, now);
+  return {
+    tokens: complete.map((signal) => toPublicToken(signal, states, now, descriptions)),
+    fomoTokens: complete.map((signal) => toPublicFomoToken(signal, states, now, descriptions)),
+  };
 }
 
 export function exportFomoToken(chain: Chain, ca: string, now = Date.now(), signals?: readonly TokenSignal[]): PublicFomoToken | undefined {
-  const found = (signals ?? assembleSignals(now, true)).find((item) => item.chain === chain && item.ca === ca);
-  return found ? toPublicFomoToken(found) : undefined;
+  const selected = signals ?? assemblePublicSignals(now);
+  const found = selected.find((item) => item.chain === chain && item.ca === ca);
+  if (!found) return undefined;
+  const state = getTokenState(ca, chain);
+  if (!isCompleteSignal(found, state, now)) return undefined;
+  const description = getTokenDescription(ca, chain);
+  const descriptions = description ? new Map([[stateKey(found), description]]) : undefined;
+  return toPublicFomoToken(found, new Map(state ? [[stateKey(found), state]] : []), now, descriptions);
 }
 
-export function exportTokenDetail(chain: Chain, ca: string): PublicTokenDetail | undefined {
+export function exportTokenDetail(chain: Chain, ca: string, metrics: PublicToken['metrics']): PublicTokenDetail | undefined {
   const detail = buildTokenDetail(ca, chain);
   if (!detail) return undefined;
+  const { fresh, rawFresh, freshCurrent, freshUpdatedAt } = metrics;
+  const desc = getTokenDescription(ca, chain);
   return {
     ca: detail.ca, chain: detail.chain, price: detail.price, supply: detail.supply, holders: detail.holders,
-    freshSupplyPct: detail.freshSupplyPct ?? null,
+    fresh, rawFresh, freshCurrent, freshUpdatedAt,
     top100SupplyPct: detail.top100SupplyPct ?? null,
     medianHolderAmount: detail.medianHolderAmount ?? null,
     medianHolderUsd: detail.medianHolderUsd ?? null,
+    description: desc ? {
+      summary: desc.summary,
+      details: desc.details,
+      ...(desc.updated_at ? { updated_at: desc.updated_at } : {}),
+    } : null,
     top100: detail.top100.map((row) => ({
       address: row.address, percentOwnership: row.percentOwnership, balance: row.balance,
       balanceUsd: row.balanceUsd, addrType: row.addrType, isNew: row.isNew,
@@ -171,13 +347,20 @@ function parseTags(raw: string): string[] {
 }
 
 export function exportTrades(walletId: string, afterId: number, limit: number, from: number, to: number): { data: PublicTrade[]; nextId: number | null } {
-  const rows = getDb().prepare(`SELECT id, wallet_id, ca, chain, ts, side, amount_usd, price, tx FROM wallet_trades
+  const rows = getDb().prepare(`SELECT id, wallet_id, ca, chain, ts, side, amount_usd, price, valuation_source, price_at, tx FROM wallet_trades
     WHERE wallet_id = ? AND source = 'watch' AND id > ? AND ts >= ? AND ts < ?
     ORDER BY id LIMIT ?`).all(walletId, afterId, from, to, limit + 1) as Array<{
-      id: number; wallet_id: string; ca: string; chain: Chain; ts: number; side: 'buy' | 'sell'; amount_usd: number | null; price: number | null; tx: string | null;
+      id: number; wallet_id: string; ca: string; chain: Chain; ts: number; side: 'buy' | 'sell';
+      amount_usd: number | null; price: number | null; valuation_source: 'route' | 'cache' | 'estimated' | null;
+      price_at: number | null; tx: string | null;
     }>;
   const page = rows.slice(0, limit);
-  const data = page.map((r) => ({ id: r.id, walletId: r.wallet_id, ca: r.ca, chain: r.chain, ts: r.ts, side: r.side, amountUsd: r.amount_usd, price: r.price, tx: r.tx }));
+  const data = page.map((r) => ({
+    id: r.id, walletId: r.wallet_id, ca: r.ca, chain: r.chain, ts: r.ts, side: r.side,
+    amountUsd: r.amount_usd != null && r.amount_usd > 0 ? r.amount_usd : null,
+    price: r.price != null && r.price > 0 ? r.price : null,
+    valuationSource: r.valuation_source, priceAt: r.price_at, tx: r.tx,
+  }));
   return { data, nextId: rows.length > limit ? data.at(-1)?.id ?? null : null };
 }
 
@@ -185,13 +368,23 @@ export function exportActivity(chain: Chain, ca: string, from: number, to: numbe
   const row = getDb().prepare(`SELECT COUNT(*) AS trades,
     SUM(CASE WHEN side = 'buy' THEN 1 ELSE 0 END) AS buys,
     SUM(CASE WHEN side = 'sell' THEN 1 ELSE 0 END) AS sells,
-    SUM(CASE WHEN side = 'buy' THEN COALESCE(amount_usd, 0) ELSE 0 END) AS buy_usd,
-    SUM(CASE WHEN side = 'sell' THEN COALESCE(amount_usd, 0) ELSE 0 END) AS sell_usd
+    SUM(CASE WHEN side = 'buy' THEN amount_usd END) AS buy_usd,
+    SUM(CASE WHEN side = 'sell' THEN amount_usd END) AS sell_usd,
+    SUM(CASE WHEN side = 'buy' AND (amount_usd IS NULL OR amount_usd <= 0) THEN 1 ELSE 0 END) AS unpriced_buys,
+    SUM(CASE WHEN side = 'sell' AND (amount_usd IS NULL OR amount_usd <= 0) THEN 1 ELSE 0 END) AS unpriced_sells,
+    SUM(CASE WHEN valuation_source = 'estimated' THEN 1 ELSE 0 END) AS estimates
     FROM wallet_trades WHERE ca = ? AND chain = ? AND source = 'watch' AND ts >= ? AND ts < ?`)
-    .get(ca, chain, from, to) as { trades: number; buys: number | null; sells: number | null; buy_usd: number | null; sell_usd: number | null };
-  const buyUsd = row.buy_usd ?? 0;
-  const sellUsd = row.sell_usd ?? 0;
-  return { chain, ca, from, to, buys: row.buys ?? 0, sells: row.sells ?? 0, buyUsd, sellUsd, netInflowUsd: buyUsd - sellUsd };
+    .get(ca, chain, from, to) as {
+      trades: number; buys: number | null; sells: number | null;
+      buy_usd: number | null; sell_usd: number | null; unpriced_buys: number; unpriced_sells: number; estimates: number | null;
+    };
+  const buyUsd = row.unpriced_buys > 0 ? null : row.buy_usd ?? 0;
+  const sellUsd = row.unpriced_sells > 0 ? null : row.sell_usd ?? 0;
+  return {
+    chain, ca, from, to, buys: row.buys ?? 0, sells: row.sells ?? 0,
+    buyUsd, sellUsd, netInflowUsd: buyUsd === null || sellUsd === null ? null : buyUsd - sellUsd,
+    ...(row.estimates != null && row.estimates > 0 ? { estimated: true } : {}),
+  };
 }
 
 export function exportFomoUsers(): PublicFomoUser[] {

@@ -169,6 +169,7 @@ Lưu ý bug-fix bắt buộc (T3): bỏ nhánh passthrough `status !== 403` (`cr
 - Bảo mật: không log password, không đưa credential vào URL log; `.env.example` chỉ ghi tên biến + format, không giá trị thật (plan hard constraint #6). Observability (D10): log `[door <id>] <event> path=<p> status=<s> budget=<used>/<cap> outstanding=<n> state=<st>`; events `warmup-ok, warmup-fail, retired, throttled, re-warm, requery, skip, egress`. Không thêm endpoint mới.
 - `make nansen-egress-deploy` provisions a Browserless container on VPS 250 bound to `127.0.0.1:31135`, plus a separate source-restricted SSH tunnel from VPS 228 bound to the `signal-scan-gateway` bridge only.
 - The gateway env sets `CRAWL_FRESH_WALLET_WS_ENDPOINTS` to the existing VPS 228 Browserless plus the tunneled VPS 250 Browserless. Only `tgm-holders-gini-stats` uses this direct two-egress pool; the Nansen credit API and other free-question endpoints keep their existing routes.
+- Gateway tạm dừng `tgm-holders-gini-stats` khi `NANSEN_FW_ENABLED` không bằng `1`. Dữ liệu đã lưu không bị xóa; FW%, Top 100 và median balance không được làm mới từ endpoint này trong thời gian tạm dừng. Để bật lại, đặt `NANSEN_FW_ENABLED=1` trong `/root/signal-scan-gateway/gateway.env` rồi recreate riêng gateway.
 - The target leaves `/root/signal-scan-gateway/proxies.txt` unchanged. The previous HTTP CONNECT proxy experiment through VPS 250 returned 403 interstitials; Fresh Wallet traffic now uses Chrome hosted on VPS 250 itself, not that proxy. Deployment sends no Telegram alert and makes no Nansen query.
 
 ---

@@ -15,32 +15,32 @@
       <nav class="topnav" aria-label="Developer documentation">
         <a href="/api-docs.html" aria-current="page">API reference</a>
         <a href="/feature-history.html">Features &amp; releases</a>
-        <a href="https://signal-scan.duckdns.org" target="_blank" rel="noreferrer">Dashboard ↗</a>
+        <a href="/">Dashboard ↗</a>
       </nav>
     </header>
     <section class="hero" aria-labelledby="page-title">
-      <div><div class="eyebrow">Public API · v1 · read-only</div><h1 id="page-title">Market data, one request at a time.</h1><p>Eighteen REST routes and one WebSocket over data Signal Scan currently stores: token snapshots, market and metric breakdowns, holder distribution, balance series, wallet-watch activity, alert history, FOMO watch-list data, and live inflows.</p></div>
-      <div class="basebox"><span class="label">Base URL</span><code>https://signal-scan.duckdns.org/api/v1</code><span class="privacy">No client auth · read-only · no write routes</span></div>
+      <div><div class="eyebrow">Public API · v1 · read-only</div><h1 id="page-title">Market data, one request at a time.</h1><p>Twenty-four REST endpoints and two WebSocket streams over data Signal Scan currently stores: token snapshots, market and metric breakdowns, holder distribution, balance series, wallet-watch activity, alert history, FOMO watch-list data, and live inflows.</p></div>
+      <div class="basebox"><span class="label">Base URL</span><code>http://167.86.101.228:18080/api/v1</code><span class="privacy">No client auth · read-only · no write routes</span></div>
     </section>
     <div class="layout">
       <nav class="rail" aria-label="API sections">
         <div class="rail-group"><span class="rail-title">Start here</span><a href="#quickstart">Quick start</a><a href="#conventions">Conventions</a></div>
         <div class="rail-group"><span class="rail-title">Service</span><a href="#status">/status</a><a href="#chains">/chains</a><a href="#tiers">/tiers</a></div>
-        <div class="rail-group"><span class="rail-title">Tokens</span><a href="#tokens-list">List tokens</a><a href="#token">Token by address</a><a href="#subresources">Subresources</a><a href="#detail">Holder detail</a><a href="#balance-chart">Balance chart</a><a href="#activity">Activity</a></div>
-        <div class="rail-group"><span class="rail-title">Alerts</span><a href="#alerts">Alert history</a><a href="#ws">Live inflow WS</a></div>
+        <div class="rail-group"><span class="rail-title">Tokens</span><a href="#tokens-list">List tokens</a><a href="#token">Token by address</a><a href="#subresources">Subresources</a><a href="#description">CA description</a><a href="#detail">Holder detail</a><a href="#balance-chart">Balance chart</a><a href="#activity">Activity</a></div>
+        <div class="rail-group"><span class="rail-title">Alerts</span><a href="#alerts">Alert history</a><a href="#ws">Live inflow &amp; outflow WS</a></div>
         <div class="rail-group"><span class="rail-title">Wallets</span><a href="#wallets">Wallet list</a><a href="#trades">Trades</a></div>
         <div class="rail-group"><span class="rail-title">FOMO</span><a href="#fomo-tokens">Token table</a><a href="#fomo-users">Watch-list</a><a href="#fomo-stats">Token stats</a><a href="#fomo-trades">Trades</a><a href="#fomo-positions">Positions</a><a href="#fomo-alerts">Alerts &amp; wallets</a></div>
-        <div class="rail-group"><span class="rail-title">Operate safely</span><a href="#pagination">Pagination &amp; quotas</a><a href="#errors">Errors &amp; close codes</a><a href="#browser">Browser access</a><a href="#privacy">Data exposure</a></div>
+        <div class="rail-group"><span class="rail-title">Operate safely</span><a href="#pagination">Pagination &amp; quotas</a><a href="#errors">Errors &amp; close codes</a><a href="#diagnostics">Request diagnostics</a><a href="#browser">Browser access</a><a href="#privacy">Data exposure</a></div>
       </nav>
       <main class="content">
 
         <section class="section" id="quickstart">
-          <div class="section-head"><h2>Quick start</h2><p>HTTPS · JSON · GET</p></div>
-          <p class="intro">No account, API key, or <code>Authorization</code> header is needed. Do not send dashboard login credentials to these routes. The status call proves the public process answers; it does not prove stored data is available.</p>
-          <pre>curl -sS 'https://signal-scan.duckdns.org/api/v1/status'
+          <div class="section-head"><h2>Quick start</h2><p>HTTP · JSON · GET</p></div>
+          <p class="intro">No account, API key, or <code>Authorization</code> header is needed. Do not send dashboard login credentials to these routes. The status call proves the public process answers; it does not prove stored data is available. The HTTP dashboard edge exposes authentication tokens in transit; use a VPN or TLS-protected access for sensitive sessions.</p>
+          <pre>curl -sS 'http://167.86.101.228:18080/api/v1/status'
 # {"status":"ok","version":"v1"}
 
-curl -sS 'https://signal-scan.duckdns.org/api/v1/tokens?limit=10&amp;offset=0'</pre>
+curl -sS 'http://167.86.101.228:18080/api/v1/tokens?limit=10&amp;offset=0'</pre>
           <div class="callout"><strong>Stored data only.</strong> Responses reflect what Signal Scan currently retains. Expired or pruned source history is not reconstructed, and REST cursors report <code>gap: true</code> when rows were pruned.</div>
         </section>
 
@@ -49,8 +49,8 @@ curl -sS 'https://signal-scan.duckdns.org/api/v1/tokens?limit=10&amp;offset=0'</
           <table class="param-table">
             <thead><tr><th>Rule</th><th>Value</th><th>Notes</th></tr></thead>
             <tbody>
-              <tr><td>Base URL</td><td class="mono">https://signal-scan.duckdns.org/api/v1</td><td>REST paths below are relative to it.</td></tr>
-              <tr><td>WebSocket</td><td class="mono">wss://signal-scan.duckdns.org/api/v1/ws<br>wss://signal-scan.duckdns.org/api/v1/fomo/ws</td><td>Server-to-client only; no commands. The second path streams FOMO-instance alerts.</td></tr>
+              <tr><td>Base URL</td><td class="mono">http://167.86.101.228:18080/api/v1</td><td>REST paths below are relative to it.</td></tr>
+              <tr><td>WebSocket</td><td class="mono">ws://167.86.101.228:18080/api/v1/ws<br>ws://167.86.101.228:18080/api/v1/fomo/ws</td><td>Server-to-client only; no commands. The second path streams FOMO-instance alerts.</td></tr>
               <tr><td>Auth</td><td>None</td><td>Every caller shares the same public surface.</td></tr>
               <tr><td>Content type</td><td class="mono">application/json</td><td>GET only; no request bodies.</td></tr>
               <tr><td>Timestamps</td><td>Unix epoch <strong>milliseconds</strong></td><td>Stored history, window bounds, and alert times.</td></tr>
@@ -73,7 +73,7 @@ curl -sS 'https://signal-scan.duckdns.org/api/v1/tokens?limit=10&amp;offset=0'</
               <tr><td>status</td><td>string</td><td>Always <code>"ok"</code> when the process answers.</td></tr>
               <tr><td>version</td><td>string</td><td>Public contract version: <code>"v1"</code>.</td></tr>
             </tbody></table>
-            <pre>curl -sS 'https://signal-scan.duckdns.org/api/v1/status'
+            <pre>curl -sS 'http://167.86.101.228:18080/api/v1/status'
 {"status":"ok","version":"v1"}</pre>
           </div></details>
 
@@ -82,7 +82,7 @@ curl -sS 'https://signal-scan.duckdns.org/api/v1/tokens?limit=10&amp;offset=0'</
             <table class="param-table"><thead><tr><th>Field</th><th>Type</th><th>Meaning</th></tr></thead><tbody>
               <tr><td>data</td><td>string[]</td><td><code>["sol","base","bsc","robinhood"]</code>.</td></tr>
             </tbody></table>
-            <pre>curl -sS 'https://signal-scan.duckdns.org/api/v1/chains'
+            <pre>curl -sS 'http://167.86.101.228:18080/api/v1/chains'
 {"data":["sol","base","bsc","robinhood"]}</pre>
           </div></details>
 
@@ -91,7 +91,7 @@ curl -sS 'https://signal-scan.duckdns.org/api/v1/tokens?limit=10&amp;offset=0'</
             <table class="param-table"><thead><tr><th>Field</th><th>Type</th><th>Meaning</th></tr></thead><tbody>
               <tr><td>data</td><td>string[]</td><td><code>["S+","S","A+","A","B+","B","P"]</code>.</td></tr>
             </tbody></table>
-            <pre>curl -sS 'https://signal-scan.duckdns.org/api/v1/tiers'
+            <pre>curl -sS 'http://167.86.101.228:18080/api/v1/tiers'
 {"data":["S+","S","A+","A","B+","B","P"]}</pre>
           </div></details>
         </section>
@@ -120,18 +120,21 @@ curl -sS 'https://signal-scan.duckdns.org/api/v1/tokens?limit=10&amp;offset=0'</
               <tr><td>tier</td><td>string</td><td>Signal tier label from <code>/tiers</code>.</td></tr>
               <tr><td>iconUrl</td><td>string</td><td>Path relative to the API origin; the dashboard serves <code>/api/token-avatar/...</code> publicly.</td></tr>
               <tr><td>xHandle</td><td>string | null</td><td>Token X/Twitter handle when known.</td></tr>
+              <tr><td>description</td><td>object | null</td><td>Latest description object <code>{"summary":"...","details":"...","updated_at":...}</code> or <code>null</code> when not set.</td></tr>
               <tr><td>market</td><td>object</td><td>Market fields, table below.</td></tr>
               <tr><td>metrics</td><td>object</td><td>Signal fields, table below.</td></tr>
               <tr><td>balanceRange</td><td>object | null</td><td><code>null</code> until balance snapshots exist.</td></tr>
               <tr><td>history</td><td>object</td><td>Stored series, table below.</td></tr>
             </tbody></table>
+            <div class="callout"><strong>Catalog completeness.</strong> Both token catalogs list only actively tracked CAs with a non-empty symbol, supply, a known price at or below $5, a current Fresh observation from either provider, a T100 multiple, and a genesis balance. Zero measurements count as available; score thresholds do not affect completeness. Pages are formed after filtering, so offsets count returned tokens. Direct lookups by chain and CA also serve removed or inactive CAs if the database retains a tracking row, token state, holder snapshots, a balance series, a description, or watch/FOMO trades. Lookups do not restore tracking. Unknown CAs, CAs marked Pass, and known unit prices above $5 return <code>404</code>.</div>
             <div class="split">
-              <article class="note-card"><h3>market</h3><p><code>price</code>, <code>marketCap</code>, <code>holders</code>, <code>volume24h</code>, <code>volume1h</code>, <code>buyVol24h</code>, <code>sellVol24h</code>, and <code>dataUpdatedAt: { marketCap, volume24h, holders, fresh, symbol, icon }</code> — per-field freshness in epoch ms.</p></article>
-              <article class="note-card"><h3>metrics</h3><p><code>score</code>; <code>pass:{fresh,t100,lf}</code>; <code>fresh</code> (gated, <code>null</code> when hidden); <code>rawFresh</code> (ungated); <code>freshCurrent</code>; <code>freshUpdatedAt</code>; <code>t100:{pct,multiple}</code>; <code>lf</code>; <code>trackedHolding</code> (% of supply, <code>0</code> when supply unknown); <code>trackedInflow</code> (net USD, 24h, may be negative); <code>trackedActivityAt</code> (<code>0</code> when none).</p></article>
+              <article class="note-card"><h3>market</h3><p><code>price</code>, <code>marketCap</code>, <code>holders</code>, <code>volume24h</code>, <code>volume1h</code>, <code>buyVol24h</code>, <code>sellVol24h</code>, and <code>dataUpdatedAt: { marketCap, volume24h, holders, fresh, symbol, icon }</code> — per-field freshness in epoch ms. <code>dataUpdatedAt.fresh</code> is the selected Fresh observation time, or <code>null</code> when unavailable.</p></article>
+              <article class="note-card"><h3>metrics</h3><p><code>score</code> and <code>pass:{fresh,t100,lf}</code> are unchanged; <code>pass.fresh</code> and Fresh alerts still use Nansen. Other fields: <code>t100:{pct,multiple}</code>; <code>lf</code>; <code>trackedHolding</code> (% of supply, <code>null</code> when supply unknown); <code>trackedInflow</code> (net USD, 24h, may be negative); optional <code>trackedInflowEstimated: true</code> (contains a historical OHLCV estimate, shown with ≈); <code>trackedActivityAt</code> (<code>0</code> when none).</p><p><code>fresh</code> is the newest valid Fresh percentage from Nansen or GMGN, or <code>null</code> when missing or expired. <code>rawFresh</code> retains the value even when expired; <code>freshCurrent</code> and <code>freshUpdatedAt</code> give its status and time. The providers may measure different cohorts or denominators. Values are not averaged or summed, and the response no longer includes <code>freshSource</code>.</p></article>
               <article class="note-card"><h3>balanceRange</h3><p><code>d1</code>, <code>d7</code>, <code>d30</code>, each <code>{peak, trough}</code> or <code>null</code>. Windows are independent: one can be <code>null</code> while another has data.</p></article>
-              <article class="note-card"><h3>history</h3><p><code>marketCap[]</code>, <code>holders[]</code>, <code>fresh[]</code>, <code>t100[]</code>. Every point is <code>{t, value}</code>; <code>t100</code> points may also carry stored <code>peakBalance</code> / <code>troughBalance</code>.</p></article>
+              <article class="note-card"><h3>history</h3><p><code>marketCap[]</code>, <code>holders[]</code>, <code>fresh[]</code>, <code>t100[]</code>. Every point is <code>{t, value}</code>; <code>fresh</code> combines retained observations in timestamp order (GMGN wins exact ties). <code>t100</code> points may also carry stored <code>peakBalance</code> / <code>troughBalance</code>.</p></article>
+              <article class="note-card"><h3>Snapshot retention</h3><p>Token history contains all currently retained samples, including unchanged market-cap readings. GMGN Fresh history is bounded to the latest 336 valid observations. Previously discarded points cannot be recovered; no historical backfill is performed.</p></article>
             </div>
-            <pre>curl -sS 'https://signal-scan.duckdns.org/api/v1/tokens?limit=50&amp;offset=0'
+            <pre>curl -sS 'http://167.86.101.228:18080/api/v1/tokens?limit=50&amp;offset=0'
 
 {
   "generatedAt": 1700000000000,
@@ -152,15 +155,15 @@ curl -sS 'https://signal-scan.duckdns.org/api/v1/tokens?limit=10&amp;offset=0'</
       }
     },
     "metrics": {
-      "score": 3, "pass": {"fresh": true, "t100": true, "lf": false},
+      "score": 2, "pass": {"fresh": true, "t100": true, "lf": false},
       "fresh": 24.7, "rawFresh": 24.7, "freshCurrent": true, "freshUpdatedAt": 1700000000000,
       "t100": {"pct": 25, "multiple": 1.25}, "lf": 69000000,
-      "trackedHolding": 4.2, "trackedInflow": 1250, "trackedActivityAt": 1700000000000
+      "trackedHolding": 4.2, "trackedInflow": 1250, "trackedInflowEstimated": true, "trackedActivityAt": 1700000000000
     },
     "balanceRange": {"d1": {"peak": 1200, "trough": 900}, "d7": null, "d30": null},
     "history": {
       "marketCap": [{"t": 1700000000000, "value": 1000000}],
-      "holders": [], "fresh": [],
+      "holders": [], "fresh": [{"t": 1700000000000, "value": 24.7}],
       "t100": [{"t": 1700000000000, "value": 25, "peakBalance": 69000000, "troughBalance": 52000000}]
     }
   }],
@@ -172,21 +175,39 @@ curl -sS 'https://signal-scan.duckdns.org/api/v1/tokens?limit=10&amp;offset=0'</
           <details class="endpoint" id="token"><summary><span class="method">GET</span><span class="path">/tokens/{chain}/{address}</span><span class="summary-desc">One token with market, metrics, history</span></summary><div class="endpoint-body">
             <table class="param-table"><thead><tr><th>Path parameter</th><th>Rule</th><th>Meaning</th></tr></thead><tbody>
               <tr><td>chain</td><td>enum</td><td><code>sol</code>, <code>base</code>, <code>bsc</code>, <code>robinhood</code>.</td></tr>
-              <tr><td>address</td><td>1–128 chars</td><td>Contract address. Longer or empty returns <code>400</code>.</td></tr>
+              <tr><td>address</td><td>1–128 chars</td><td>Contract address. Unsupported chains or addresses longer than 128 characters return <code>400</code>.</td></tr>
             </tbody></table>
-            <p>Returns a token object directly — the same schema as the list item above, with no envelope. <code>404</code> means the token has no stored state; <code>502</code> means the private backend is unavailable.</p>
-            <pre>curl -sS 'https://signal-scan.duckdns.org/api/v1/tokens/sol/So11111111111111111111111111111111111111112'</pre>
+            <p>Returns a token object directly, with the same schema as a list item and no envelope. Removed or inactive CAs with retained data remain queryable. Missing scalars remain <code>null</code> and missing history arrays remain empty. <code>502</code> means the private backend is unavailable.</p>
+            <pre>curl -sS 'http://167.86.101.228:18080/api/v1/tokens/sol/So11111111111111111111111111111111111111112'</pre>
           </div></details>
 
           <details class="endpoint" id="subresources"><summary><span class="method">GET</span><span class="path">/tokens/{chain}/{address}/market · /metrics · /history</span><span class="summary-desc">Single section of the token object</span></summary><div class="endpoint-body">
-            <p>Each subresource returns <code>{ "data": ... }</code> containing exactly one section of the token object. Use them to keep payloads small when you only need one group of fields. Same path validation and <code>404</code> behavior as the token endpoint.</p>
+            <p>Each subresource returns <code>{ "data": ... }</code> containing exactly one section of the token object. Use them to keep payloads small when you only need one group of fields. Missing scalar values remain <code>null</code>. Same path validation and <code>404</code> behavior as the token endpoint.</p>
             <table class="param-table"><thead><tr><th>Subresource</th><th>data contents</th><th>Typical use</th></tr></thead><tbody>
               <tr><td>/market</td><td><code>market</code> object</td><td>Price, market cap, volume split, holders, field freshness.</td></tr>
               <tr><td>/metrics</td><td><code>metrics</code> object</td><td>Score, pass gates, Fresh, T100, LF, tracked-wallet measures.</td></tr>
               <tr><td>/history</td><td><code>history</code> object</td><td>Stored series for charts; no backfill.</td></tr>
             </tbody></table>
-            <pre>curl -sS 'https://signal-scan.duckdns.org/api/v1/tokens/sol/So11111111111111111111111111111111111111112/market'
+            <pre>curl -sS 'http://167.86.101.228:18080/api/v1/tokens/sol/So11111111111111111111111111111111111111112/market'
 {"data":{"price":0.001,"marketCap":1000000,"holders":1200,"volume24h":250000,"volume1h":12000,"buyVol24h":140000,"sellVol24h":110000,"dataUpdatedAt":{"marketCap":1700000000000,"volume24h":1700000000000,"holders":1700000000000,"fresh":1700000000000,"symbol":1700000000000,"icon":1700000000000}}}</pre>
+          </div></details>
+
+          <details class="endpoint" id="description"><summary><span class="method">GET</span><span class="path">/tokens/{chain}/{address}/description</span><span class="summary-desc">Stored CA summary and details</span></summary><div class="endpoint-body">
+            <p>Returns a stored description independently of scan completeness and tracking status. Supported chains are <code>sol</code>, <code>base</code>, <code>bsc</code>, <code>robinhood</code>, and <code>eth</code>; address/CA length is 1–128 characters. Valid EVM CAs are canonicalized; Solana casing is preserved. Missing records return <code>404 {"error":"description not found"}</code>, invalid identity returns <code>400 {"error":"invalid token identity"}</code>, and an unavailable source returns <code>502 {"error":"data source unavailable"}</code>. Reads are uncached so updates appear immediately.</p>
+            <table class="param-table"><thead><tr><th>Response field</th><th>Type</th><th>Meaning</th></tr></thead><tbody>
+              <tr><td>chain</td><td>string</td><td>Requested supported chain.</td></tr>
+              <tr><td>ca</td><td>string</td><td>Canonical CA (EVM normalization; Solana case preserved).</td></tr>
+              <tr><td>summary</td><td>string</td><td>Stored summary, including an empty string if cleared.</td></tr>
+              <tr><td>details</td><td>string</td><td>Stored details, including an empty string if cleared.</td></tr>
+            </tbody></table>
+            <pre>curl -sS 'http://167.86.101.228:18080/api/v1/tokens/base/0x1234567890abcdef1234567890abcdef12345678/description'
+{"data":{"chain":"base","ca":"0x1234567890abcdef1234567890abcdef12345678","summary":"Project summary","details":"Longer project description."}}</pre>
+            <p>Descriptions come from <code>token_descriptions</code> in the main database, created during normal writer database initialization. Before deploying a read-only public reader that expects this schema, initialize/migrate through the normal writer open first. Dashboard private <code>note</code> and <code>user_note</code> are not published.</p>
+            <div class="callout"><strong>Admin write is separate.</strong> The public API remains read-only. Firebase-authenticated administrators use the private dashboard <code>PUT /api/tokens/{chain}/{ca}/description</code>, not <code>/api/v1</code>. The JSON object must contain exactly string fields <code>summary</code> and <code>details</code>, with limits of 2,000 and 100,000 UTF-16 code units respectively. Whitespace is preserved. Either or both may be empty to clear; validation failures return <code>400</code> without a database change. Upsert supports untracked CAs and incomplete scans.</div>
+            <pre>curl -sS -X PUT 'https://&lt;dashboard-origin&gt;/api/tokens/base/0x1234567890abcdef1234567890abcdef12345678/description' \
+  -H "Authorization: Bearer ${FIREBASE_ID_TOKEN}" \
+  -H 'Content-Type: application/json' \
+  --data '{"summary":"","details":""}'</pre>
           </div></details>
 
           <details class="endpoint" id="detail"><summary><span class="method">GET</span><span class="path">/tokens/{chain}/{address}/detail</span><span class="summary-desc">Distribution metrics + top-100 holders</span></summary><div class="endpoint-body">
@@ -196,7 +217,10 @@ curl -sS 'https://signal-scan.duckdns.org/api/v1/tokens?limit=10&amp;offset=0'</
               <tr><td>price</td><td>number | null</td><td>Price at snapshot time.</td></tr>
               <tr><td>supply</td><td>number | null</td><td>Token supply used for percentage math.</td></tr>
               <tr><td>holders</td><td>number | null</td><td>Holder count at snapshot time.</td></tr>
-              <tr><td>freshSupplyPct</td><td>number | null</td><td>Fresh-wallet share of supply.</td></tr>
+              <tr><td>fresh</td><td>number | null</td><td>Newest Fresh percentage from either provider, or <code>null</code> when missing or expired. Replaces the provider-specific <code>gmgnFresh*</code> and <code>freshSupplyPct</code> fields.</td></tr>
+              <tr><td>rawFresh</td><td>number | null</td><td>Same percentage even if expired; not necessarily a share of supply.</td></tr>
+              <tr><td>freshCurrent</td><td>boolean</td><td>Whether the selected observation is current.</td></tr>
+              <tr><td>freshUpdatedAt</td><td>number | null</td><td>Epoch ms of the selected observation, or <code>null</code> when unavailable.</td></tr>
               <tr><td>top100SupplyPct</td><td>number | null</td><td>Top-100 share of supply.</td></tr>
               <tr><td>medianHolderAmount</td><td>number | null</td><td>Median holder balance in token units.</td></tr>
               <tr><td>medianHolderUsd</td><td>number | null</td><td>Median holder balance in USD.</td></tr>
@@ -207,24 +231,26 @@ curl -sS 'https://signal-scan.duckdns.org/api/v1/tokens?limit=10&amp;offset=0'</
             <table class="param-table"><thead><tr><th>Field</th><th>Type</th><th>Meaning</th></tr></thead><tbody>
               <tr><td>address</td><td>string</td><td>Holder address (public on-chain data).</td></tr>
               <tr><td>percentOwnership</td><td>number</td><td>Share of supply held.</td></tr>
-              <tr><td>balance</td><td>number</td><td>Holding in token units.</td></tr>
-              <tr><td>balanceUsd</td><td>number | null</td><td>Holding in USD when price was known.</td></tr>
+              <tr><td>balance</td><td>number | null</td><td>Holding in token units when supply is available.</td></tr>
+              <tr><td>balanceUsd</td><td>number | null</td><td>Holding in USD when the source provided a value.</td></tr>
               <tr><td>addrType</td><td>1 | 2</td><td>Source classification: <code>1</code> wallet, <code>2</code> exchange.</td></tr>
               <tr><td>isNew</td><td>boolean</td><td>Newly appearing holder per the source.</td></tr>
               <tr><td>chg24h</td><td>number | null</td><td>24-hour balance change, when provided.</td></tr>
               <tr><td>name</td><td>string | null</td><td>Entity label from the public source.</td></tr>
             </tbody></table>
-            <pre>curl -sS 'https://signal-scan.duckdns.org/api/v1/tokens/sol/So11111111111111111111111111111111111111112/detail'
+            <pre>curl -sS 'http://167.86.101.228:18080/api/v1/tokens/sol/So11111111111111111111111111111111111111112/detail'
 
 {
   "ca": "token-address", "chain": "sol", "price": 0.001, "supply": 1000000000, "holders": 1200,
-  "freshSupplyPct": 24.7, "top100SupplyPct": 25, "medianHolderAmount": 500000, "medianHolderUsd": 500,
+  "fresh": 24.7, "rawFresh": 24.7, "freshCurrent": true, "freshUpdatedAt": 1700000000000,
+  "top100SupplyPct": 25, "medianHolderAmount": 500000, "medianHolderUsd": 500,
   "top100": [{
     "address": "holder-address", "percentOwnership": 5, "balance": 50000000, "balanceUsd": 50000,
     "addrType": 1, "isNew": false, "chg24h": 1.5, "name": "entity-label"
   }],
   "snapshotAt": 1700000000000
 }</pre>
+            <p>An eligible CA with a <code>token_state</code> row returns available detail fields even after untracking. Missing scalars are <code>null</code> and <code>top100</code> is empty without a stored snapshot. Without a <code>token_state</code> row, detail returns <code>404</code>.</p>
             <div class="callout"><strong>Privacy:</strong> top-100 addresses and labels are public on-chain data, but they reveal wallet correlation across tokens. Handle them accordingly.</div>
           </div></details>
 
@@ -237,8 +263,8 @@ curl -sS 'https://signal-scan.duckdns.org/api/v1/tokens?limit=10&amp;offset=0'</
               <tr><td>points</td><td>point[]</td><td><code>{t, total, totalUsd, holders, inflow}</code>; optional values are <code>null</code> when the source did not provide them.</td></tr>
               <tr><td>cachedAt</td><td>number</td><td>Epoch ms when the served series was cached.</td></tr>
             </tbody></table>
-            <p><code>t</code> is normalized to epoch milliseconds. The endpoint never performs a synchronous upstream fetch: it serves cache or snapshots, and a stale cached series may trigger a background refresh.</p>
-            <pre>curl -sS 'https://signal-scan.duckdns.org/api/v1/tokens/sol/So11111111111111111111111111111111111111112/balance-chart?window=week'
+            <p><code>t</code> is normalized to epoch milliseconds. An eligible CA remains addressable if no chart points are available; the response contains <code>"points":[]</code>. The endpoint serves cache or snapshots without a synchronous upstream fetch.</p>
+            <pre>curl -sS 'http://167.86.101.228:18080/api/v1/tokens/sol/So11111111111111111111111111111111111111112/balance-chart?window=week'
 
 {
   "source": "nansen",
@@ -259,21 +285,23 @@ curl -sS 'https://signal-scan.duckdns.org/api/v1/tokens?limit=10&amp;offset=0'</
               <tr><td>to</td><td>number</td><td>Effective exclusive end (epoch ms).</td></tr>
               <tr><td>buys</td><td>number</td><td>Tracked-wallet buy count.</td></tr>
               <tr><td>sells</td><td>number</td><td>Tracked-wallet sell count.</td></tr>
-              <tr><td>buyUsd</td><td>number</td><td>USD bought in the interval.</td></tr>
-              <tr><td>sellUsd</td><td>number</td><td>USD sold in the interval.</td></tr>
-              <tr><td>netInflowUsd</td><td>number</td><td><code>buyUsd − sellUsd</code>; negative means net outflow.</td></tr>
+              <tr><td>buyUsd</td><td>number | null</td><td>USD bought; <code>null</code> when any buy amount is unresolved.</td></tr>
+              <tr><td>sellUsd</td><td>number | null</td><td>USD sold; <code>null</code> when any sell amount is unresolved.</td></tr>
+              <tr><td>netInflowUsd</td><td>number | null</td><td><code>buyUsd − sellUsd</code>; <code>null</code> if either side is unresolved.</td></tr>
+              <tr><td>estimated</td><td>boolean?</td><td><code>true</code> when buyUsd or sellUsd includes a historical-price estimate; not an exact execution value.</td></tr>
             </tbody></table>
-            <pre>curl -sS 'https://signal-scan.duckdns.org/api/v1/tokens/sol/So11111111111111111111111111111111111111112/activity?from=1700000000000&amp;to=1700086400000'
+            <pre>curl -sS 'http://167.86.101.228:18080/api/v1/tokens/sol/So11111111111111111111111111111111111111112/activity?from=1700000000000&amp;to=1700086400000'
 
-{"chain":"sol","ca":"token-address","from":1700000000000,"to":1700086400000,"buys":3,"sells":1,"buyUsd":1200,"sellUsd":300,"netInflowUsd":900}</pre>
+{"chain":"sol","ca":"token-address","from":1700000000000,"to":1700086400000,"buys":3,"sells":1,"buyUsd":1200,"sellUsd":300,"netInflowUsd":900,"estimated":true}</pre>
             <p>Aggregates use stored wallet-watch trades, not FOMO activity. Invalid or over-long ranges return <code>400</code>.</p>
+            <p>Trade counts include rows with unresolved USD. If any buy or sell amount in the interval is unknown, that side’s aggregate is <code>null</code>, and net inflow is <code>null</code> when either side is unresolved; unknown amounts are never reported as zero or hidden inside partial sums. <code>estimated: true</code> marks totals that include historical OHLCV estimates. Eligible CAs with no activity rows still return an empty aggregate.</p>
           </div></details>
         </section>
 
         <section class="section" id="alerts">
           <div class="section-head"><h2>Alerts &amp; live inflow</h2><p>Cursor history + push stream</p></div>
 
-          <details class="endpoint" id="alerts"><summary><span class="method">GET</span><span class="path">/alerts</span><span class="summary-desc">Alert observations ordered by ID</span></summary><div class="endpoint-body">
+          <details class="endpoint"><summary><span class="method">GET</span><span class="path">/alerts</span><span class="summary-desc">Alert observations ordered by ID</span></summary><div class="endpoint-body">
             <table class="param-table"><thead><tr><th>Parameter</th><th>Default</th><th>Bounds</th><th>Meaning</th></tr></thead><tbody>
               <tr><td>after_id</td><td>0</td><td>non-negative integer</td><td>Return alerts whose ID is greater than this cursor.</td></tr>
               <tr><td>limit</td><td>50</td><td>1–100</td><td>Maximum alerts in the page.</td></tr>
@@ -300,14 +328,14 @@ curl -sS 'https://signal-scan.duckdns.org/api/v1/tokens?limit=10&amp;offset=0'</
               <tr><td>symbol</td><td>string | null</td><td>Token ticker at capture time.</td></tr>
               <tr><td>marketCap</td><td>number | null</td><td>Market cap at capture time.</td></tr>
               <tr><td>marketCapAt</td><td>number | null</td><td>When that market cap was observed.</td></tr>
-              <tr><td>freshPct</td><td>number | null</td><td>Fresh-wallet percentage.</td></tr>
+              <tr><td>freshPct</td><td>number | null</td><td>Nansen fresh-wallet percentage recorded with the alert; separate from GMGN catalog Fresh.</td></tr>
               <tr><td>t100Multiple</td><td>number | null</td><td>Top-100 multiple.</td></tr>
               <tr><td>lf</td><td>number | null</td><td>Liquidity figure stored with the alert.</td></tr>
               <tr><td>trackedHoldingPct</td><td>number | null</td><td>Tracked-wallet holding as % of supply at capture (<code>null</code> when no token state was available).</td></tr>
               <tr><td>iconUrl</td><td>string | null</td><td>Path relative to the API origin.</td></tr>
               <tr><td>xHandle</td><td>string | null</td><td>Token X/Twitter handle.</td></tr>
             </tbody></table>
-            <pre>curl -sS 'https://signal-scan.duckdns.org/api/v1/alerts?after_id=0&amp;limit=50'
+            <pre>curl -sS 'http://167.86.101.228:18080/api/v1/alerts?after_id=0&amp;limit=50'
 
 {
   "data": [{
@@ -328,29 +356,31 @@ curl -sS 'https://signal-scan.duckdns.org/api/v1/tokens?limit=10&amp;offset=0'</
             <p>Alert DTOs exclude buyer identities, FOMO metadata, and dashboard notes. When <code>gap</code> is <code>true</code>, pruned rows cannot be recovered: continue from the retained range and record that a gap occurred.</p>
           </div></details>
 
-          <details class="endpoint" id="ws"><summary><span class="method ws">WS</span><span class="path">/ws</span><span class="summary-desc">Live tracker-buy inflow stream</span></summary><div class="endpoint-body">
-            <p>Connect to <code>wss://signal-scan.duckdns.org/api/v1/ws</code>. No API key or header. The stream is server-to-client only; the server closes connections that send messages with code <code>1008</code>.</p>
-            <p>The FOMO instance exposes <code>wss://signal-scan.duckdns.org/api/v1/fomo/ws</code> with the same protocol and filters. Catch up with <code>GET /fomo/alerts?after_id=</code>. Both paths share the 64-connection limit but poll their own upstream; an unavailable upstream closes only its stream with code <code>1011</code>.</p>
+          <details class="endpoint" id="ws"><summary><span class="method ws">WS</span><span class="path">/ws</span><span class="summary-desc">Live tracker buy (inflow) &amp; sell (outflow) stream</span></summary><div class="endpoint-body">
+            <p>Connect to <code>ws://167.86.101.228:18080/api/v1/ws</code>. No API key or header. The stream is server-to-client only; the server closes connections that send messages with code <code>1008</code>.</p>
+            <p>The FOMO instance exposes <code>ws://167.86.101.228:18080/api/v1/fomo/ws</code> with the same protocol and filters. Catch up with <code>GET /fomo/alerts?after_id=</code>. Both paths share the 64-connection limit but poll their own upstream; an unavailable upstream closes only its stream with code <code>1011</code>.</p>
             <table class="param-table"><thead><tr><th>Message</th><th>Fields</th><th>Meaning</th></tr></thead><tbody>
               <tr><td>ready</td><td><code>{type:"ready", afterId}</code></td><td>Sent once after setup. <code>afterId</code> is the latest stored alert ID at connection time.</td></tr>
               <tr><td>inflow</td><td><code>{type:"inflow", data:&lt;alert&gt;}</code></td><td>Sent for each newly stored <code>trackerBuy</code> alert, using the same alert schema as REST.</td></tr>
+              <tr><td>outflow</td><td><code>{type:"outflow", data:&lt;alert&gt;}</code></td><td>Sent for each newly stored <code>trackerSell</code> alert, using the same alert schema as REST.</td></tr>
             </tbody></table>
             <h3 class="sub">Delivery rules</h3>
             <table class="param-table"><thead><tr><th>Behavior</th><th>Detail</th></tr></thead><tbody>
               <tr><td>No replay</td><td>Only alerts stored after the connection are streamed. Catch up with <code>GET /alerts?after_id=</code>.</td></tr>
-              <tr><td>Scope</td><td><code>trackerBuy</code> only. <code>fresh</code>, <code>t100</code>, and sells are never streamed.</td></tr>
-              <tr><td>Stored first</td><td>An inflow is sent only after the alert is stored; deduplicated duplicate trades produce no event.</td></tr>
+              <tr><td>Scope</td><td><code>trackerBuy</code> (inflow) and <code>trackerSell</code> (outflow). <code>fresh</code> and <code>t100</code> are never streamed.</td></tr>
+              <tr><td>Stored first</td><td>An event is sent only after the alert is stored; deduplicated duplicate trades produce no event.</td></tr>
               <tr><td>Not exactly-once</td><td>Deduplicate by <code>data.id</code> and advance your cursor only after processing succeeds.</td></tr>
               <tr><td>Heartbeat</td><td>Ping about every 25 s; clients that miss pong are removed. Proxy read-idle timeout is 75 s.</td></tr>
               <tr><td>Capacity</td><td>64 concurrent connections per process; excess handshakes receive HTTP <code>503</code>. Alerts are polled once per process and shared.</td></tr>
               <tr><td>Backpressure</td><td>Slow consumers may be closed so one client cannot exhaust process memory.</td></tr>
             </tbody></table>
-            <pre>const ws = new WebSocket('wss://signal-scan.duckdns.org/api/v1/ws');
+            <pre>const ws = new WebSocket('ws://167.86.101.228:18080/api/v1/ws');
 
 ws.addEventListener('message', ({ data }) =&gt; {
   const message = JSON.parse(data);
   if (message.type === 'ready') console.log('cursor', message.afterId);
   if (message.type === 'inflow') console.log('inflow', message.data); // dedupe by data.id
+  if (message.type === 'outflow') console.log('outflow', message.data); // dedupe by data.id
 });
 
 ws.addEventListener('close', (event) =&gt; console.log('closed', event.code, event.reason));</pre>
@@ -358,8 +388,8 @@ ws.addEventListener('close', (event) =&gt; console.log('closed', event.code, eve
             <p>Node 20+ reference consumer from the user guide. It uses the <code>ws</code> package plus Node's built-in <code>fetch</code> (<code>npm install ws</code>). A single promise queue serializes messages, so catch-up and live inflows never interleave and the cursor only advances after processing succeeds.</p>
             <pre>import { WebSocket } from 'ws';
 
-const API = 'https://signal-scan.duckdns.org/api/v1';
-const WS_URL = `${API.replace('https:', 'wss:')}/ws`;
+const API = 'http://167.86.101.228:18080/api/v1';
+const WS_URL = `${API.replace('http:', 'ws:').replace('https:', 'wss:')}/ws`;
 let lastProcessedId = null; // Replace with durable storage if restart recovery is required.
 let queue = Promise.resolve();
 let retryDelayMs = 1000;
@@ -379,7 +409,8 @@ async function catchUp(afterId, throughId) {
     for (const alert of page.data) {
       if (alert.id &gt; throughId) break;
       if (alert.metric === 'trackerBuy') await handleInflow(alert);
-      // Advance past every alert type; REST returns more than inflow events.
+      else if (alert.metric === 'trackerSell') await handleOutflow(alert);
+      // Advance past every alert type; REST returns more than inflow/outflow events.
       lastProcessedId = alert.id;
     }
 
@@ -408,6 +439,9 @@ function connect() {
       if (message.type === 'inflow' &amp;&amp; message.data.id &gt; lastProcessedId) {
         await handleInflow(message.data);
         lastProcessedId = message.data.id;
+      } else if (message.type === 'outflow' &amp;&amp; message.data.id &gt; lastProcessedId) {
+        await handleOutflow(message.data);
+        lastProcessedId = message.data.id;
       }
     }).catch((error) =&gt; console.error('Signal Scan consumer error:', error));
   });
@@ -422,7 +456,12 @@ function connect() {
 
 async function handleInflow(alert) {
   // Replace with application logic. Persist/commit by alert.id for idempotency.
-  console.log(alert.chain, alert.ca, alert.value, alert.id);
+  console.log('Inflow:', alert.chain, alert.ca, alert.value, alert.id);
+}
+
+async function handleOutflow(alert) {
+  // Replace with application logic. Persist/commit by alert.id for idempotency.
+  console.log('Outflow:', alert.chain, alert.ca, alert.value, alert.id);
 }
 
 connect();</pre>
@@ -434,7 +473,7 @@ connect();</pre>
         <section class="section" id="wallets">
           <div class="section-head"><h2>Wallets &amp; trades</h2><p>Public wallet-watch records</p></div>
 
-          <details class="endpoint" id="wallets"><summary><span class="method">GET</span><span class="path">/wallets</span><span class="summary-desc">Paginated tracked-wallet records</span></summary><div class="endpoint-body">
+          <details class="endpoint"><summary><span class="method">GET</span><span class="path">/wallets</span><span class="summary-desc">Paginated tracked-wallet records</span></summary><div class="endpoint-body">
             <table class="param-table"><thead><tr><th>Parameter</th><th>Default</th><th>Bounds</th><th>Meaning</th></tr></thead><tbody>
               <tr><td>limit</td><td>50</td><td>1–100</td><td>Maximum wallet records in the page.</td></tr>
               <tr><td>offset</td><td>0</td><td>0–1,000,000</td><td>Position in the current wallet list.</td></tr>
@@ -448,7 +487,7 @@ connect();</pre>
               <tr><td>data[].clan</td><td>string | null</td><td>Clan label when the source provides one.</td></tr>
               <tr><td>nextOffset</td><td>number | null</td><td>Offset for the next page; <code>null</code> at the end.</td></tr>
             </tbody></table>
-            <pre>curl -sS 'https://signal-scan.duckdns.org/api/v1/wallets?limit=50&amp;offset=0'
+            <pre>curl -sS 'http://167.86.101.228:18080/api/v1/wallets?limit=50&amp;offset=0'
 
 {"data":[{"id":"wallet-id","address":"wallet-address","chain":"sol","name":"Wallet","tags":["whale"],"clan":null}],"nextOffset":50}</pre>
             <p>Offset pages can shift when the tracked wallet list changes.</p>
@@ -468,17 +507,20 @@ connect();</pre>
               <tr><td>chain</td><td>string</td><td>Chain of the trade.</td></tr>
               <tr><td>ts</td><td>number</td><td>Trade timestamp, epoch ms.</td></tr>
               <tr><td>side</td><td>enum</td><td><code>buy</code> or <code>sell</code>.</td></tr>
-              <tr><td>amountUsd</td><td>number</td><td>USD notional of the trade.</td></tr>
-              <tr><td>price</td><td>number | null</td><td>Execution price when known.</td></tr>
+              <tr><td>amountUsd</td><td>number | null</td><td>USD notional; <code>null</code> when unresolved.</td></tr>
+              <tr><td>price</td><td>number | null</td><td>Valuation/execution price when known.</td></tr>
+              <tr><td>valuationSource</td><td>string | null</td><td><code>route</code>, <code>cache</code>, or <code>estimated</code>; the latter marks historical OHLCV estimates, not exact execution values.</td></tr>
+              <tr><td>priceAt</td><td>number | null</td><td>Timestamp (epoch ms) of the price used for valuation.</td></tr>
               <tr><td>tx</td><td>string | null</td><td>Transaction identifier.</td></tr>
               <tr><td>nextId</td><td>number | null</td><td>Pass as the next <code>after_id</code>; <code>null</code> means no further rows.</td></tr>
             </tbody></table>
-            <pre>curl -sS 'https://signal-scan.duckdns.org/api/v1/wallets/wallet-id/trades?from=1700000000000&amp;to=1700086400000&amp;after_id=0&amp;limit=50'
+            <pre>curl -sS 'http://167.86.101.228:18080/api/v1/wallets/wallet-id/trades?from=1700000000000&amp;to=1700086400000&amp;after_id=0&amp;limit=50'
 
 {
   "data": [{
     "id": 17, "walletId": "wallet-id", "ca": "token-address", "chain": "sol",
-    "ts": 1700000000000, "side": "buy", "amountUsd": 250, "price": 0.001, "tx": "transaction-id"
+    "ts": 1700000000000, "side": "buy", "amountUsd": 250, "price": 0.001,
+    "valuationSource": "route", "priceAt": 1700000000000, "tx": "transaction-id"
   }],
   "nextId": 17
 }</pre>
@@ -488,24 +530,24 @@ connect();</pre>
         </section>
 
         <section class="section" id="fomo">
-          <div class="section-head"><h2>FOMO watch-list &amp; activity</h2><p>Backed by the separate FOMO dashboard instance</p></div>
-          <p class="intro">These routes read the FOMO dashboard instance through a second private export upstream. They return <code>502</code> when that upstream is disabled or unreachable, while the rest of the API keeps working. FOMO token routes also accept <code>eth</code>.</p>
+          <div class="section-head"><h2>FOMO watch-list &amp; activity</h2><p>Configured FOMO export source</p></div>
+          <p class="intro">These routes use a separate private export reader for the configured FOMO source. Production currently points it at the merged instance-A database. They return <code>502</code> when that upstream is disabled or unreachable, while the rest of the API keeps working. FOMO token routes also accept <code>eth</code>.</p>
 
           <details class="endpoint" id="fomo-tokens"><summary><span class="method">GET</span><span class="path">/fomo/tokens</span><span class="summary-desc">FOMO dashboard token table</span></summary><div class="endpoint-body">
-            <p>Returns the FOMO dashboard's tracked tokens. Each entry has the same payload as <a href="#tokens-list">/tokens</a> plus <code>fomoUsers</code> — the rows the dashboard's FOMO sub-table renders. <code>GET /fomo/tokens/{chain}/{address}</code> returns one entry with the same shape and <code>404</code> when the instance does not track it; <code>eth</code> is accepted.</p>
+            <p>Returns the FOMO dashboard's complete tracked-token catalog. Each entry has the same payload as <a href="#tokens-list">/tokens</a> plus <code>fomoUsers</code> — the rows the dashboard's FOMO sub-table renders. Direct lookup at <code>/fomo/tokens/{chain}/{address}</code> also serves removed and inactive CAs retained in the FOMO data source, with the same point-lookup rules as the main token endpoint. <code>eth</code> is accepted.</p>
             <table class="param-table"><thead><tr><th>Parameter</th><th>Default</th><th>Bounds</th><th>Meaning</th></tr></thead><tbody>
               <tr><td>limit</td><td>50</td><td>1–100</td><td>Maximum token rows in the page.</td></tr>
               <tr><td>offset</td><td>0</td><td>0–1,000,000</td><td>Position in the FOMO token table.</td></tr>
             </tbody></table>
-            <pre>curl -sS 'https://signal-scan.duckdns.org/api/v1/fomo/tokens?limit=50&amp;offset=0'
+            <pre>curl -sS 'http://167.86.101.228:18080/api/v1/fomo/tokens?limit=50&amp;offset=0'
 
 {"generatedAt":1700000000000,"data":[{"id":"base:0xtoken","ca":"0xtoken","chain":"base","fomoUsers":[{"handle":"@trader","buyUsd":1250,"sellUsd":400,"buys":3,"sells":1,"trades":4,"lastTs":1700000000000,"balUsd":5000}]}],"nextOffset":null}</pre>
           </div></details>
 
           <details class="endpoint" id="fomo-alerts"><summary><span class="method">GET</span><span class="path">/fomo/alerts</span><span class="summary-desc">FOMO-instance alerts, wallets and trades</span></summary><div class="endpoint-body">
             <p><code>/fomo/alerts</code> mirrors <a href="#alerts">/alerts</a> — same DTO, <code>after_id</code>/<code>limit</code>, <code>nextId</code>, and <code>gap</code> semantics — read from the FOMO instance. <code>/fomo/wallets</code> and <code>/fomo/wallets/{id}/trades</code> mirror <a href="#wallets">/wallets</a> and <a href="#trades">/wallets/{id}/trades</a> against that instance's wallet watch.</p>
-            <pre>curl -sS 'https://signal-scan.duckdns.org/api/v1/fomo/alerts?after_id=0&amp;limit=50'
-curl -sS 'https://signal-scan.duckdns.org/api/v1/fomo/wallets?limit=50&amp;offset=0'</pre>
+            <pre>curl -sS 'http://167.86.101.228:18080/api/v1/fomo/alerts?after_id=0&amp;limit=50'
+curl -sS 'http://167.86.101.228:18080/api/v1/fomo/wallets?limit=50&amp;offset=0'</pre>
           </div></details>
 
           <details class="endpoint" id="fomo-users"><summary><span class="method">GET</span><span class="path">/fomo/users</span><span class="summary-desc">Paginated FOMO watch-list</span></summary><div class="endpoint-body">
@@ -525,7 +567,7 @@ curl -sS 'https://signal-scan.duckdns.org/api/v1/fomo/wallets?limit=50&amp;offse
               <tr><td>data[].source</td><td>string</td><td>Row origin (<code>manual</code>, CSV import, and so on).</td></tr>
               <tr><td>nextOffset</td><td>number | null</td><td>Offset for the next page; <code>null</code> at the end.</td></tr>
             </tbody></table>
-            <pre>curl -sS 'https://signal-scan.duckdns.org/api/v1/fomo/users?limit=50&amp;offset=0'
+            <pre>curl -sS 'http://167.86.101.228:18080/api/v1/fomo/users?limit=50&amp;offset=0'
 
 {"data":[{"id":"fomo-user-id","handle":"@trader","name":"Trader","tags":["clan-a"],"clan":"a","userId":"fomo-user-id","walletSolana":null,"walletEvm":"0x...","source":"manual"}],"nextOffset":null}</pre>
           </div></details>
@@ -545,7 +587,7 @@ curl -sS 'https://signal-scan.duckdns.org/api/v1/fomo/wallets?limit=50&amp;offse
               <tr><td>holdingPct</td><td>number?</td><td>Position value ÷ market cap × 100; omitted when either is unknown.</td></tr>
               <tr><td>balUsd</td><td>number?</td><td>Current position value; omitted when price is unknown.</td></tr>
             </tbody></table>
-            <pre>curl -sS 'https://signal-scan.duckdns.org/api/v1/fomo/tokens/base/0xtoken/users'
+            <pre>curl -sS 'http://167.86.101.228:18080/api/v1/fomo/tokens/base/0xtoken/users'
 
 {"data":[{"handle":"@trader","name":"Trader","tags":["clan-a"],"clan":"a","buyUsd":1250,"sellUsd":400,"buys":3,"sells":1,"trades":4,"lastTs":1700000000000,"holdingAmount":5000000,"holdingPct":0.5,"balUsd":5000}]}</pre>
           </div></details>
@@ -566,7 +608,7 @@ curl -sS 'https://signal-scan.duckdns.org/api/v1/fomo/wallets?limit=50&amp;offse
               <tr><td>source</td><td>string</td><td>Ingest source.</td></tr>
               <tr><td>nextId</td><td>number | null</td><td>Pass as the next <code>after_id</code>; <code>null</code> means no further rows.</td></tr>
             </tbody></table>
-            <pre>curl -sS 'https://signal-scan.duckdns.org/api/v1/fomo/users/fomo-user-id/trades?from=1700000000000&amp;to=1700086400000&amp;after_id=0&amp;limit=50'
+            <pre>curl -sS 'http://167.86.101.228:18080/api/v1/fomo/users/fomo-user-id/trades?from=1700000000000&amp;to=1700086400000&amp;after_id=0&amp;limit=50'
 
 {"data":[{"id":17,"userId":"fomo-user-id","handle":"@trader","eventId":"fomo-swap:...","ca":"token-address","chain":"base","side":"buy","usdValue":200,"tradeUsd":100,"price":0.001,"token":"TICKER","ts":1700000000000,"source":"fomo"}],"nextId":17}</pre>
           </div></details>
@@ -584,7 +626,7 @@ curl -sS 'https://signal-scan.duckdns.org/api/v1/fomo/wallets?limit=50&amp;offse
               <tr><td>freshness.balances</td><td>object | null</td><td>Last FOMO API balance refresh: <code>checkedAt</code>, <code>capturedAt</code>, <code>complete</code>, <code>truncated</code>, <code>available</code>. <code>null</code> when never refreshed.</td></tr>
               <tr><td>freshness.positions</td><td>object | null</td><td>Last position refresh (<code>checkedAt</code>); <code>null</code> when never refreshed.</td></tr>
             </tbody></table>
-            <pre>curl -sS 'https://signal-scan.duckdns.org/api/v1/fomo/users/fomo-user-id/positions'
+            <pre>curl -sS 'http://167.86.101.228:18080/api/v1/fomo/users/fomo-user-id/positions'
 
 {"data":[{"ca":"token-address","chain":"base","tradeId":"trade-id","status":"open","amount":1000,"costBasisUsd":100,"avgEntryPrice":0.1,"priceUsd":0.2,"realizedPnlUsd":0,"unrealizedPnlUsd":100,"fetchedAt":1700000000000,"holdings":[{"source":"rpc","amount":1000,"pct":0.01,"capturedAt":1700000000000,"wallet":"0x..."}]}],"freshness":{"balances":{"checkedAt":1700000000000,"capturedAt":1699999999000,"complete":true,"truncated":false,"available":true},"positions":{"checkedAt":1700000000000}}}</pre>
             <p>A CA with a measured holding but no stored position appears with <code>null</code> position fields and <code>fetchedAt: 0</code>. Unknown users return an empty <code>data</code> array, not <code>404</code>. <code>freshness</code> reports the last upstream refresh, not the age of individual rows; <code>complete</code>, <code>truncated</code>, and <code>available</code> flag a partial, row-capped, or unreadable balance list.</p>
@@ -612,7 +654,7 @@ curl -sS 'https://signal-scan.duckdns.org/api/v1/fomo/wallets?limit=50&amp;offse
           <div class="section-head"><h2>Errors &amp; close codes</h2><p>What to retry, what to fix</p></div>
           <table class="param-table"><thead><tr><th>Status / code</th><th>Cause</th><th>Consumer action</th></tr></thead><tbody>
             <tr><td>400</td><td>Invalid chain/address, pagination, window, or time range.</td><td>Fix the request; do not retry unchanged.</td></tr>
-            <tr><td>404</td><td>Token has no stored state.</td><td>Treat as unknown token; do not loop.</td></tr>
+            <tr><td>404</td><td>Unknown CA, Pass, or known unit price above $5; detail also requires a <code>token_state</code> row.</td><td>Do not retry in a loop; ask an operator to inspect the request ID and lookup reason.</td></tr>
             <tr><td>429</td><td>HTTP quota exceeded.</td><td>Wait at least <code>Retry-After</code> seconds, then back off.</td></tr>
             <tr><td>502</td><td>Private export backend unavailable, unconfigured, or timed out (10 s).</td><td>Retry with backoff; avoid tight loops.</td></tr>
             <tr><td>503</td><td>Concurrency cap, or WebSocket connection cap at upgrade.</td><td>Retry later; wait before reconnecting the socket.</td></tr>
@@ -626,13 +668,26 @@ curl -sS 'https://signal-scan.duckdns.org/api/v1/fomo/wallets?limit=50&amp;offse
           <p class="intro">Network or proxy failures may not return JSON. A successful <code>/status</code> does not guarantee every data route is ready.</p>
         </section>
 
+        <section class="section" id="diagnostics">
+          <div class="section-head"><h2>Request diagnostics</h2><p>Correlate client errors with server logs</p></div>
+          <p class="intro">Every HTTP response includes <code>X-Request-ID</code>. Capture it with the route, query parameters, status, request start/end time, and response bytes when reporting an issue. The public 404 body is intentionally generic: <code>{"error":"token not found"}</code> does not reveal whether a CA is unknown, marked Pass, has a known price above $5, or lacks a <code>token_state</code> row for detail. Missing or stale metrics alone do not cause a point-lookup 404.</p>
+          <div class="callout"><strong>For deployment operators:</strong> search the request ID across <code>public_api_request</code>, <code>public_api_upstream</code>, and <code>public_export_request</code>. The exporter records token 404 <code>reason</code> (<code>untracked</code>, <code>incomplete</code>, or <code>stale</code>) and <code>missingFields</code>; <code>sharedFetchId</code> links requests sharing an upstream fetch. Use <code>make public-api-logs</code> on the deployment host.</div>
+          <ul>
+            <li><code>public_api_request</code>: route, status, API-side duration, response size, and completion versus client disconnect.</li>
+            <li><code>public_api_upstream</code>: private resource, status, header/body/parse timings, cache/coalescing state, and sanitized transport errors.</li>
+            <li><code>public_export_request</code>: source status, export and serialization timings, page parameters, and missing-field diagnostics.</li>
+          </ul>
+          <p class="intro">Server durations exclude client network transfer and JSON parsing. Responses may be gzip-compressed by the edge; when the client is slower than the API/export logs, include end-to-end timing so the operator can separate transfer delay from server work. Logs do not include request/response bodies or credentials.</p>
+          <pre>curl -sS -D - -o /dev/null -w '\nHTTP %{http_code} bytes=%{size_download} total=%{time_total}s\n' 'http://167.86.101.228:18080/api/v1/tokens/sol/So11111111111111111111111111111111111111112'</pre>
+        </section>
+
         <section class="section" id="browser">
           <div class="section-head"><h2>Browser access</h2><p>REST CORS is disabled</p></div>
           <p class="intro">REST responses carry no <code>Access-Control-Allow-Origin</code>, so a page on another origin cannot call these endpoints with browser <code>fetch</code>. Verified against the deployed endpoint.</p>
           <table class="param-table"><thead><tr><th>Pattern</th><th>How</th><th>Limits</th></tr></thead><tbody>
-            <tr><td>Same-origin page</td><td>Serve the page from <code>signal-scan.duckdns.org</code> and use relative URLs such as <code>/api/v1/alerts</code>.</td><td>Requires hosting on this origin.</td></tr>
+            <tr><td>Same-origin page</td><td>Serve the page on the dashboard origin and use relative URLs such as <code>/api/v1/alerts</code>.</td><td>Requires hosting on this origin.</td></tr>
             <tr><td>Your backend</td><td>Call the public API server-side and expose only the fields your frontend needs.</td><td>Do not add an unrestricted CORS proxy.</td></tr>
-            <tr><td>Live WebSocket</td><td>Any origin may connect to the public WSS stream.</td><td>REST catch-up after reconnect stays server-side unless same-origin.</td></tr>
+            <tr><td>Live WebSocket</td><td>Any origin may connect to the public WS stream.</td><td>REST catch-up after reconnect stays server-side unless same-origin.</td></tr>
           </tbody></table>
           <p class="intro"><code>curl</code>, Node.js, and other server-side HTTP clients are not subject to browser CORS.</p>
         </section>
@@ -648,7 +703,7 @@ curl -sS 'https://signal-scan.duckdns.org/api/v1/fomo/wallets?limit=50&amp;offse
         </section>
       </main>
     </div>
-    <footer class="footer"><span>Signal Scan · Public API v1</span><span><a href="/feature-history.html">Feature &amp; release history ↗</a> · <a href="https://signal-scan.duckdns.org/api/v1/status">Live status ↗</a></span></footer>
+    <footer class="footer"><span>Signal Scan · Public API v1</span><span><a href="/feature-history.html">Feature &amp; release history ↗</a> · <a href="/api/v1/status">Live status ↗</a></span></footer>
   </div>
   <script>
     document.querySelectorAll('pre').forEach((pre) => {

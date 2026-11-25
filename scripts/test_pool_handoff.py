@@ -115,6 +115,22 @@ class PoolHandoffTests(unittest.TestCase):
         buys = [e for e in classify.detect_events(tx, WALLET) if e["side"] == "BUY"]
         self.assertEqual([(e["mint"], e["quote_qty"]) for e in buys], [(TOKEN, 10)])
 
+
+    def test_route_handoff_selects_wallet_traded_mint_as_base(self):
+        tx = json.loads((FIXTURE.parent / "4n5ed855.json").read_text())
+        wallet = "DADDY96nGXz3unXJhBzWRFgmB5kwGkEi6e7VEodneZoy"
+        events = classify.detect_events(tx, wallet)
+        target = [
+            event
+            for event in events
+            if event["mint"] == "C25xCkqxZWuitH7eUL3Zd5Uy8zwxKdy1xa6Ef4U3xMKm"
+        ]
+        self.assertEqual(
+            [(event["type"], event["side"], event["quote_mint"]) for event in target],
+            [("SWAP", "SELL", "98kfF7rmsg1QDUEoCqNE7g7M1FdrTt92TEp2CLzypump")],
+        )
+
+
     def test_ambiguous_pool_handoff_is_rejected(self):
         tx = settlement_tx()
         msg, meta = tx["transaction"]["message"], tx["meta"]

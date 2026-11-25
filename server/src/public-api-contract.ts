@@ -2,8 +2,18 @@ import type { Chain } from './shared/chain.js';
 import type { Tier } from './shared/tier.js';
 
 export interface HistoryPoint { t: number; value: number }
-export interface T100HistoryPoint extends HistoryPoint { peakBalance?: number; troughBalance?: number }
+export interface T100HistoryPoint extends HistoryPoint {
+  peakBalance?: number;
+  troughBalance?: number;
+  peakAt?: number;
+  troughAt?: number;
+}
 export interface BalanceRange { peak: number; trough: number }
+export interface PublicTokenDescription {
+  summary: string;
+  details: string;
+  updated_at?: number;
+}
 export interface PublicToken {
   id: string;
   ca: string;
@@ -14,6 +24,8 @@ export interface PublicToken {
   iconUrl: string | null;
   /** X (Twitter) handle without '@'. */
   xHandle: string | null;
+  /** Latest description for this token; null when not set. */
+  description: PublicTokenDescription | null;
   market: {
     price: number | null;
     marketCap: number | null;
@@ -26,19 +38,21 @@ export interface PublicToken {
   };
   metrics: {
     score: number;
+    /** Score gates still use Nansen FW, not the combined reading below. */
     pass: { fresh: boolean; t100: boolean; lf: boolean };
-    /** Gated Fresh-wallet supply percentage emitted by the dashboard; null when the factor is hidden. */
+    /** Latest Fresh percentage from either source, null when missing or stale. */
     fresh: number | null;
-    /** Ungated measured Fresh-wallet supply percentage. */
+    /** Latest retained Fresh percentage, even if stale. */
     rawFresh: number | null;
     freshCurrent: boolean;
     freshUpdatedAt: number | null;
     t100: { pct: number; multiple: number | null } | null;
     lf: number | null;
-    /** Tracked-wallet holding as a percentage of token supply. */
-    trackedHolding: number;
-    /** Net USD tracked wallets put in over the trailing 24h (buys − sells); may be negative. */
-    trackedInflow: number;
+    /** Displayed-member holding as a percentage of token supply; null if amount/supply is unknown. */
+    trackedHolding: number | null;
+    /** Net USD from displayed members over the trailing 24h; null if any included flow is unresolved. */
+    trackedInflow: number | null;
+    trackedInflowEstimated?: boolean;
     /** Latest 24h buy/sell from a displayed native member; chain-scoped, zero when absent. */
     trackedActivityAt: number;
   };
@@ -51,13 +65,16 @@ export interface PublicWallet { id: string; address: string; chain: Chain; name:
 export interface PublicTrade {
   id: number; walletId: string; ca: string; chain: Chain; ts: number;
   side: 'buy' | 'sell'; amountUsd: number | null; price: number | null; tx: string | null;
+  valuationSource: 'route' | 'cache' | 'estimated' | null; priceAt: number | null;
 }
 export interface PublicActivity {
   chain: Chain; ca: string; from: number; to: number;
-  buys: number; sells: number; buyUsd: number; sellUsd: number; netInflowUsd: number;
+  buys: number; sells: number; buyUsd: number | null; sellUsd: number | null; netInflowUsd: number | null;
+  /** Present when buyUsd or sellUsd includes a historical-price estimate. */
+  estimated?: boolean;
 }
 export interface PublicAlert {
-  id: number; ca: string; chain: Chain; metric: 'fresh' | 't100' | 'trackerBuy';
+  id: number; ca: string; chain: Chain; metric: 'fresh' | 't100' | 'trackerBuy' | 'trackerSell';
   value: number; responseAt: number;
   snapshot: {
     capturedAt: number; symbol: string | null; marketCap: number | null; marketCapAt: number | null;
@@ -68,8 +85,8 @@ export interface PublicAlert {
 export interface PublicTop100Holder {
   address: string;
   percentOwnership: number;
-  balance: number;
-  balanceUsd: number;
+  balance: number | null;
+  balanceUsd: number | null;
   addrType: number;
   isNew: boolean;
   chg24h: number | null;
@@ -78,13 +95,18 @@ export interface PublicTop100Holder {
 export interface PublicTokenDetail {
   ca: string;
   chain: Chain;
-  price: number;
-  supply: number;
-  holders: number;
-  freshSupplyPct: number | null;
+  price: number | null;
+  supply: number | null;
+  holders: number | null;
+  fresh: number | null;
+  rawFresh: number | null;
+  freshCurrent: boolean;
+  freshUpdatedAt: number | null;
   top100SupplyPct: number | null;
   medianHolderAmount: number | null;
   medianHolderUsd: number | null;
+  /** Latest description for this token; null when not set. */
+  description?: PublicTokenDescription | null;
   top100: PublicTop100Holder[];
   snapshotAt: number | null;
 }

@@ -226,17 +226,15 @@ function TelegramRulesSection({
   );
 }
 
-export default function SettingsPanel({ onClose, onSaved, fomo = SHOW_FOMO }: {
+export default function SettingsPanel({ onClose, onSaveThresholds, fomo = SHOW_FOMO }: {
   onClose: () => void;
-  onSaved?: (settings: Settings) => void;
+  onSaveThresholds: (values: NansenThresholds) => void;
   fomo?: boolean;
 }) {
   const [settings, setSettings] = useState<Settings | null>(null);
   const [draft, setDraft] = useState<Draft | null>(null);
   const allFactors = useAllFactors();
   const [signalError, setSignalError] = useState<string | null>(null);
-  const [signalSaved, setSignalSaved] = useState(false);
-  const [signalSaving, setSignalSaving] = useState(false);
   const [scanDraft, setScanDraft] = useState<PeriodicScanSettings | null>(null);
   const [scanError, setScanError] = useState<string | null>(null);
   const [scanSaved, setScanSaved] = useState(false);
@@ -258,7 +256,6 @@ export default function SettingsPanel({ onClose, onSaved, fomo = SHOW_FOMO }: {
           value={draft?.[spec.key] ?? ''}
           onChange={(e) => {
             const raw = e.target.value;
-            setSignalSaved(false);
             setDraft((prev) => (prev ? { ...prev, [spec.key]: grouped ? regroup(raw) : raw } : prev));
           }}
           className="mt-1.5"
@@ -288,28 +285,15 @@ export default function SettingsPanel({ onClose, onSaved, fomo = SHOW_FOMO }: {
     };
   }, []);
 
-  async function submitSignal(e: FormEvent<HTMLFormElement>) {
+  function submitSignal(e: FormEvent<HTMLFormElement>) {
     e.preventDefault();
     if (!draft) return;
     const parsed = parse(draft);
     if (!parsed.ok) {
       setSignalError(parsed.error);
-      setSignalSaved(false);
       return;
     }
-    setSignalSaving(true);
-    setSignalError(null);
-    setSignalSaved(false);
-    try {
-      const next = await dataStore.updateSettings({ ...parsed.values });
-      setSettings(next);
-      onSaved?.(next);
-      setSignalSaved(true);
-    } catch (err) {
-      setSignalError(err instanceof Error ? err.message : String(err));
-    } finally {
-      setSignalSaving(false);
-    }
+    onSaveThresholds(parsed.values);
   }
 
   async function submitPeriodicScan(e: FormEvent<HTMLFormElement>) {
@@ -345,11 +329,10 @@ export default function SettingsPanel({ onClose, onSaved, fomo = SHOW_FOMO }: {
         <section className="rounded-lg border border-line p-4" aria-labelledby="signal-thresholds-title">
           <h3 id="signal-thresholds-title" className="text-sm font-semibold text-ink">Signal thresholds</h3>
           {signalError && <p role="alert" className="mt-2 text-xs text-neg">{signalError}</p>}
-          {signalSaved && <p role="status" className="mt-2 text-xs text-pos">Signal thresholds saved.</p>}
           {!draft ? (
             <p className="mt-3 text-xs text-muted">{signalError ?? 'Loading signal thresholds…'}</p>
           ) : (
-            <form onSubmit={(e) => void submitSignal(e)} className="mt-3">
+            <form onSubmit={submitSignal} className="mt-3">
               <div className="space-y-4">
                 {FIELDS.map((field) => {
                   if (BANDS.some((band) => band.hi === field.key)) return null;
@@ -379,19 +362,18 @@ export default function SettingsPanel({ onClose, onSaved, fomo = SHOW_FOMO }: {
               <div className="mt-4 flex items-center justify-between gap-2">
                 <Button
                   variant="ghost"
-                  disabled={!settings || signalSaving}
+                  disabled={!settings}
                   onClick={() => {
                     if (!settings) return;
                     setDraft(toDraft(settings.defaults));
                     setSignalError(null);
-                    setSignalSaved(false);
                     setAllFactorsFlag(false);
                   }}
                 >
                   Reset to defaults
                 </Button>
-                <Button type="submit" disabled={signalSaving}>
-                  {signalSaving ? 'Saving…' : 'Save signal thresholds'}
+                <Button type="submit">
+                  Save signal thresholds
                 </Button>
               </div>
             </form>

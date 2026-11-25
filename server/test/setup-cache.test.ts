@@ -8,15 +8,16 @@ import {
   cacheKey,
   getSetupCacheEntry,
   getSetupRetry,
+  isSeriesFresh,
   loadSetupCache,
   mergeSetupCacheFiles,
   pruneSetupCache,
   putSetupCacheEntry,
+  recordSetupRetry,
   type SetupCacheEntry,
 } from '../src/setup-cache.js';
 
-const POLL = config.pollSetupMs; // 43_200_000 (config.ts:56) — the freshness/prune clock
-const PRUNE_MAX_AGE = 7 * POLL; // plan §4: entries older than 7×POLL_SETUP_MS are dropped
+const PRUNE_MAX_AGE = Math.max(7 * config.pollSetupMs, config.pollFlowsMs);
 
 /** Fresh temp file path in its own mkdtemp dir — tests never touch a real ./data. */
 function tmpFile(): string {
@@ -166,33 +167,46 @@ test('put leaves no *.tmp behind — success path and blocked-target failure pat
   assert.deepEqual(getSetupCacheEntry('t2', 'sol'), e2);
 });
 
-test('pruneSetupCache drops untracked keys and entries older than 7×POLL_SETUP_MS, and persists', () => {
-  // Given four records around the prune rule
+test('prune retains recent setup data regardless of membership and expires older entries on disk', () => {
   const file = tmpFile();
   loadSetupCache(file);
   const now = Date.now();
-  putSetupCacheEntry(sampleEntry('keepFresh', now)); // tracked + fresh → keep
-  putSetupCacheEntry(sampleEntry('dropUntracked', now)); // not in trackedKeys → drop
-  putSetupCacheEntry(sampleEntry('dropAncient', now - PRUNE_MAX_AGE - 1)); // tracked but too old → drop
-  putSetupCacheEntry(sampleEntry('keepBoundary', now - PRUNE_MAX_AGE)); // exactly 7× → not "older than" → keep
-  const tracked = new Set([
-    cacheKey('keepFresh', 'sol'),
-    cacheKey('dropAncient', 'sol'),
-    cacheKey('keepBoundary', 'sol'),
-  ]);
+  const boundary = now - PRUNE_MAX_AGE;
+  putSetupCacheEntry(sampleEntry('temporarilyUntracked', now));
+  putSetupCacheEntry(sampleEntry('dropAncient', boundary - 1));
+  putSetupCacheEntry(sampleEntry('keepBoundary', boundary));
+  const freshSeriesAt = now - config.pollFlowsMs + 1;
+  putSetupCacheEntry({ ...sampleEntry('freshSeries', boundary - 1), series_at: freshSeriesAt });
 
-  // When pruning
-  const dropped = pruneSetupCache(now, tracked);
+  const tracked = new Set([cacheKey('dropAncient', 'sol'), cacheKey('freshSeries', 'sol')]);
+  assert.equal(pruneSetupCache(now, tracked), 1);
 
-  // Then the map holds exactly the two survivors
-  assert.equal(dropped, 2);
-  assert.notEqual(getSetupCacheEntry('keepFresh', 'sol'), undefined);
-  assert.equal(getSetupCacheEntry('dropUntracked', 'sol'), undefined);
+  const persisted = loadSetupCache(file);
+  assert.equal(persisted.size, 3);
+  assert.ok(getSetupCacheEntry('temporarilyUntracked', 'sol'));
   assert.equal(getSetupCacheEntry('dropAncient', 'sol'), undefined);
-  assert.notEqual(getSetupCacheEntry('keepBoundary', 'sol'), undefined);
+  assert.ok(getSetupCacheEntry('keepBoundary', 'sol'));
+  const fresh = getSetupCacheEntry('freshSeries', 'sol');
+  assert.ok(fresh && isSeriesFresh(fresh, now));
+  assert.equal(isSeriesFresh(fresh, now + 1), false, 'retention does not extend the series TTL');
+});
 
-  // And the file shrank with it (prune persists)
-  assert.equal(loadSetupCache(file).size, 2);
+test('prune preserves retry backoff through temporary untracking and reaps abandoned retries', () => {
+  const file = tmpFile();
+  loadSetupCache(file);
+  const now = Date.now();
+  const tracked = new Set([cacheKey('stillTracked', 'sol')]);
+  const nextAt = now + 60_000;
+  const oldNextAt = now - PRUNE_MAX_AGE - 1;
+  recordSetupRetry('rotates', 'sol', 'series', 3, nextAt);
+  recordSetupRetry('abandoned', 'sol', 'lf', 4, oldNextAt);
+  recordSetupRetry('stillTracked', 'sol', 'lf', 4, oldNextAt);
+
+  pruneSetupCache(now, tracked);
+  loadSetupCache(file);
+  assert.deepEqual(getSetupRetry('rotates', 'sol', 'series'), { misses: 3, nextAt });
+  assert.equal(getSetupRetry('abandoned', 'sol', 'lf'), undefined);
+  assert.deepEqual(getSetupRetry('stillTracked', 'sol', 'lf'), { misses: 4, nextAt: oldNextAt });
 });
 
 test('config: setupCacheFile defaults beside dbPath (prod DB_PATH=/data/… → /data/nansen-cache.json)', () => {

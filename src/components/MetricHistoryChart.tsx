@@ -1,17 +1,13 @@
 import { useEffect, useId, useLayoutEffect, useRef, useState, type PointerEvent as ReactPointerEvent } from 'react';
 import { createPortal } from 'react-dom';
-import { fmtInt, formatTimestamp, pct, usd } from '../lib/format';
+import { fmtDate, fmtInt, formatTimestamp, pct, usd } from '../lib/format';
 import { aggregateHistoryPoints, MAX_CHART_POINTS, type HistoryPoint } from '../lib/chartHistory';
 import { CHART_POINT_HIT_RADIUS, findNearestChartPointIndex, type ChartPointPosition } from '../lib/chartPointHitTest';
 
 type Point = HistoryPoint;
 type Position = { top: number; left: number };
 type ChartTooltipPosition = { top: number; left: number };
-type InteractivePoint = ChartPointPosition & {
-  t: number;
-  value: number;
-  peakBalance?: number;
-  troughBalance?: number;
+type InteractivePoint = ChartPointPosition & Point & {
   sampleCount: number;
   historyIndex: number;
   series: 'primary' | 'secondary';
@@ -49,6 +45,17 @@ const PLOT_RIGHT = 502;
 const PLOT_TOP = 22;
 const PLOT_HEIGHT = 136;
 const balanceFormatter = new Intl.NumberFormat('en-US', { notation: 'compact', maximumFractionDigits: 0 });
+
+function formatBalanceDetail(point: InteractivePoint | undefined): string {
+  if (point?.series !== 'primary') return '';
+  const { peakBalance, troughBalance, peakAt, troughAt } = point;
+  if (peakBalance == null || troughBalance == null || !Number.isFinite(peakBalance)
+    || !Number.isFinite(troughBalance) || peakBalance <= troughBalance) return '';
+  const balance = `T100 balance: ${balanceFormatter.format(peakBalance)} → ${balanceFormatter.format(troughBalance)}`;
+  if (peakAt == null || troughAt == null || !Number.isFinite(peakAt)
+    || !Number.isFinite(troughAt) || peakAt > troughAt) return balance;
+  return `${balance} (${fmtDate(peakAt)} → ${fmtDate(troughAt)})`;
+}
 
 function formatValue(value: number, unit: Props['unit']): string {
   if (unit === 'multiple') return value.toFixed(2);
@@ -179,14 +186,8 @@ export function MetricHistoryChart({
   const decreaseDetail = previousPrimaryPoint && activePointData?.value !== undefined && activePointData.value < previousPrimaryPoint.value
     ? `Decrease: ${formatValue(previousPrimaryPoint.value, unit)} → ${formatValue(activePointData.value, unit)}`
     : '';
-  const balanceDetail = activePointData?.series === 'primary'
-    && activePointData.peakBalance != null
-    && Number.isFinite(activePointData.peakBalance)
-    && activePointData.troughBalance != null
-    && Number.isFinite(activePointData.troughBalance)
-    && activePointData.peakBalance > activePointData.troughBalance
-    ? `T100 balance: ${balanceFormatter.format(activePointData.peakBalance)} → ${balanceFormatter.format(activePointData.troughBalance)}`
-    : '';
+  const balanceDetail = formatBalanceDetail(activePointData);
+  const singleBalanceDetail = interactionPoints.length === 1 ? formatBalanceDetail(interactionPoints[0]) : '';
   const focusPoint = (index: number) => popup.current?.querySelectorAll<SVGCircleElement>('[data-chart-point]')[index]?.focus();
   const updateActivePointFromPointer = (event: ReactPointerEvent<SVGSVGElement>) => {
     const bounds = event.currentTarget.getBoundingClientRect();
@@ -304,7 +305,7 @@ export function MetricHistoryChart({
         ref={popup}
         id={popupId}
         role="tooltip"
-        className={`fixed z-[1000] ${expanded ? 'max-h-[min(960px,calc(100vh-24px))] w-[min(1500px,calc(100vw-24px))]' : 'max-h-[min(320px,calc(100vh-24px))] w-[min(500px,calc(100vw-24px))]'} overflow-auto rounded-lg border border-line bg-surface p-3 text-ink shadow-md`}
+        className={`fixed z-[1000] ${expanded ? 'max-h-[min(960px,calc(100vh-24px))] w-[min(1500px,calc(100vw-24px))]' : 'max-h-[min(320px,calc(100vh-24px))] w-[min(500px,calc(100vw-24px))]'} overflow-auto rounded-lg border border-line bg-surface p-3 text-ink shadow-md ${trigger.current?.closest('.ca-details-modal') ? 'ca-details-modal' : ''}`}
         style={{
           top: position?.top ?? 12,
           left: position?.left ?? 12,
@@ -410,13 +411,7 @@ export function MetricHistoryChart({
         </div> : interactionPoints.length === 1 ? <div className="rounded bg-surface2 px-3 py-3 text-sm text-ink2">
           <p>Only one successful reading is available.</p>
           <p className="mt-1 font-mono">{formatTimestamp(interactionPoints[0]!.t)} · {interactionPoints[0]!.series === 'secondary' && secondaryLabel ? `${secondaryLabel}: ` : ''}{formatValue(interactionPoints[0]!.value, interactionPoints[0]!.series === 'secondary' ? 'usd' : unit)}</p>
-          {interactionPoints[0]!.series === 'primary'
-            && interactionPoints[0]!.peakBalance != null
-            && Number.isFinite(interactionPoints[0]!.peakBalance)
-            && interactionPoints[0]!.troughBalance != null
-            && Number.isFinite(interactionPoints[0]!.troughBalance)
-            && interactionPoints[0]!.peakBalance > interactionPoints[0]!.troughBalance
-            && <p className="mt-1 font-mono">T100 balance: {balanceFormatter.format(interactionPoints[0]!.peakBalance)} → {balanceFormatter.format(interactionPoints[0]!.troughBalance)}</p>}
+          {singleBalanceDetail && <p className="mt-1 font-mono">{singleBalanceDetail}</p>}
         </div> : <p className="rounded bg-surface2 px-3 py-3 text-sm text-ink2">{emptyMessage}</p>}
         {showRefreshStatus && <p className="mt-2 text-xs text-muted">{updatedAt != null && Number.isFinite(updatedAt) ? `Metric refreshed ${formatTimestamp(updatedAt)}.` : 'Refresh time unavailable.'}</p>}
         <p className="mt-1 text-xs text-muted">Snapshots use existing metric updates; opening this chart makes no upstream requests.</p>

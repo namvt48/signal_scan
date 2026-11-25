@@ -40,6 +40,8 @@ CREATE TABLE wallet_trades (
   side TEXT CHECK(side IN ('buy','sell')),
   amount_usd REAL,
   price REAL,
+  valuation_source TEXT,
+  price_at INTEGER,
   tx TEXT,
   source TEXT NOT NULL DEFAULT 'nansen',
   UNIQUE(wallet_id, ca, tx, side),
@@ -74,8 +76,8 @@ function makeLegacyDb(path: string, clan = 'a'): void {
     .prepare('INSERT INTO wallet_token_state (wallet_id, ca, balance_usd, token_amount) VALUES (?, ?, ?, ?)')
     .run('w1', 'ca-1', 12.5, 100);
   legacy
-    .prepare("INSERT INTO wallet_trades (wallet_id, ca, ts, side, amount_usd, price, tx, source) VALUES (?, ?, ?, 'buy', ?, ?, ?, 'watch')")
-    .run('w1', 'ca-1', 1727000000000, 300, 3, 'tx-1');
+    .prepare("INSERT INTO wallet_trades (wallet_id, ca, ts, side, amount_usd, price, valuation_source, price_at, tx, source) VALUES (?, ?, ?, 'buy', ?, ?, 'cache', ?, ?, 'watch')")
+    .run('w1', 'ca-1', 1727000000000, 300, 3, 1726999999000, 'tx-1');
   legacy.close();
 }
 
@@ -108,6 +110,8 @@ test('migration: old prod-shape DB keeps all rows and removes the synthetic clan
     assert.equal(t.side, 'buy');
     assert.equal(t.source, 'watch');
     assert.equal(t.chain, 'sol');
+    assert.equal(t.valuation_source, 'cache');
+    assert.equal(t.price_at, 1726999999000);
 
     // New key shapes.
     const wCols = cols('wallets');

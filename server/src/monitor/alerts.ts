@@ -57,7 +57,7 @@ function parseObservation(raw: unknown): AlertMetricObservation | null {
   const snapshotRaw = field(raw, 'snapshot');
   if (!Number.isSafeInteger(id) || (id as number) <= 0 || typeof ca !== 'string' || ca.length < 1 || ca.length > 128 ||
       typeof chain !== 'string' || !(CHAINS as readonly string[]).includes(chain) ||
-      (metric !== 'fresh' && metric !== 't100' && metric !== 'trackerBuy') || !finite(value) ||
+      (metric !== 'fresh' && metric !== 't100' && metric !== 'trackerBuy' && metric !== 'trackerSell') || !finite(value) ||
       !Number.isSafeInteger(responseAt) || (responseAt as number) <= 0) return null;
   const capturedAt = field(snapshotRaw, 'capturedAt');
   const symbol = field(snapshotRaw, 'symbol');
@@ -96,7 +96,7 @@ function parseObservation(raw: unknown): AlertMetricObservation | null {
   const rawOrigin = field(raw, 'origin');
   const origin = rawOrigin === 'market' || rawOrigin === 'wallet' || rawOrigin === 'fomo'
     ? rawOrigin
-    : metric === 'trackerBuy'
+    : (metric === 'trackerBuy' || metric === 'trackerSell')
       ? trackerBuyer?.address ? 'wallet' : 'fomo'
       : 'market';
   return {
@@ -112,6 +112,7 @@ function parseObservation(raw: unknown): AlertMetricObservation | null {
       marketCap,
       marketCapAt,
       freshPct,
+      ...(metric === 'fresh' && field(snapshotRaw, 'freshSource') === 'gmgn' ? { freshSource: 'gmgn' } : {}),
       t100Multiple,
       ...(holders === undefined ? {} : { holders: holders as number | null }),
       ...(t100First === undefined ? {} : { t100First: t100First as number | null }),
@@ -191,15 +192,18 @@ export class MonitorAlerts {
   ) {}
 
   async tick(): Promise<void> {
-    await this.consumeSource('A', this.config.apiAUrl);
+    for (let page = 0; page < 10; page += 1) {
+      if (!await this.consumeSource('A', this.config.apiAUrl)) break;
+    }
     if (this.config.apiBUrl && this.config.apiBUrl !== this.config.apiAUrl) {
       await this.consumeSource('B', this.config.apiBUrl);
     }
     await this.sendPending();
   }
 
-  private async consumeSource(source: Source, baseUrl: string): Promise<void> {
+  private async consumeSource(source: Source, baseUrl: string): Promise<boolean> {
     const cursor = this.store.alertCursor(source);
+    const notifyNotBeforeMs = source === 'A' ? this.config.alertANotBeforeMs : 0;
     const endpoint = new URL('/api/monitor/alerts', baseUrl);
     endpoint.searchParams.set('afterId', String(cursor));
     endpoint.searchParams.set('limit', String(PAGE_SIZE));
@@ -261,11 +265,16 @@ export class MonitorAlerts {
       stage = 'commit';
       const committedCursor = this.store.commitAlertObservations(
         source, observations, this.rules[source], this.fomoRules[source], pageHighId,
+        notifyNotBeforeMs,
       );
       stage = 'ack';
       await this.acknowledgeSource(baseUrl, committedCursor);
+      return notifyNotBeforeMs > 0 && committedCursor > cursor &&
+        observations.length === PAGE_SIZE &&
+        observations.every((observation) => observation.responseAt < notifyNotBeforeMs);
     } catch (error) {
       console.error(`[monitor] alert feed ${source} failed stage=${stage} error=${describeError(error)}`);
+      return false;
     }
   }
 
@@ -285,6 +294,10 @@ export class MonitorAlerts {
   private async sendPending(): Promise<void> {
     if (!this.bot.configured) return;
     for (const pending of this.store.pendingTelegramAlerts(this.now(), OUTBOX_BATCH_SIZE)) {
+      if (pending.payload.source === 'A' && pending.payload.trigger.responseAt < this.config.alertANotBeforeMs) {
+        this.store.markTelegramAlertSuppressed(pending.alertId, 'before_feed_recovery');
+        continue;
+      }
       if (!this.store.markTelegramAlertSending(pending.alertId)) continue;
       try {
         await this.bot.send(pending.payload, {

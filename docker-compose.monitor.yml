@@ -10,11 +10,12 @@ services:
       MONITOR_DB_PATH: /data/monitor.sqlite3
       MONITOR_API_TOKEN: "${MONITOR_API_TOKEN:?MONITOR_API_TOKEN is required}"
       MONITOR_API_A_URL: http://signal-scan-api-a:3001
+      MONITOR_ALERT_A_NOT_BEFORE_MS: "${MONITOR_ALERT_A_NOT_BEFORE_MS:-0}"
       MONITOR_GATEWAY_URL: http://gateway:8130
       MONITOR_WEB_A_URL: http://signal-scan-web-a/
       MONITOR_CHROME_A_URL: http://signal-scan-chrome-a:3000/pressure
       MONITOR_GATEWAY_CHROME_URL: http://signal-scan-gateway-chrome:3000/pressure
-      MONITOR_PUBLIC_SITE_URL: https://signal-scan.duckdns.org:8443/healthz
+      MONITOR_PUBLIC_SITE_URL: "${MONITOR_PUBLIC_SITE_URL:-http://167.86.101.228:8443/healthz}"
       MONITOR_FOMO_HEARTBEAT_PATH: /run/watcher-heartbeats/fomo
       MONITOR_WALLET_HEARTBEAT_PATH: /run/watcher-heartbeats/wallet
       MONITOR_NANSEN_WARN_REMAINING: "${MONITOR_NANSEN_WARN_REMAINING:-2}"
@@ -26,6 +27,7 @@ services:
       TELEGRAM_CHAT_ID: "${TELEGRAM_CHAT_ID:-}"
       TELEGRAM_ALERT_THREAD_ID: "${TELEGRAM_ALERT_THREAD_ID:-}"
       TELEGRAM_PERIODIC_CHAT_ID: "${TELEGRAM_PERIODIC_CHAT_ID:-}"
+      TELEGRAM_RESOURCE_CHAT_ID: "${TELEGRAM_RESOURCE_CHAT_ID:-}"
     ports:
       - "127.0.0.1:8126:8126"
     volumes:

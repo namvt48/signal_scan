@@ -7,7 +7,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { config } from '../src/config.js';
 import { DoorPool, setPoolForTest, type DoorConn, type DoorHttpResponse } from '../src/crawl.js';
-import { getTokenState, insertTrackedCa, open } from '../src/db.js';
+import { getDb, getTokenState, insertTrackedCa, open, upsertNansenSeries } from '../src/db.js';
 import { updateTokenAnalytics, updateTokenMetrics } from '../src/ingest.js';
 import { refreshSeries, setPollerDeps } from '../src/poller.js';
 import { NANSEN_HOURLY_STATS_URL, type HourlyStatsRow, type TgmFlowsRow, type TokenFlowsClient } from '../src/providers/nansen.js';
@@ -165,6 +165,30 @@ test('LF still fetched while genesis_bal is unknown (first pass keeps working)',
   assert.equal(getTokenState(CA, CHAIN)?.genesis_bal, 900, 'LF = the series leftmost (deploy-clamped)');
 });
 
+test('LF pause skips a due exchange query but refreshes T100 and preserves existing LF', async (t) => {
+  const previous = config.nansenLfPaused;
+  config.nansenLfPaused = true;
+  t.after(() => { config.nansenLfPaused = previous; });
+  open(':memory:');
+  loadSetupCache(join(mkdtempSync(join(tmpdir(), 'lf-paused-')), 'nansen-cache.json'));
+  const now = Date.now();
+  const deployedAt = Math.floor(now / DAY) * DAY - 9 * DAY;
+  updateTokenMetrics(CA, CHAIN, { supply: 1_000_000_000, deployedAt });
+  updateTokenAnalytics(CA, CHAIN, { genesisBal: 120 });
+  const cached = staleEntryWithLf(now, deployedAt);
+  putSetupCacheEntry(cached);
+  installFakeFlows(flowRows([[9, 900], [1, 600], [0, 700]], deployedAt + 9 * DAY));
+
+  await refreshSeries(CA, CHAIN);
+
+  assert.equal(seriesCalls, 1);
+  assert.equal(exchangeCalls, 0, 'the hourly LF anchor is due to be re-fetched at daily resolution');
+  assert.equal(getTokenState(CA, CHAIN)?.t100_multiple, 1.5);
+  assert.equal(getTokenState(CA, CHAIN)?.genesis_bal, 120);
+  assert.deepEqual(getSetupCacheEntry(CA, CHAIN)?.exchange, cached.exchange);
+  assert.equal(getSetupCacheEntry(CA, CHAIN)?.lf_rule, 'bucket-hour-v2');
+});
+
 const SI_DEPLOYED_AT = Date.parse('2026-09-21T15:44:55.000Z');
 const SI_NOW = Date.parse('2026-10-05T09:00:00.000Z');
 const SI_DAILY_LF = 58_804_652.770357996;
@@ -296,4 +320,38 @@ test('fresh LF-only cache restores DB LF without upstream reads or changing othe
   assert.equal(after.genesis_bal, SI_DAILY_LF);
   assert.deepEqual({ ...after, genesis_bal: before.genesis_bal }, before);
   assert.equal(calls.length, 0);
+});
+
+test('a historical balance discontinuity is replayable but cannot trigger a T100 alert', async (t) => {
+  let now = SI_NOW;
+  t.mock.method(Date, 'now', () => now);
+  open(':memory:');
+  loadSetupCache(join(mkdtempSync(join(tmpdir(), 't100-audit-')), 'cache.json'));
+  updateTokenMetrics(CA, CHAIN, { supply: 1_000_000_000, deployedAt: now - 5 * DAY });
+  updateTokenAnalytics(CA, CHAIN, { t100Multiple: 1.04, genesisBal: 120 }, now - DAY);
+  const old = flowRows([[5, 840], [4, 820], [3, 810], [2, 800], [1, 800]], now);
+  upsertNansenSeries(CA, CHAIN, 'month', old.map(r => ({ t: r.date!, total: r.token_amount! })), now - DAY);
+  const fresh = flowRows([[5, 430], [4, 400], [3, 380], [2, 300], [1, 310]], now);
+  installFakeFlows(fresh);
+
+  await refreshSeries(CA, CHAIN);
+
+  const db = getDb();
+  assert.equal(getTokenState(CA, CHAIN)?.t100_multiple, 430 / 300);
+  assert.equal(db.prepare("SELECT COUNT(*) AS n FROM alert_metric_observations WHERE metric = 't100'").pluck().get(), 1);
+  const record = db.prepare('SELECT status, payload_json FROM t100_fetch_evidence WHERE ca = ? AND chain = ?').get(CA, CHAIN) as {
+    status: string; payload_json: string;
+  };
+  assert.equal(record.status, 'review');
+  const evidence = JSON.parse(record.payload_json);
+  assert.equal(evidence.endpoint, '/api/v1/tgm/flows');
+  assert.deepEqual(evidence.series, fresh.map(r => ({ date: r.date, token_amount: r.token_amount })));
+  assert.equal(evidence.drawdown.multiple, 430 / 300);
+  assert.equal(evidence.drawdown.troughAt, now - 2 * DAY);
+
+  now += config.pollFlowsMs + 1;
+  await refreshSeries(CA, CHAIN, 't100');
+  assert.equal(db.prepare('SELECT status FROM t100_alert_gate WHERE ca = ? AND chain = ?').pluck().get(CA, CHAIN), 'review');
+  assert.equal(db.prepare("SELECT COUNT(*) FROM t100_fetch_evidence WHERE status = 'review'").pluck().get(), 2);
+  assert.equal(db.prepare("SELECT COUNT(*) FROM alert_metric_observations WHERE metric = 't100'").pluck().get(), 1);
 });

@@ -21,10 +21,12 @@ _supply: dict[str, float | None] = {}
 _sol_px = {"v": 0.0}
 
 
-def sol_price() -> float:
+def sol_price() -> float | None:
     if not _sol_px["v"]:
-        _sol_px["v"] = token_info(WSOL)[1] or 100.0
-    return _sol_px["v"]
+        px = token_info(WSOL)[1]
+        if px > 0 and math.isfinite(px):
+            _sol_px["v"] = px
+    return _sol_px["v"] or None
 
 
 # GMGN token/info giờ đi QUA gateway (T16): gateway là single writer — nó giữ
@@ -121,21 +123,20 @@ def _price_from_pairs(pairs, mint):
 
 
 def token_info(mint, chain="sol"):
-    """(symbol, price_usd) qua DexScreener (mặc định, như trước); GMGN chỉ khi bật
-    QUOTE_SOURCE=gmgn. Cache trong process. Lookup THẤT BẠI
-    chỉ cache 60s rồi retry; lookup THÀNH CÔNG hết hạn sau _INFO_TTL_S để một giá
-    rác không sống tới hết process. Entry seed thẳng vào _info (test) không có mốc
-    thời gian ⇒ hit vĩnh viễn, không bao giờ gọi mạng."""
-    # Khoá cache chain-aware: cùng một 0x address trên base và bsc là 2 token khác
-    # nhau (plan evm-base-bsc §1.3) ⇒ CA EVM khoá "<chain>:<ca>". Sol giữ khoá TRẦN
-    # = mint ⇒ hành vi cũ (và seed _info[mint] của test) y nguyên.
+    """Return cached (symbol, price), retaining good values across failed refreshes."""
+    # Sol keeps the legacy bare-mint key; EVM addresses are chain-specific.
     key = mint if chain == "sol" else f"{chain}:{mint}"
     now = time.time()
     if key in _info:
-        if key not in _info_at:
+        if key not in _info_at and key not in _info_miss:
             return _info[key]  # seed (test/fixture) — hit vĩnh viễn
-        retry_fail = key in _info_miss and now - _info_miss[key] >= _INFO_RETRY_S
-        if not retry_fail and now - _info_at[key] < _INFO_TTL_S:
+        if key in _info_miss and now - _info_miss[key] < _INFO_RETRY_S:
+            return _info[key]
+        if (
+            key in _info_at
+            and key not in _info_miss
+            and now - _info_at[key] < _INFO_TTL_S
+        ):
             return _info[key]
     sym, px = None, 0.0
     if _use_gmgn():
@@ -150,12 +151,13 @@ def token_info(mint, chain="sol"):
             sym, px = _price_from_pairs(d.get("pairs") or [], mint)
         except Exception:
             pass
-    if sym:
+    if sym and isinstance(px, (int, float)) and math.isfinite(px) and px > 0:
         _info[key] = (sym, px)
         _info_at[key] = now
         _info_miss.pop(key, None)
     else:
-        _info[key] = (mint[:6] + "…", px)
+        if key not in _info or _info[key][1] <= 0:
+            _info[key] = (sym or mint[:6] + "…", 0.0)
         _info_miss[key] = now
     time.sleep(0.1)
     return _info[key]
@@ -182,16 +184,15 @@ def _warm_prices(tx) -> None:
     rows = (meta.get("preTokenBalances") or []) + (meta.get("postTokenBalances") or [])
     for b in rows:
         m = b.get("mint")
-        if not m or m in quotes_map or m in _info:
+        if not m or m in quotes_map:
             continue
         try:
             token_info(m)
         except Exception:
             pass
-    if not _sol_px["v"]:
-        try:
-            px = token_info(WSOL)[1]
-            if px:
-                _sol_px["v"] = px
-        except Exception:
-            pass
+    try:
+        px = token_info(WSOL)[1]
+        if px > 0 and math.isfinite(px):
+            _sol_px["v"] = px
+    except Exception:
+        pass

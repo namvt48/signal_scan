@@ -8,14 +8,14 @@ import { assembleSignals } from '../src/signals.js';
 import type { MarketDataProvider } from '../src/providers/provider.js';
 
 const CA = 'F8aonWAvmijvWekzrE7LSdTEzwh8ahAkCv6kCMBGdZks';
-const BOUNDED_CA = `${CA}-bounded`;
+const HISTORY_CA = `${CA}-full-history`;
 const EMPTY_CA = `${CA}-empty`;
 const FIRST_ADD_CA = `${CA}-first-add`;
 const NON_GMGN_CA = `${CA}-nansen`;
 
 before(() => {
   open(':memory:');
-  for (const address of [CA, BOUNDED_CA, EMPTY_CA, FIRST_ADD_CA, NON_GMGN_CA]) {
+  for (const address of [CA, HISTORY_CA, EMPTY_CA, FIRST_ADD_CA, NON_GMGN_CA]) {
     insertTrackedCa({ address, chain: 'sol', note: '' });
   }
 });
@@ -154,16 +154,24 @@ test('first-add without a trusted quote stores MC as unknown, not zero', () => {
   assert.equal(assembleSignals().find((row) => row.ca === FIRST_ADD_CA)?.marketCap, undefined);
 });
 
-test('market cap history is bounded and unknown values do not create samples', () => {
-  updateTokenMetrics(BOUNDED_CA, 'sol', { marketCap: 0 });
-  for (let value = 1; value <= 110; value += 1) {
-    updateTokenMetrics(BOUNDED_CA, 'sol', { marketCap: value });
+test('market cap history keeps every sample beyond the former limit and ignores unknown values', () => {
+  const expected = Array.from({ length: 300 }, (_, value) => ({ t: 1_000 + value, value }));
+  for (const point of expected) {
+    updateTokenMetrics(HISTORY_CA, 'sol', { marketCap: point.value }, point.t);
   }
-  const history = JSON.parse(getTokenState(BOUNDED_CA, 'sol')?.market_cap_history_json ?? '[]') as { t: number; value: number }[];
-  assert.equal(history.length, 96);
-  assert.equal(history[0]?.value, 15);
-  assert.equal(history.at(-1)?.value, 110);
+  const history = JSON.parse(getTokenState(HISTORY_CA, 'sol')?.market_cap_history_json ?? '[]');
+  assert.deepEqual(history, expected);
 
   updateTokenMetrics(EMPTY_CA, 'sol', { price: 1 });
   assert.equal(getTokenState(EMPTY_CA, 'sol')?.market_cap_history_json, null);
+});
+
+test('unchanged market cap readings within one second retain both observation times', () => {
+  const ca = `${CA}-unchanged`;
+  updateTokenMetrics(ca, 'sol', { marketCap: 100 }, 1_000);
+  updateTokenMetrics(ca, 'sol', { marketCap: 100 }, 1_001);
+  assert.deepEqual(JSON.parse(getTokenState(ca, 'sol')?.market_cap_history_json ?? '[]'), [
+    { t: 1_000, value: 100 },
+    { t: 1_001, value: 100 },
+  ]);
 });

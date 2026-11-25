@@ -100,13 +100,63 @@ def _handle_tx(tx, sig, wallets, st, provenance="live") -> bool:
         for event in fresh:
             key = (sig, wallet, event.get("mint"), event.get("side"), event.get("step"))
             _emitted.add(key)
-            print(fmt(event), flush=True)
+            event.pop("_route_index", None)
             jl_write(event)
     return complete
+
+def _intermediate_route_hops(events: list[dict[str, Any]]) -> set[int]:
+    """Return BUY hops that feed another swap and lead to a terminal BUY mint."""
+    routes: dict[tuple[str, str, int], dict[str, set[str]]] = {}
+    buys: dict[tuple[str, str, int], list[dict[str, Any]]] = {}
+    for event in events:
+        if event.get("type") != "SWAP" or not isinstance(event.get("_route_index"), int):
+            continue
+        key = (event["wallet"], event["sig"], event["_route_index"])
+        graph = routes.setdefault(key, {})
+        mint, quote = event.get("mint"), event.get("quote_mint")
+        if not mint or not quote:
+            continue
+        if event.get("side") == "BUY":
+            buys.setdefault(key, []).append(event)
+            graph.setdefault(mint, set())
+            if quote not in _MAJOR_MINTS:
+                graph.setdefault(quote, set()).add(mint)
+        elif event.get("side") == "SELL":
+            graph.setdefault(mint, set())
+            if quote not in _MAJOR_MINTS:
+                graph.setdefault(mint, set()).add(quote)
+
+    intermediate: set[int] = set()
+    for key, graph in routes.items():
+        terminals = {
+            event["mint"]
+            for event in buys.get(key, [])
+            if event.get("mint") in graph and not graph[event["mint"]]
+        }
+        if not terminals:
+            continue
+        reaches_terminal = set(terminals)
+        changed = True
+        while changed:
+            changed = False
+            for mint, outputs in graph.items():
+                if mint not in reaches_terminal and outputs & reaches_terminal:
+                    reaches_terminal.add(mint)
+                    changed = True
+        intermediate.update(
+            id(event)
+            for event in buys.get(key, [])
+            if event.get("mint") not in _MAJOR_MINTS
+            and event.get("mint") in reaches_terminal
+            and graph.get(event.get("mint"))
+        )
+    return intermediate
+
 
 def _aggregate_watch_hops(events: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """One row per (wallet, tx, CA, side), carrying closed-route buy cost."""
     route_costs = _route_costs(events)
+    intermediate_hops = _intermediate_route_hops(events)
     base_deltas: dict[tuple[str, str, str], float] = {}
     base_seen: set[tuple[str, str, str]] = set()
     base_unknown: set[tuple[str, str, str]] = set()
@@ -153,26 +203,59 @@ def _aggregate_watch_hops(events: list[dict[str, Any]]) -> list[dict[str, Any]]:
         base_nonzero = abs(base_deltas.get(delta_key, 0.0)) > 1e-9
         if (base_zero or quote_zero) and not base_nonzero and delta_key not in quote_nonzero:
             zero_net_sells.add(delta_key)
+    sell_mints = {
+        (event["wallet"], event["sig"], event.get("mint"))
+        for event in events
+        if event.get("type") == "SWAP" and event.get("side") == "SELL"
+    }
     grouped: dict[tuple[str, str, str, str], dict[str, Any]] = {}
     for hop in events:
         side = hop.get("side")
+        if id(hop) in intermediate_hops:
+            continue
         if side == "SELL" and (hop["wallet"], hop["sig"], hop["mint"]) in zero_net_sells:
             continue
-        if hop.get("type") != "SWAP" or not (
-            side == "SELL" or (side == "BUY" and (hop.get("qty_net") or 0) > 0)
-        ):
+        if hop.get("type") != "SWAP" or side not in ("BUY", "SELL"):
             continue
+        if side == "BUY":
+            delta = hop.get("qty_net")
+            if not isinstance(delta, (int, float)) or isinstance(delta, bool):
+                continue
+            if delta <= 0 and (hop["wallet"], hop["sig"], hop["mint"]) not in sell_mints:
+                continue
         key = (hop["wallet"], hop["sig"], hop["mint"], side)
         trade = grouped.get(key)
         if trade is None:
-            trade = {**hop, "qty": 0.0, "quote_usd": 0.0, "_net_qty": 0.0}
+            trade = {
+                **hop,
+                "qty": 0.0,
+                "quote_usd": 0.0,
+                "_net_qty": 0.0,
+                "_quote_usd_unknown": False,
+            }
             trade.pop("quote_qty", None)
             trade.pop("unit_price", None)
             grouped[key] = trade
         if side == "BUY":
             trade["_net_qty"] += hop.get("qty_net") or 0.0
         trade["qty"] += hop.get("qty") or 0.0
-        trade["quote_usd"] += hop.get("quote_usd") or 0.0
+        hop_usd = hop.get("quote_usd")
+        if (
+            isinstance(hop_usd, (int, float))
+            and not isinstance(hop_usd, bool)
+            and math.isfinite(hop_usd)
+            and hop_usd > 0
+        ):
+            trade["quote_usd"] += hop_usd
+        else:
+            trade["_quote_usd_unknown"] = True
+        if hop.get("valuation_source"):
+            if trade.get("valuation_source") == "cache" or hop["valuation_source"] == "cache":
+                trade["valuation_source"] = "cache"
+            else:
+                trade["valuation_source"] = "route"
+            times = [value for value in (trade.get("price_at"), hop.get("price_at")) if value]
+            trade["price_at"] = min(times) if times else None
     # A final token can arrive as the quote side of a SELL without any base-side
     # BUY event. Its owner net delta is the exact token quantity for that row.
     for hop in events:
@@ -197,12 +280,28 @@ def _aggregate_watch_hops(events: list[dict[str, Any]]) -> list[dict[str, Any]]:
             "side": "BUY",
             "qty": qty_net,
             "qty_net": qty_net,
+            "_net_qty": 0.0,
             "quote_mint": hop.get("mint"),
             "quote_sym": hop.get("sym"),
             "quote_qty": hop.get("qty"),
-            "quote_usd": route_costs.get(mint, hop.get("quote_usd") or 0.0),
+            "quote_usd": route_costs.get(mint, hop.get("quote_usd")),
             "amount_basis": "route_cost",
-            "_net_qty": qty_net,
+            "valuation_source": (
+                hop.get("valuation_source")
+                if hop.get("valuation_source") == "cache"
+                else "route" if mint in route_costs else hop.get("valuation_source")
+            ),
+            "price_at": (
+                hop.get("price_at")
+                if hop.get("valuation_source") == "cache"
+                else hop.get("ts_epoch_ms")
+            ),
+            "_quote_usd_unknown": not (
+                isinstance(hop.get("quote_usd"), (int, float))
+                and not isinstance(hop.get("quote_usd"), bool)
+                and math.isfinite(hop["quote_usd"])
+                and hop["quote_usd"] > 0
+            ),
         }
     for trade in grouped.values():
         if trade["side"] == "BUY":
@@ -210,7 +309,22 @@ def _aggregate_watch_hops(events: list[dict[str, Any]]) -> list[dict[str, Any]]:
                 trade["qty"] = trade["_net_qty"]
             if trade["mint"] in route_costs:
                 trade["quote_usd"] = route_costs[trade["mint"]]
+                if trade.get("valuation_source") != "cache":
+                    trade["valuation_source"] = "route"
+                    trade["price_at"] = trade.get("ts_epoch_ms")
+            elif trade["_quote_usd_unknown"]:
+                trade["quote_usd"] = None
+        elif trade["_quote_usd_unknown"]:
+            trade["quote_usd"] = None
+        trade["usd_pending"] = not (
+            isinstance(trade.get("quote_usd"), (int, float))
+            and not isinstance(trade.get("quote_usd"), bool)
+            and math.isfinite(trade["quote_usd"])
+            and trade["quote_usd"] > 0
+        )
         trade.pop("_net_qty", None)
+        trade.pop("_quote_usd_unknown", None)
+        trade.pop("_route_index", None)
     return list(grouped.values())
 
 
@@ -247,9 +361,10 @@ def _route_take(
 
 
 def _route_costs(events: list[dict[str, Any]]) -> dict[str, float]:
-    """Return the gross acquisition cost carried into each mint."""
+    """Return gross acquisition costs only when every contributing leg is valued."""
     inventory: dict[str, tuple[float, float | None]] = {}
     buy_costs: dict[str, float] = {}
+    unknown_costs: set[str] = set()
     ordered = sorted(events, key=lambda e: e.get("step") or 0)
     for event in ordered:
         if event.get("type") != "SWAP":
@@ -259,7 +374,14 @@ def _route_costs(events: list[dict[str, Any]]) -> dict[str, float]:
         qty = float(event.get("qty") or 0.0)
         quote_qty = float(event.get("quote_qty") or 0.0)
         usd = event.get("quote_usd")
-        usd = float(usd) if isinstance(usd, (int, float)) else None
+        usd = (
+            float(usd)
+            if isinstance(usd, (int, float))
+            and not isinstance(usd, bool)
+            and math.isfinite(usd)
+            and usd > 0
+            else None
+        )
         if not mint or not quote_mint or qty <= 0:
             continue
         if event.get("side") == "BUY":
@@ -273,6 +395,8 @@ def _route_costs(events: list[dict[str, Any]]) -> dict[str, float]:
                 cost = None
             else:
                 cost = usd
+            if cost is None:
+                unknown_costs.add(mint)
             if cost is not None:
                 buy_costs[mint] = buy_costs.get(mint, 0.0) + cost
             _route_add(inventory, mint, qty, cost)
@@ -288,8 +412,11 @@ def _route_costs(events: list[dict[str, Any]]) -> dict[str, float]:
                 cost = usd
             if cost is not None:
                 buy_costs[quote_mint] = buy_costs.get(quote_mint, 0.0) + cost
+                unknown_costs.discard(quote_mint)
+            else:
+                unknown_costs.add(quote_mint)
             _route_add(inventory, quote_mint, quote_qty, cost)
-    return buy_costs
+    return {mint: cost for mint, cost in buy_costs.items() if mint not in unknown_costs}
 
 
 # T7 §5.8: tham số getBlock cố định của block feed (hoist ra module để

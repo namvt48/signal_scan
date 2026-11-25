@@ -3,17 +3,26 @@
 // up against the rate limiter. ONE shared provider instance — constructing a
 // provider per sweep would double the leaky buckets.
 
+import { createHash, randomUUID } from 'node:crypto';
+import { readFileSync } from 'node:fs';
+import { chainSlugs } from './shared/chain-slugs.js';
+import { historicalT100Drift, previousT100Series, type T100QueryEvidence } from './t100-evidence.js';
 import { configureFomoDiscovery, enqueueAllFomoDiscoveries, fomoDiscoverySweep, isFomoDiscoveryPending } from './fomo-balance-discovery.js';
 import { configureWalletDiscovery, enqueueWalletDiscoveriesForCas, pendingWalletDiscoveryPairs, walletDiscoverySweep, serializeWalletHoldings, startWalletDiscovery } from './wallet-holdings-discovery.js';
 import { pruneDiscoveryTargets } from './wallet-discovery-state.js';
 import { runAlitaFollowSync } from './fomo-follow-sync.js';
 import { CA_INFLOW_WINDOW_MS, SNAPSHOT_RETENTION_MS, TRACKED_BY_WINDOW_MS, config } from './config.js';
+import { firstDueMissingDashboardMetric } from './dashboard-fill.js';
+import { reconcileFomoBalancePositions } from './fomo-position-reconciliation.js';
+import { saveFomoBalanceOutcome } from './fomo-balance-retry.js';
 import { canonicalCa, type Chain } from './shared/chain.js';
 import {
   deleteSnapshotsBefore,
   deactivateTrackedCasByIds,
   findTrackedCa,
   getWallet,
+  getDb,
+  getNansenSeries,
   getSetting,
   setSetting,
   getTokenState,
@@ -53,9 +62,10 @@ import {
   type MetricPollReservation,
   type TokenStateRow,
   type WalletRow,
+  pruneOverpricedTrackedCas,
 } from './db.js';
 import { replaceWalletBalances, restoreTokenLf, updateNansenHolders, updateTokenAnalytics, updateTokenMetrics, updateTokenIconIfMissing, upsertTokenInfo, clearCurrentMarketQuote, recomputeMarketCap } from './ingest.js';
-import { fetchFomoBalances, fetchFomoSwaps, fetchFomoTradeDetail, matchFomoBuySwaps, recordFomoApiDeferred } from './fomo-api.js';
+import { fetchFomoBalances, fetchFomoSwaps, fetchFomoTradeDetail, getFomoSupportedChains, matchFomoBuySwaps, recordFomoApiDeferred } from './fomo-api.js';
 import type { FomoApiOutcome, FomoPosition, FomoSwap } from './fomo-api.js';
 import type { BalancePoint } from './crawl.js';
 import {
@@ -73,7 +83,7 @@ import {
   stampSetupCacheField,
   type SetupCacheEntry,
 } from './setup-cache.js';
-import { type NansenApiClient, type BalanceRange, type StatWindow, type TgmFlowsRow, type TokenFlowsClient } from './providers/nansen.js';
+import { NANSEN_FLOWS_PATH, type NansenApiClient, type BalanceRange, type StatWindow, type TgmFlowsRow, type TokenFlowsClient } from './providers/nansen.js';
 import { exchangeAnchorLf, RUNG_SPAN_DAYS, seriesReachesStart, t100Mdd } from './snapshot.js';
 import { nansenScore } from './signals.js';
 import { trackFomoWalletFromTx } from './fomo-holdings.js';
@@ -85,6 +95,7 @@ import { fetchTokenMeta, validatedIconUrl, type DexTokenMeta } from './providers
 import { GatewayTransportError } from './gateway-client.js';
 import { log } from './log.js';
 import { NansenDoorError } from './shared/nansen-door.js';
+import { cacheGmgnFw } from './gmgn-fw.js';
 
 interface PollTask {
   name: string;
@@ -282,6 +293,7 @@ function cacheSharedMarketResponse(
     ca, chain, GMGN_MARKET_CACHE_KIND, responseAt,
     responseAt + MIN_MARKET_CAP_QUERY_INTERVAL_MS, patch,
   );
+  cacheGmgnFw(ca, chain, responseAt, patch.gmgnFreshPct);
   saveMetricPollResponse(
     ca, chain, 'essential', responseAt,
     responseAt + metricInterval('essential', MIN_MARKET_CAP_QUERY_INTERVAL_MS),
@@ -802,12 +814,14 @@ function setupRetryDelayMs(misses: number): number {
   return Math.min(SETUP_RETRY_MAX_MS, Math.max(SETUP_RETRY_MIN_MS, config.pollSetupRetryMs * 2 ** misses));
 }
 
-function retryLater(ca: string, chain: Chain, field: SetupField): void {
+function retryLater(ca: string, chain: Chain, field: SetupField, detail?: { reason: string; points: number; t100Points: number }): void {
   const now = Date.now();
   const misses = (getSetupRetry(ca, chain, field)?.misses ?? 0) + 1;
-  const delay = isTooNewToken(ca, chain, now) ? config.newTokenRetryMs : setupRetryDelayMs(misses);
-  recordSetupRetry(ca, chain, field, misses, now + delay);
-  log.info('[collector] setup_retry', { ca, chain, dataset: field, misses, nextAllowedAt: now + delay });
+  const tooNew = isTooNewToken(ca, chain, now);
+  const delay = tooNew ? config.newTokenRetryMs : setupRetryDelayMs(misses);
+  const nextAt = now + delay;
+  recordSetupRetry(ca, chain, field, misses, nextAt);
+  log.info('[collector] setup_retry', { ca, chain, dataset: field, misses, nextAllowedAt: nextAt, ...detail });
 }
 
 function owesInfo(ca: string, chain: Chain, now: number): boolean {
@@ -818,10 +832,13 @@ function owesInfo(ca: string, chain: Chain, now: number): boolean {
 
 function owesSeries(ca: string, chain: Chain, now: number): boolean {
   const cached = getSetupCacheEntry(ca, chain);
-  return (!cached || !isSeriesFresh(cached, now)) && retryReady(ca, chain, 'series', now);
+  // `series_at` only proves history rows arrived; a one-point series may not yield T100.
+  const t100Missing = getTokenState(ca, chain)?.t100_multiple == null;
+  return (!cached || !isSeriesFresh(cached, now) || t100Missing) && retryReady(ca, chain, 'series', now);
 }
 
 function owesLf(ca: string, chain: Chain, now: number): boolean {
+  if (config.nansenLfPaused) return false;
   const st = getTokenState(ca, chain);
   const cached = getSetupCacheEntry(ca, chain);
   if (!st?.deployed_at || !retryReady(ca, chain, 'lf', now)) return false;
@@ -832,6 +849,7 @@ function owesLf(ca: string, chain: Chain, now: number): boolean {
 function needsSetup(c: CaTarget, now: number): boolean {
   return owesInfo(c.address, c.chain, now) || owesSeries(c.address, c.chain, now) || owesLf(c.address, c.chain, now);
 }
+
 
 /** Too young to retry fast: Nansen indexes a fresh mint only after some hours, so
  * a token whose age — deployed_at, or the CA's added_at while deploy is unknown —
@@ -921,10 +939,8 @@ export async function setupSweep(provider: MarketDataProvider): Promise<void> {
     log.info('[collector] setup_pass_finish', { selected: cas.length, runMs: Date.now() - now });
   });
   deleteSnapshotsBefore(now - SNAPSHOT_RETENTION_MS);
-  // File-cache prune (plan setup-fill-on-add §4): drop entries whose CA left the
-  // queue or aged past 7 cadences; the empty-set guard inside pruneSetupCache
-  // keeps a just-reset DB from wiping the whole file.
-  // Re-read tracked keys after awaits so a token added mid-pass keeps its cache.
+  // Cache data survives membership churn. Re-read membership after awaits so
+  // pruning abandoned retry state does not mistake a mid-pass add for an inactive CA.
   const trackedKeysNow = new Set(listTrackedCas().map((c) => cacheKey(c.address, c.chain)));
   const dropped = pruneSetupCache(Date.now(), trackedKeysNow);
   if (dropped > 0) log.info(`[setup-cache] pruned ${dropped} entries`);
@@ -1001,7 +1017,7 @@ export function getSetupFreshnessStats(now: number, staleAfterMs: number): Setup
  * previous T100) and never fails the pass.
  */
 /** One series fetch — points plus the window metadata the file cache stores. */
-type SeriesAttempt = { rows: TgmFlowsRow[]; points: BalancePoint[] } | { why: string };
+type SeriesAttempt = { rows: TgmFlowsRow[]; points: BalancePoint[]; query: T100QueryEvidence } | { why: string };
 
 interface SeriesFetch {
   points: BalancePoint[];
@@ -1011,12 +1027,16 @@ interface SeriesFetch {
   window: string;
   /** T100 max-drawdown candidates — the primary's RAW rows, deploy-day clamped. */
   t100: BalancePoint[];
+  query: T100QueryEvidence;
+  rows: TgmFlowsRow[];
+  deployDayFloor: number | null;
 }
 
 /** Analytics retention: T100 (and the chart/file cache fed by the same fetch) only
  * see the last 365 days. Kept in step with the FE's widest rung (`RUNG_SPAN_DAYS.year`)
  * and comfortably inside the wire's ~1000-row budget. */
 const SERIES_MAX_WINDOW_DAYS = 365;
+const collectorBuild = createHash('sha256').update(readFileSync(new URL(import.meta.url))).digest('hex');
 
 async function seriesAtRung(ca: string, chain: Chain, signal?: AbortSignal): Promise<SeriesFetch | undefined> {
   const client = flowsClient();
@@ -1038,12 +1058,22 @@ async function seriesAtRung(ca: string, chain: Chain, signal?: AbortSignal): Pro
     // AFTER the response, so the request itself may start EARLIER than the deploy.
     const attempt = async (reqFrom: number): Promise<SeriesAttempt> => {
       if (signal?.aborted || !marketWorkAllowed(ca, chain, 'series')) return { why: 'inactive_or_aborted' };
+      const query = {
+        id: randomUUID(),
+        endpoint: NANSEN_FLOWS_PATH,
+        label: 'top_100_holders' as const,
+        from: new Date(reqFrom).toISOString(),
+        to: new Date(end).toISOString(),
+        collectorBuild,
+        apiChain: chainSlugs(chain).nansen,
+      };
+      log.info('[collector] t100_query', { ca, chain, ...query });
       const rows = await client.tokenFlows({
-        chain,
-        token_address: ca,
-        date: { from: new Date(reqFrom).toISOString(), to: new Date(end).toISOString() },
-        label: 'top_100_holders',
+        chain, token_address: ca, date: { from: query.from, to: query.to }, label: query.label,
       }, signal);
+      const receivedAt = Date.now();
+      const result = { ...query, receivedAt, bucketCount: rows.length };
+      log.info('[collector] t100_response', { ca, chain, ...result });
       // Clamp the pre-genesis constant back-fill out before anchoring.
       const points = flowsToPoints(rows).filter((p) => {
         const t = typeof p.t === 'number' ? p.t : Date.parse(p.t);
@@ -1051,7 +1081,7 @@ async function seriesAtRung(ca: string, chain: Chain, signal?: AbortSignal): Pro
       });
       if (!seriesReachesStart(points, from)) return { why: 'n=' + points.length };
       if (isBackFill(rows)) return { why: 'back-fill n=' + rows.length };
-      return { rows, points };
+      return { rows, points, query: result };
     };
     // Span drives granularity (<8d → hourly, ≥8d → daily), and a young token's HOURLY
     // window can come back EMPTY where the SAME token has DAILY rows. Aborting on that
@@ -1087,7 +1117,10 @@ async function seriesAtRung(ca: string, chain: Chain, signal?: AbortSignal): Pro
     });
     // <2 buckets can't show a drawdown, and a non-null t100_multiple flips
     // nansenScore.complete ⇒ zeroScoreGate would delete a still-filling newborn CA.
-    return { points, from, window: end - from > weekMs ? '1M' : '1W', t100: t100.length < 2 ? [] : t100 };
+    return {
+      points, from, window: end - from > weekMs ? '1M' : '1W', t100: t100.length < 2 ? [] : t100,
+      query: got.query, rows, deployDayFloor: deployedAt ? anchorFloor : null,
+    };
   } catch (e) {
     log.error('[poller] seriesAtRung', ca.slice(0, 8), String(e).slice(0, 120));
     return undefined;
@@ -1129,18 +1162,18 @@ function applySetupCacheEntry(e: SetupCacheEntry): { d1?: BalanceRange; d7?: Bal
 }
 
 /** Shared, serialized enrichment. TTLs decide eligibility; the gateway limits requests. */
-export function refreshSeries(ca: string, chain: Chain): Promise<void> {
+export function refreshSeries(ca: string, chain: Chain, mode: 'all' | 't100' = 'all'): Promise<void> {
   const st = getTokenState(ca, chain);
   const tracked = findTrackedCa(ca, chain);
-  const urgent = st?.t100_multiple == null || st?.genesis_bal == null ||
+  const urgent = st?.t100_multiple == null || (!config.nansenLfPaused && st.genesis_bal == null) ||
     isNewCa(tracked?.added_at, Date.now() - config.newCaPriorityMs);
   return enqueueSetup(ca, chain, urgent ? 0 : 1, async (signal) => {
     if (!marketWorkAllowed(ca, chain, 'setup')) return;
     const now = Date.now();
     const cached = getSetupCacheEntry(ca, chain);
     if (cached && isSeriesFresh(cached, now)) applySetupCacheEntry(cached);
-    if (!owesSeries(ca, chain, now) && !owesLf(ca, chain, now)) return;
-    const entry = await applySeriesPass(ca, chain, now, signal);
+    if (!owesSeries(ca, chain, now) && (mode === 't100' || !owesLf(ca, chain, now))) return;
+    const entry = await applySeriesPass(ca, chain, now, signal, mode);
     if (!signal.aborted && entry) putSetupCacheEntry(entry);
   });
 }
@@ -1171,6 +1204,7 @@ async function applySeriesPass(
   chain: Chain,
   now: number,
   signal: AbortSignal,
+  mode: 'all' | 't100',
 ): Promise<SetupCacheEntry | undefined> {
   const st = getTokenState(ca, chain);
   if (!st) {
@@ -1185,7 +1219,7 @@ async function applySeriesPass(
     ca, chain, lastSuccessAt: prev?.series_at ?? null, providerAvailable: seriesProviderAvailable,
   });
   const fetched = fetchSeries && seriesProviderAvailable ? await seriesAtRung(ca, chain, signal) : undefined;
-  const seriesResponseAt = fetched === undefined ? undefined : Date.now();
+  const seriesResponseAt = fetched?.query.receivedAt;
   if (fetchSeries) log.info('[collector] series_finish', {
     ca, chain, outcome: !seriesProviderAvailable ? 'provider_unavailable' : fetched ? 'fetched' : 'no_data',
     responseAt: seriesResponseAt ?? null, points: fetched?.points.length ?? 0,
@@ -1193,31 +1227,44 @@ async function applySeriesPass(
   });
   if (signal.aborted || !marketWorkAllowed(ca, chain, 'series')) return undefined;
   const series = fetched?.points;
+  const drawdown = fetched ? t100Mdd(fetched.t100) : undefined;
+  // Clear the retry only when this pass or a prior observation has T100.
+  const t100Available = drawdown !== undefined || prev?.t100_multiple != null || st.t100_multiple != null;
   if (fetchSeries && seriesProviderAvailable) {
-    if (series && series.length > 0) clearSetupRetry(ca, chain, 'series');
-    else retryLater(ca, chain, 'series');
+    if (series && series.length > 0 && t100Available) clearSetupRetry(ca, chain, 'series');
+    else retryLater(ca, chain, 'series', series && series.length > 0
+      ? { reason: 't100_unavailable', points: series.length, t100Points: fetched?.t100.length ?? 0 }
+      : undefined);
   }
   let { t100Pct, t100Multiple, anchorAt, genesisBal } = passThroughAnalytics(st);
   let t100ObservationAt: number | undefined;
   let t100BalanceDrawdown: { peak: number; trough: number } | undefined;
   genesisBal ??= prev?.genesis_bal;
-  if (series) {
-    const g = fetched ? t100Mdd(fetched.t100) : undefined;
-    if (g) {
-      t100Pct = g.pct;
-      t100Multiple = g.multiple;
-      t100BalanceDrawdown = { peak: g.peak, trough: g.trough };
-      anchorAt = g.peakAt;
-      t100ObservationAt = seriesResponseAt;
-    }
+  if (drawdown) {
+    t100Pct = drawdown.pct;
+    t100Multiple = drawdown.multiple;
+    t100BalanceDrawdown = { peak: drawdown.peak, trough: drawdown.trough };
+    anchorAt = drawdown.peakAt;
+    t100ObservationAt = seriesResponseAt;
   }
-  const bal = series ? cacheSeriesWindows(ca, chain, series, now) : passThroughBal(st);
-  if (series && series.length > 0 && t100ObservationAt !== undefined && seriesResponseAt !== undefined) {
-    updateTokenAnalytics(ca, chain, { t100Pct, t100Multiple, t100BalanceDrawdown, genesisBal, anchorAt, bal }, t100ObservationAt);
+  let bal = passThroughBal(st);
+  if (fetched && drawdown && series && series.length > 0 && t100ObservationAt !== undefined) {
+    const observationAt = t100ObservationAt;
+    const previous = previousT100Series(getDb(), ca, chain) ?? getNansenSeries(ca, chain, 'month');
+    const drift = historicalT100Drift(previous, fetched.t100);
+    const evidence = {
+      ...fetched.query, deployDayFloor: fetched.deployDayFloor, drawdown, drift,
+      series: fetched.rows.flatMap(({ date, token_amount }) => typeof date === 'string' &&
+        typeof token_amount === 'number' && Number.isFinite(token_amount) ? [{ date, token_amount }] : []),
+    };
+    const status = getDb().transaction(() => {
+      bal = cacheSeriesWindows(ca, chain, series, observationAt);
+      return updateTokenAnalytics(ca, chain, { t100Pct, t100Multiple, t100BalanceDrawdown, genesisBal, anchorAt, bal }, observationAt, evidence);
+    })();
     putSetupCacheEntry({
       ca,
       chain,
-      taken_at: seriesResponseAt,
+      taken_at: observationAt,
       window: fetched?.window ?? prev?.window ?? '',
       series_from: fetched?.from ?? prev?.series_from,
       series,
@@ -1227,17 +1274,19 @@ async function applySeriesPass(
       anchor_at: anchorAt,
       genesis_bal: genesisBal,
       lf_rule: prev?.lf_rule,
-      series_at: seriesResponseAt,
+      series_at: observationAt,
       ...(getSetupCacheEntry(ca, chain)?.info_at !== undefined
         ? { info_at: getSetupCacheEntry(ca, chain)?.info_at }
         : {}),
     });
-    log.info('[collector] t100_persisted', {
-      ca, chain, responseAt: seriesResponseAt, runMs: Date.now() - now,
-      points: series.length, multiple: t100Multiple,
+    log[status === 'review' ? 'warn' : 'info']('[collector] t100_persisted', {
+      ca, chain, ...fetched.query, status, chartPoints: series.length, candidatePoints: fetched.t100.length,
+      ...drawdown, ...drift,
     });
+  } else if (series) {
+    bal = cacheSeriesWindows(ca, chain, series, now);
   }
-  const fetchLf = owesLf(ca, chain, now);
+  const fetchLf = mode === 'all' && owesLf(ca, chain, now);
   const lfProviderAvailable = flowsClient() !== null;
   const lfStartedAt = Date.now();
   if (fetchLf) log.info('[collector] lf_start', {
@@ -1539,7 +1588,12 @@ function saveFomoApiOutcome(
   outcome: FomoApiOutcome,
   retryAfterMs: number | null,
   now: number,
+  balanceSuccessRefreshMs?: number,
 ): void {
+  if (endpoint === 'balances') {
+    saveFomoBalanceOutcome(fomoUserId, outcome, retryAfterMs, now, balanceSuccessRefreshMs);
+    return;
+  }
   const previous = getFomoApiRequestState(fomoUserId, endpoint);
   let consecutiveFailures = previous?.consecutive_failures ?? 0;
   let delayMs = 0;
@@ -1667,7 +1721,7 @@ const FOMO_BALANCE_REFILL_INTERVAL_MS = 15_000;
 let fomoBalanceRefillRunning = false;
 let fomoBalanceRefillTimer: NodeJS.Timeout | null = null;
 
-/** Refresh stale FOMO holdings only; this path never fetches swaps or trade details. */
+/** Refresh stale holdings, with one bounded detail check for an omitted known position. */
 export async function fomoBalanceRefillSweep(): Promise<void> {
   if (fomoBalanceRefillRunning || config.fomoProdUrl === '') return;
   fomoBalanceRefillRunning = true;
@@ -1677,10 +1731,18 @@ export async function fomoBalanceRefillSweep(): Promise<void> {
       const previous = fomoPositionUserDrains.get(user.id) ?? Promise.resolve();
       let settled!: Promise<void>;
       const drain = previous.then(() => withFomoPositionSlot(async () => {
-        const fetchedAt = Date.now();
+        const identity = getDb().prepare('SELECT handle, user_id FROM fomo_users WHERE id=?').get(user.id) as
+          { handle: string; user_id: string | null } | undefined;
+        if (identity === undefined || identity.handle !== user.handle || identity.user_id !== user.user_id) return;
         const result = await fetchFomoBalances(user.user_id ?? user.handle);
-        saveFomoApiOutcome(user.id, 'balances', result.outcome, result.retryAfterMs, Date.now());
-        if (result.outcome !== 'success' || result.value === null) return;
+        const fetchedAt = Date.now();
+        const currentIdentity = getDb().prepare('SELECT handle, user_id FROM fomo_users WHERE id=?').get(user.id) as
+          { handle: string; user_id: string | null } | undefined;
+        if (currentIdentity === undefined || currentIdentity.handle !== user.handle || currentIdentity.user_id !== user.user_id) return;
+        saveFomoApiOutcome(user.id, 'balances', result.outcome, result.retryAfterMs, fetchedAt);
+        if (result.outcome !== 'success' || result.value === null) {
+          return;
+        }
 
         const positionRows: FomoPositionInput[] = result.value.map((position) => ({
           fomo_user_id: user.id,
@@ -1696,7 +1758,15 @@ export async function fomoBalanceRefillSweep(): Promise<void> {
           unrealized_pnl_usd: position.unrealizedPnlUsd,
           fetched_at: fetchedAt,
         }));
-        syncFomoApiBalancesSnapshot(user.id, positionRows, fetchedAt, result.complete);
+        await reconcileFomoBalancePositions(user.id, result.value, fetchedAt);
+        const reconciledIdentity = getDb().prepare('SELECT handle, user_id FROM fomo_users WHERE id=?').get(user.id) as
+          { handle: string; user_id: string | null } | undefined;
+        if (reconciledIdentity === undefined || reconciledIdentity.handle !== user.handle
+          || reconciledIdentity.user_id !== user.user_id) {
+          saveFomoBalanceOutcome(user.id, 'identity_changed', null, Date.now());
+          return;
+        }
+        syncFomoApiBalancesSnapshot(user.id, positionRows, fetchedAt, result.complete, getFomoSupportedChains());
       }));
       settled = drain.catch((error: unknown) => log.error('[poller] fomo balance refill', error))
         .finally(() => {
@@ -1727,6 +1797,44 @@ function startFomoBalanceRefill(): void {
   }
 }
 
+const MISSING_DASHBOARD_BATCH_SIZE = 4;
+const MISSING_DASHBOARD_INTERVAL_MS = 60_000;
+let missingDashboardSweepRunning = false;
+
+/** Spend a small independent budget on absent dashboard metrics first. */
+async function missingDashboardDataSweep(provider: MarketDataProvider): Promise<void> {
+  if (missingDashboardSweepRunning || pollerScope === 'wallets') return;
+  missingDashboardSweepRunning = true;
+  try {
+    const now = Date.now();
+    const missing: { address: string; chain: Chain; kind: MetricKind; interval: number }[] = [];
+    for (const ca of listTrackedCas()) {
+      const state = getTokenState(ca.address, ca.chain);
+      const missingKinds: Record<MetricKind, boolean> = {
+        essential: !state || state.price == null || state.market_cap == null ||
+          state.holders == null || state.supply == null,
+        volume: state !== undefined && (state.volume24h == null || state.vol_1h == null),
+        gini: state !== undefined && state.nansen_fresh_pct == null,
+      };
+      const kind = firstDueMissingDashboardMetric(missingKinds, (candidate) => {
+        const interval = candidate === 'essential' ? config.pollEssentialMs
+          : candidate === 'volume' ? config.pollVolumeMs : config.pollSetupMs;
+        const poll = getMetricPollCache(ca.address, ca.chain, candidate);
+        return poll === undefined || now >= metricPollNextAllowedAt(poll, interval);
+      });
+      if (kind === null) continue;
+      const interval = kind === 'essential' ? config.pollEssentialMs
+        : kind === 'volume' ? config.pollVolumeMs : config.pollSetupMs;
+      missing.push({ address: ca.address, chain: ca.chain, kind, interval });
+    }
+    for (const item of missing.slice(0, MISSING_DASHBOARD_BATCH_SIZE)) {
+      await metricSweep(provider, item.kind, item.interval, [item]);
+    }
+  } finally {
+    missingDashboardSweepRunning = false;
+  }
+}
+
 
 
 /** Refresh ONE trader's positions from an alert; never called by a periodic sweep. */
@@ -1749,7 +1857,7 @@ async function refreshFomoBalances(
   }
   const fetchedAt = Date.now();
   const result = await fetchFomoBalances(apiUserId ?? handle);
-  saveFomoApiOutcome(fomoUserId, 'balances', result.outcome, result.retryAfterMs, Date.now());
+  saveFomoApiOutcome(fomoUserId, 'balances', result.outcome, result.retryAfterMs, Date.now(), 0);
   if (result.outcome !== 'success' || result.value === null) return null;
   const positions = result.value;
   const resolved: FomoPositionInput[] = positions.map((p) => ({
@@ -2116,6 +2224,7 @@ async function bootstrapTokenInfo(provider: MarketDataProvider, address: string,
           address, chain, GMGN_MARKET_CACHE_KIND, responseAt,
           responseAt + MIN_MARKET_CAP_QUERY_INTERVAL_MS, bootstrapMarketPatch(info),
         );
+        cacheGmgnFw(address, chain, responseAt, info.gmgnFreshPct);
       }
       upsertTokenInfo(info);
       if (info.nansenStats) {
@@ -2328,6 +2437,7 @@ export function startPoller(
 ): void {
   pollerScope = scope;
   setPollerDeps(provider, nansenApi, tokenFlows);
+  pruneOverpricedTrackedCas();
   configureWalletDiscovery(provider);
   if (scope !== 'market') startWalletDiscovery();
   configureFomoDiscovery({ runSerialized: serializeFomoDiscovery });
@@ -2351,6 +2461,7 @@ export function startPoller(
       { name: 'flowsSweep', intervalMs: config.pollFlowsMs, fn: () => flowsSweep() },
       { name: 'symbolBackfillSweep', intervalMs: config.pollSymbolBackfillMs, fn: () => symbolBackfillSweep(provider) },
       { name: 'dexMarketSweep', intervalMs: config.pollIconMs, fn: () => dexMarketSweep() },
+      { name: 'missingDashboardDataSweep', intervalMs: MISSING_DASHBOARD_INTERVAL_MS, fn: () => missingDashboardDataSweep(provider) },
     );
     if (gmgnIconProvider) {
       tasks.push({ name: 'gmgnIconSweep', intervalMs: config.pollIconMs, fn: () => gmgnIconSweep(gmgnIconProvider) });
@@ -2376,6 +2487,7 @@ export function startPoller(
     log.info(`[poller] setupSweep anchored to systemDeployAt=${new Date(anchorAt).toISOString()} — cadence=${config.pollSetupSweepMs}ms, next pass in ${Math.round(delay / 1000)}s`);
   }
   log.info(`[poller] setup sweep cadence=${config.pollSetupSweepMs}ms; failed-field retry base=${config.pollSetupRetryMs}ms; Fresh TTL=${config.pollSetupMs}ms`);
+  if (scope !== 'wallets' && config.nansenLfPaused) log.info('[poller] Nansen Low Float queries paused');
   tasks.forEach((task, i) => {
     setTimeout(() => {
       void run(task);

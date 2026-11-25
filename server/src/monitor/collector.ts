@@ -257,12 +257,16 @@ export class MonitorCollector {
       });
       const body: unknown = await response.json().catch(() => null);
       const expectedPayload = id === 'gateway-telemetry'
-        ? field(body, 'credits') !== undefined || Array.isArray(field(body, 'gmgnKeys'))
+        ? field(body, 'credits') !== undefined || Array.isArray(field(body, 'gmgnKeys')) ||
+          field(body, 'nansenAccount') !== undefined
         : Array.isArray(field(body, 'rpcUsage'));
       if (!response.ok || !expectedPayload) throw new Error(`HTTP ${response.status}`);
       const instance = id === 'api-a-telemetry' ? 'A' : 'B';
       const metrics = id === 'gateway-telemetry'
-        ? this.gatewayMetrics(body)
+        ? [
+          ...this.gatewayMetrics(body),
+          ...this.nansenAccountMetrics(field(body, 'nansenAccount'), this.now()),
+        ]
         : [
           ...this.rpcMetrics(body, `api-${instance.toLowerCase()}`),
           ...this.heliusMetrics(body),
@@ -516,6 +520,34 @@ export class MonitorCollector {
     return [...other, ...aggregated];
   }
 
+
+  private nansenAccountMetrics(raw: unknown, sampledAt: number): MetricSample[] {
+    if (raw === undefined) return [];
+    const remaining = field(raw, 'remaining');
+    const checkedAt = field(raw, 'checkedAt');
+    const error = field(raw, 'error');
+    const validBalance = finiteNonNegativeInteger(remaining);
+    const validTimestamp = typeof checkedAt === 'string' && Number.isFinite(Date.parse(checkedAt));
+    const fresh = validTimestamp &&
+      Date.parse(checkedAt) <= sampledAt &&
+      sampledAt - Date.parse(checkedAt) <= this.config.sampleIntervalMs * 3;
+    const available = error === null && validBalance && validTimestamp && fresh;
+    return [{
+      provider: 'Nansen',
+      key: 'account-balance',
+      label: 'Nansen account balance',
+      unit: 'credits',
+      used: null,
+      remaining: available ? remaining : null,
+      limit: null,
+      threshold: 1000,
+      status: !available ? 'unknown' : remaining === 0 ? 'exhausted' : remaining <= 1000 ? 'low' : 'ok',
+      source: available
+        ? 'Actual Nansen upstream account credits remaining; free account endpoint.'
+        : 'Actual Nansen account balance is currently unavailable; it is not treated as zero.',
+      updatedAt: available ? checkedAt : null,
+    }];
+  }
 
   private gatewayMetrics(body: unknown): MetricSample[] {
     return [...this.nansenMetrics(field(body, 'credits')), ...this.gmgnMetrics(field(body, 'gmgnKeys'))];

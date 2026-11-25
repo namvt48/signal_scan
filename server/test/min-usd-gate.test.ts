@@ -27,9 +27,9 @@ before(async () => {
   setSetting('systemDeployAt', '1700000000000');
   // Given: four tracked CAs — below, above, unknown (NULL), and exactly at the default gate.
   insertTrackedCa({ address: CA_LOW, chain: 'sol', note: '', entryUsd: 10 });
-  insertTrackedCa({ address: CA_OK, chain: 'sol', note: '', entryUsd: 60 });
+  insertTrackedCa({ address: CA_OK, chain: 'sol', note: '', entryUsd: 150 });
   insertTrackedCa({ address: CA_NULL, chain: 'sol', note: '' });
-  insertTrackedCa({ address: CA_EDGE, chain: 'sol', note: '', entryUsd: 50 });
+  insertTrackedCa({ address: CA_EDGE, chain: 'sol', note: '', entryUsd: 120 });
   insertWallet({ address: 'min-usd-wallet', name: 'Gate', tags: [], chain: 'sol', source: 'test' });
   const auth = await createTestAuth();
   AUTH_HEADER.authorization = `Bearer ${await auth.signToken(auth.adminEmail)}`;
@@ -42,28 +42,22 @@ after(() => {
   server.close();
 });
 
-test('minUsd gate: entry_usd=60 included, entry_usd=10 excluded, NULL included (fail-open), edge 50 included', () => {
-  // When: assembling signals with the default minUsd = 50.
-  assert.equal(getThresholds().minUsd, 50);
+test('minUsd gate: 150 included, 10 excluded, NULL included (fail-open), edge 120 included', () => {
+  assert.equal(getThresholds().minUsd, 120);
   const cas = signalCas();
-  // Then: rows with a KNOWN entry_usd >= minUsd surface; NULL (unknown) fails open.
-  assert.ok(cas.includes(CA_OK), 'entry_usd=60 must be included');
-  assert.ok(cas.includes(CA_EDGE), 'entry_usd=50 (boundary, gate is <) must be included');
+  assert.ok(cas.includes(CA_OK), 'entry_usd=150 must be included');
+  assert.ok(cas.includes(CA_EDGE), 'entry_usd=120 (inclusive boundary) must be included');
   assert.ok(!cas.includes(CA_LOW), 'entry_usd=10 must be excluded');
-  // NULL entry_usd = unknown (pre-migration row / no price at track time) — fail-open: included at minUsd=50.
-  assert.ok(cas.includes(CA_NULL), 'entry_usd=NULL must be INCLUDED (fail-open) at minUsd=50');
+  assert.ok(cas.includes(CA_NULL), 'NULL entry_usd stays fail-open');
 });
 
 test('minUsd gate is runtime-adjustable: lowering it to 5 admits the entry_usd=10 row', () => {
-  // Given: the settings override persists (same mechanism PUT /api/settings uses).
   const result = updateThresholds({ minUsd: 5 });
   assert.ok(!('error' in result), 'minUsd=5 must validate');
-  // When: signals are re-assembled (getThresholds is read per call).
   const cas = signalCas();
-  // Then: the previously excluded row now passes; NULL still fails open (included at any threshold).
   assert.ok(cas.includes(CA_LOW), 'entry_usd=10 must be included at minUsd=5');
-  assert.ok(cas.includes(CA_NULL), 'NULL rows are included at any threshold (fail-open)');
-  updateThresholds({ minUsd: 50 });
+  assert.ok(cas.includes(CA_NULL), 'NULL rows remain fail-open');
+  updateThresholds({ minUsd: 120 });
 });
 
 test('settings validation: minUsd accepts any finite >= 0 (USD exceeds 100), rejects negative/NaN', () => {
@@ -71,8 +65,9 @@ test('settings validation: minUsd accepts any finite >= 0 (USD exceeds 100), rej
   assert.ok(!('error' in big) && big.minUsd === 250, 'minUsd=250 must be accepted');
   assert.deepEqual(updateThresholds({ minUsd: -1 }), { error: 'minUsd must be a finite number >= 0' });
   assert.deepEqual(updateThresholds({ minUsd: NaN }), { error: 'minUsd must be a finite number >= 0' });
-  updateThresholds({ minUsd: 50 });
+  updateThresholds({ minUsd: 120 });
 });
+
 
 test('settings validation: freshMinPct keeps the 0..100 bound and error text', () => {
   assert.deepEqual(updateThresholds({ freshMinPct: 150 }), {
@@ -125,26 +120,39 @@ function trackedAddresses(): string[] {
 }
 
 test('POST /api/tracked-cas: known usd below minUsd is skipped (200 { skipped }, not queued)', async () => {
-  // Given: the default gate is in effect (minUsd=50, reset by the tests above).
-  assert.equal(getThresholds().minUsd, 50);
-  // When: the daemon posts a real buy it detected below the gate ($4.88-style).
-  const res = await postTrackedCa({ address: 'caGate-low-101', chain: 'sol', note: '', usd: 10 });
-  // Then: 200 (not 4xx — the daemon treats 2xx as ok), body marks the skip, row not queued.
+  assert.equal(getThresholds().minUsd, 120);
+  const res = await postTrackedCa({ address: 'caGate-low-101', chain: 'sol', note: '', usd: 119.99 });
   assert.equal(res.status, 200);
   assert.deepEqual(res.json, { skipped: 'below-min-usd' });
-  assert.ok(!trackedAddresses().includes('caGate-low-101'), 'a skipped CA must not be queued');
+  assert.ok(!trackedAddresses().includes('caGate-low-101'), 'a sub-threshold CA must not be queued');
 });
 
-test('POST /api/tracked-cas: usd at/above minUsd is queued (201)', async () => {
-  // Given/When: the boundary value (gate is <) and one above it.
-  const at = await postTrackedCa({ address: 'caGate-edge-102', chain: 'sol', note: '', usd: 50 });
-  const above = await postTrackedCa({ address: 'caGate-ok-103', chain: 'sol', note: '', usd: 60 });
-  // Then: both insert exactly as before the gate existed.
+test('POST /api/tracked-cas: usd at/above 120 minUsd is queued (201)', async () => {
+  const at = await postTrackedCa({ address: 'caGate-edge-102', chain: 'sol', note: '', usd: 120 });
+  const above = await postTrackedCa({ address: 'caGate-ok-103', chain: 'sol', note: '', usd: 121 });
   assert.equal(at.status, 201);
   assert.equal(above.status, 201);
   const cas = trackedAddresses();
-  assert.ok(cas.includes('caGate-edge-102'), 'usd=50 (boundary) must be queued');
-  assert.ok(cas.includes('caGate-ok-103'), 'usd=60 must be queued');
+  assert.ok(cas.includes('caGate-edge-102'), 'usd=120 (inclusive boundary) must be queued');
+  assert.ok(cas.includes('caGate-ok-103'), 'usd=121 must be queued');
+});
+
+test('automatic BUY only admits a new CA at the inclusive 120 USD threshold', async () => {
+  const cutoff = Date.now() - 1_000;
+  setSetting('systemDeployAt', String(cutoff));
+  try {
+    const below = await postAutoBuy('caGate-auto-below-120', cutoff, { amountUsd: 119.99 });
+    assert.equal(below.status, 200);
+    assert.equal(below.json.inserted, 1, 'the trade is recorded even when it does not admit a CA');
+    assert.equal(findTrackedCa('caGate-auto-below-120', 'sol', true), undefined);
+
+    const boundary = await postAutoBuy('caGate-auto-at-120', cutoff, { amountUsd: 120 });
+    assert.equal(boundary.status, 200);
+    assert.equal(boundary.json.inserted, 1);
+    assert.equal(findTrackedCa('caGate-auto-at-120', 'sol')?.entry_usd, 120);
+  } finally {
+    setSetting('systemDeployAt', '1700000000000');
+  }
 });
 
 test('automatic BUY admissions enforce the inclusive deployment boundary', async () => {

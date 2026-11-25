@@ -5,6 +5,7 @@ export interface MonitorConfig {
   sampleIntervalMs: number;
   apiAUrl: string;
   apiBUrl: string;
+  alertANotBeforeMs: number;
   gatewayUrl: string;
   webAUrl: string;
   webBUrl: string;
@@ -16,12 +17,14 @@ export interface MonitorConfig {
   walletHeartbeatPath: string;
   nansenWarnRemaining: number;
   dailyReportHour: number;
+  nansenDailyReportUtcHour: number;
   timezone: string;
   discordBotToken: string;
   discordChannelId: string;
   telegramBotToken: string;
   telegramChatId: string;
   telegramPeriodicChatId: string;
+  telegramResourceChatId: string;
   telegramAlertThreadId?: number;
 }
 
@@ -57,12 +60,24 @@ export function readMonitorConfig(env: NodeJS.ProcessEnv = process.env): Monitor
   new Intl.DateTimeFormat('en-US', { timeZone: timezone }).format(0);
   const telegramChatId = env.TELEGRAM_CHAT_ID?.trim() || '';
   const telegramPeriodicChatId = env.TELEGRAM_PERIODIC_CHAT_ID?.trim() || '';
+  const telegramResourceChatId = env.TELEGRAM_RESOURCE_CHAT_ID?.trim() || '';
+  const telegramBotToken = env.TELEGRAM_BOT_TOKEN?.trim() || '';
   const telegramAlertThreadId = optionalThreadId(env.TELEGRAM_ALERT_THREAD_ID, 'TELEGRAM_ALERT_THREAD_ID');
   if (telegramAlertThreadId !== undefined && telegramChatId === '') {
     throw new Error('TELEGRAM_CHAT_ID is required when Telegram alert topics are configured');
   }
   if (telegramPeriodicChatId !== '' && telegramPeriodicChatId.toLowerCase() === telegramChatId.toLowerCase()) {
     throw new Error('TELEGRAM_PERIODIC_CHAT_ID must differ from TELEGRAM_CHAT_ID');
+  }
+  if (telegramResourceChatId !== '' && telegramResourceChatId.toLowerCase() === telegramChatId.toLowerCase()) {
+    throw new Error('TELEGRAM_RESOURCE_CHAT_ID must differ from TELEGRAM_CHAT_ID');
+  }
+  if (telegramResourceChatId !== '' &&
+      telegramPeriodicChatId.toLowerCase() === telegramResourceChatId.toLowerCase()) {
+    throw new Error('TELEGRAM_RESOURCE_CHAT_ID must differ from TELEGRAM_PERIODIC_CHAT_ID');
+  }
+  if (telegramResourceChatId !== '' && telegramBotToken === '') {
+    throw new Error('TELEGRAM_BOT_TOKEN is required when TELEGRAM_RESOURCE_CHAT_ID is configured');
   }
 
   return {
@@ -72,23 +87,26 @@ export function readMonitorConfig(env: NodeJS.ProcessEnv = process.env): Monitor
     sampleIntervalMs: integer(env.MONITOR_SAMPLE_INTERVAL_MS, 60_000, 'MONITOR_SAMPLE_INTERVAL_MS', 5_000, 3_600_000),
     apiAUrl: env.MONITOR_API_A_URL?.trim() || 'http://signal-scan-api-a:3001',
     apiBUrl: env.MONITOR_API_B_URL?.trim() || '',
+    alertANotBeforeMs: integer(env.MONITOR_ALERT_A_NOT_BEFORE_MS, 0, 'MONITOR_ALERT_A_NOT_BEFORE_MS', 0, Number.MAX_SAFE_INTEGER),
     gatewayUrl: env.MONITOR_GATEWAY_URL?.trim() || 'http://gateway:8130',
     webAUrl: env.MONITOR_WEB_A_URL?.trim() || 'http://signal-scan-web-a/',
     webBUrl: env.MONITOR_WEB_B_URL?.trim() || '',
     chromeAUrl: env.MONITOR_CHROME_A_URL?.trim() || 'http://signal-scan-chrome-a:3000/pressure',
     chromeBUrl: env.MONITOR_CHROME_B_URL?.trim() || '',
     gatewayChromeUrl: env.MONITOR_GATEWAY_CHROME_URL?.trim() || 'http://signal-scan-gateway-chrome:3000/pressure',
-    publicSiteUrl: env.MONITOR_PUBLIC_SITE_URL?.trim() || 'https://signal-scan.duckdns.org:8443/healthz',
+    publicSiteUrl: env.MONITOR_PUBLIC_SITE_URL?.trim() || 'http://167.86.101.228:8443/healthz',
     fomoHeartbeatPath: env.MONITOR_FOMO_HEARTBEAT_PATH?.trim() || '/run/watcher-heartbeats/fomo',
     walletHeartbeatPath: env.MONITOR_WALLET_HEARTBEAT_PATH?.trim() || '/run/watcher-heartbeats/wallet',
     nansenWarnRemaining: nonNegative(env.MONITOR_NANSEN_WARN_REMAINING, 2, 'MONITOR_NANSEN_WARN_REMAINING'),
     dailyReportHour: integer(env.MONITOR_DAILY_REPORT_HOUR, 8, 'MONITOR_DAILY_REPORT_HOUR', 0, 23),
+    nansenDailyReportUtcHour: integer(env.MONITOR_NANSEN_DAILY_REPORT_UTC_HOUR, 0, 'MONITOR_NANSEN_DAILY_REPORT_UTC_HOUR', 0, 23),
     timezone,
     discordBotToken: env.DISCORD_BOT_TOKEN?.trim() || '',
     discordChannelId: env.DISCORD_CHANNEL_ID?.trim() || '',
-    telegramBotToken: env.TELEGRAM_BOT_TOKEN?.trim() || '',
+    telegramBotToken,
     telegramChatId,
     telegramPeriodicChatId,
+    telegramResourceChatId,
     ...(telegramAlertThreadId !== undefined ? { telegramAlertThreadId } : {}),
   };
 }

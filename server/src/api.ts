@@ -27,6 +27,7 @@ import {
   findFomoUserByHandle,
   findFomoUserByUserId,
   findTrackedCa,
+  isTrackedCaPriceAllowed,
   findWalletByAddress,
   getFomoFollowSync,
   getDb,
@@ -41,6 +42,7 @@ import {
   isPassTier,
   getTokenState,
   listFomoUsers,
+  searchTrackedCas,
   listTrackedCas,
   listWallets,
   maxTokenFetchedAt,
@@ -67,11 +69,10 @@ import {
   updateFomoTelegramAlertRules,
   updateTelegramAlertRules,
 } from './telegram-alert-settings.js';
-// Token detail page DISABLED — its 2 endpoints below are commented out too.
-// import { buildTokenDetail } from './detail.js';
-// import { balanceSeries } from './crawl.js';
+import { buildTokenDetail } from './detail.js';
+import { balanceSeries } from './crawl.js';
 import { log } from './log.js';
-import { assembleSignals, type TokenSignal } from './signals.js';
+import { alertSignalMetadata, assemblePublicSignals, assembleSignals, assembleTrackedCaSignal, type TokenSignal } from './signals.js';
 import { createSignalResponseCache } from './signal-response-cache.js';
 import { createDashboardSnapshots, createDashboardWorkerAssembler } from './dashboard-snapshot.js';
 import type { SignalView } from './signal-page.js';
@@ -96,6 +97,8 @@ import { cohortLabelIndex } from './cohort-labels.js';
 import { getPeriodicScanSettings, updatePeriodicScanSettings } from './periodic-scan-settings.js';
 import { selectPeriodicScanSignals, toPeriodicScanItem } from './periodic-scan.js';
 import { publicExportResource } from './public-export-route.js';
+import { caExportRoute } from './ca-export-route.js';
+import { getTokenDescriptionHistory, parseTokenDescription, setTokenDescription } from './token-description.js';
 
 interface WalletJson {
   id: string;
@@ -321,7 +324,11 @@ interface WatchTrade {
   provenance: TradeProvenance;
   amountUsd?: number;
   price?: number;
+  tokenAmount?: number;
+  valuationSource?: 'route' | 'cache';
+  priceAt?: number;
 }
+
 
 /**
  * wallet+ca+chain+tx+side identify the event (UNIQUE(wallet_id, ca, chain, tx,
@@ -358,17 +365,77 @@ function parseWatchTradeBody(body: unknown): ParseResult<WatchTrade> {
     chain = b.chain;
   }
   const trade: WatchTrade = { wallet, ca, tx, ts, side: rawSide, chain, provenance };
-  for (const key of ['amountUsd', 'price'] as const) {
+  for (const key of ['amountUsd', 'price', 'tokenAmount'] as const) {
     const v: unknown = b[key];
     if (v === undefined) continue;
-    if (typeof v !== 'number' || !Number.isFinite(v) || v < 0) {
-      return { error: `${key} must be a finite number >= 0` };
+    if (typeof v !== 'number' || !Number.isFinite(v) || v < 0 || (key === 'tokenAmount' && v === 0)) {
+      return { error: `${key} must be a finite number ${key === 'tokenAmount' ? '> 0' : '>= 0'}` };
     }
+    if (v === 0) continue;
     trade[key] = v;
   }
+  if (b.valuationSource !== undefined && b.valuationSource !== 'route' && b.valuationSource !== 'cache') {
+    return { error: "valuationSource must be 'route' or 'cache'" };
+  }
+  if (b.priceAt !== undefined && (typeof b.priceAt !== 'number' || !Number.isFinite(b.priceAt) || b.priceAt <= 0 || b.priceAt > Date.now())) {
+    return { error: 'priceAt must be a finite epoch-ms number > 0 and not in the future' };
+  }
+  if (b.valuationSource !== undefined && b.priceAt === undefined) {
+    return { error: 'priceAt is required when valuationSource is provided' };
+  }
+  trade.valuationSource = b.valuationSource as WatchTrade['valuationSource'];
+  trade.priceAt = b.priceAt as number | undefined;
   return trade;
 }
 
+const WALLET_TRADE_PRICE_CACHE_MS = 60 * 60 * 1_000;
+
+function resolveWalletTradeValue(trade: WatchTrade): {
+  amountUsd: number | null;
+  price: number | null;
+  valuationSource: 'route' | 'cache' | null;
+  priceAt: number | null;
+} {
+  let amountUsd = trade.amountUsd && trade.amountUsd > 0 ? trade.amountUsd : null;
+  let price = trade.price && trade.price > 0 ? trade.price : null;
+  let valuationSource = trade.valuationSource ?? (amountUsd !== null || price !== null ? 'route' : null);
+  let priceAt = trade.priceAt ?? (valuationSource ? trade.ts : null);
+  if (price === null && amountUsd !== null && trade.tokenAmount) {
+    price = amountUsd / trade.tokenAmount;
+  }
+  if (amountUsd === null && trade.tokenAmount && price === null) {
+    const state = getTokenState(trade.ca, trade.chain);
+    const candidates: { price: number; at: number }[] = [];
+    if (state?.price != null && Number.isFinite(state.price) && state.price > 0 &&
+        state.price_updated_at != null && state.price_updated_at <= trade.ts &&
+        trade.ts - state.price_updated_at <= WALLET_TRADE_PRICE_CACHE_MS) {
+      candidates.push({ price: state.price, at: state.price_updated_at });
+    }
+    const previousTrade = getDb().prepare(`
+      SELECT price, COALESCE(price_at, ts) AS at FROM wallet_trades
+      WHERE ca = ? AND chain = ? AND source = 'watch' AND price > 0
+        AND COALESCE(price_at, ts) <= ? AND COALESCE(price_at, ts) >= ?
+        AND COALESCE(valuation_source, '') != 'estimated'
+      ORDER BY COALESCE(price_at, ts) DESC LIMIT 1
+    `).get(canonicalCa(trade.ca, trade.chain), trade.chain, trade.ts, trade.ts - WALLET_TRADE_PRICE_CACHE_MS) as
+      { price: number; at: number } | undefined;
+    if (previousTrade && Number.isFinite(previousTrade.price) && previousTrade.price > 0) {
+      candidates.push(previousTrade);
+    }
+    candidates.sort((a, b) => b.at - a.at);
+    const cached = candidates[0];
+    if (cached && cached.at <= Date.now()) {
+      price = cached.price;
+      valuationSource = 'cache';
+      priceAt = cached.at;
+    }
+  }
+  if (amountUsd === null && price !== null && trade.tokenAmount) {
+    const value = trade.tokenAmount * price;
+    if (Number.isFinite(value) && value > 0) amountUsd = value;
+  }
+  return { amountUsd, price, valuationSource, priceAt };
+}
 /** One FOMO alert the daemon kept (POST /api/fomo-watch/trades). Wire field
  *  names are the CAPTURED alert schema (.omo/evidence/fomo-user-watch/task-0-alert-sample.jsonl):
  *  `chain` arrives ALREADY MAPPED to the Chain union (the daemon drops
@@ -626,6 +693,7 @@ function enqueueTrackedCa(input: {
   if (input.buyTs !== undefined && input.buyTs <= Date.now() - CA_INFLOW_WINDOW_MS) {
     return { kind: 'stale-buy' };
   }
+  if (!isTrackedCaPriceAllowed(input.address, input.chain)) return { kind: 'skipped' };
   const existing = findTrackedCa(input.address, input.chain, true);
   if (existing) {
     if (existing.status === 'inactive') {
@@ -659,13 +727,12 @@ export function createApp(providerName: string, authDeps?: AuthDeps, warmDashboa
   // loop. Reuse the snapshot until the DB actually changes: total_changes() is a
   // per-connection write counter, so every insert/update (including the pollers'
   // and direct test writes) invalidates it without a blind staleness window.
-  let exportSnapshotCache: { revision: number; externalRevision: number; signals: TokenSignal[] } | null = null;
+  let exportSnapshotCache: { revision: number; externalRevision: string; signals: TokenSignal[] } | null = null;
   /** Detect local writes and writes committed by the separate worker connection. */
-  const dbRevision = (): { local: number; external: number } => {
+  const dbRevision = (): { local: number; external: string } => {
     const db = getDb();
     const row = db.prepare('SELECT total_changes() AS revision').get() as { revision: number };
-    const dataVersion = db.pragma('data_version', { simple: true }) as number;
-    return { local: row.revision, external: dataVersion };
+    return { local: row.revision, external: `${mainChanges.get()}:${marketChanges?.get() ?? ''}` };
   };
   const dashboardAssembler = warmDashboard && config.dbPath !== ':memory:'
     ? createDashboardWorkerAssembler(new URL(
@@ -709,11 +776,11 @@ export function createApp(providerName: string, authDeps?: AuthDeps, warmDashboa
       exportSnapshotCache.revision === before.local &&
       exportSnapshotCache.externalRevision === before.external
     ) return exportSnapshotCache.signals;
-    let signals = assembleSignals(Date.now(), true);
+    let signals = assemblePublicSignals();
     let after = dbRevision();
     if (before.local !== after.local || before.external !== after.external) {
       before = after;
-      signals = assembleSignals(Date.now(), true);
+      signals = assemblePublicSignals();
       after = dbRevision();
       if (before.local !== after.local || before.external !== after.external) return signals;
     }
@@ -770,6 +837,8 @@ export function createApp(providerName: string, authDeps?: AuthDeps, warmDashboa
     const result = await publicExportResource(req.query as Record<string, unknown>, { signals: exportSignals });
     res.status(result.status).json(result.body);
   });
+  app.get('/api/exports/cas.csv', caExportRoute);
+  app.head('/api/exports/cas.csv', caExportRoute);
   app.get('/api/token-avatar/:chain/:ca', async (req, res) => {
     const { chain, ca } = req.params;
     if (!validAvatarIdentity(chain, ca)) {
@@ -819,26 +888,15 @@ export function createApp(providerName: string, authDeps?: AuthDeps, warmDashboa
     }
     importSharedAlertMetricObservations();
     const sourceObservations = getAlertMetricObservations(afterId, limit);
-    const signals = sourceObservations.length > 0 ? assembleSignals(Date.now(), true) : [];
-    const signalsByCa = new Map(signals.map((signal) => [`${signal.chain}\0${signal.ca}`, signal]));
+    const metadataByCa = alertSignalMetadata(sourceObservations, Date.now());
     const observations = sourceObservations.map((observation) => {
-      const signal = signalsByCa.get(`${observation.chain}\0${observation.ca}`);
-      if (!signal) return observation;
-      const wallets = signal.trackedWallets;
-      const fomoUsers = config.showFomo ? signal.fomoUsers : [];
-      const walletNames = wallets.map((wallet) => wallet.name.trim().slice(0, 128));
-      const fomoHandles = fomoUsers.map((user) => user.handle.slice(0, 128));
+      const metadata = metadataByCa.get(`${observation.chain}:${observation.ca}`);
+      if (!metadata) return observation;
       return {
         ...observation,
         snapshot: {
           ...observation.snapshot,
-          ...(signal.iconUrl ? { iconUrl: signal.iconUrl } : {}),
-          ...(signal.xHandle ? { xHandle: signal.xHandle } : {}),
-          tracked: {
-            count: wallets.length + fomoUsers.length,
-            wallets: { names: walletNames, total: wallets.length },
-            fomoUsers: { names: fomoHandles, total: fomoUsers.length },
-          },
+          ...metadata,
         },
       };
     });
@@ -1274,6 +1332,18 @@ export function createApp(providerName: string, authDeps?: AuthDeps, warmDashboa
     const result = await runAlitaFollowSync();
     res.status(result.ok ? 200 : 502).json(result);
   });
+  app.get('/api/tracked-cas/search', (req, res) => {
+    const query = req.query.q;
+    if (typeof query !== 'string' || query.length > 128) {
+      res.status(400).json({ error: 'q must be a single string of at most 128 characters' });
+      return;
+    }
+    const rows = searchTrackedCas(query);
+    res.json(rows.map((row) => ({
+      ...row,
+      iconUrl: `/api/token-avatar/${row.chain}/${encodeURIComponent(row.address)}`,
+    })));
+  });
   app.get('/api/tracked-cas', (_req, res) => {
     res.json(listTrackedCas().map(toTrackedCa));
   });
@@ -1312,6 +1382,31 @@ export function createApp(providerName: string, authDeps?: AuthDeps, warmDashboa
   app.delete('/api/tracked-cas/:id', (req, res) => {
     deleteTrackedCa(req.params.id);
     res.status(204).end();
+  });
+
+  app.put('/api/tokens/:chain/:ca/description', (req, res) => {
+    const { chain, ca } = req.params;
+    if (!isChain(chain) || ca.length < 1 || ca.length > 128) {
+      res.status(400).json({ error: 'invalid token identity' });
+      return;
+    }
+    const parsed = parseTokenDescription(req.body);
+    if ('error' in parsed) {
+      res.status(400).json({ error: parsed.error });
+      return;
+    }
+    const author = req.principal?.email ?? (req.principal?.role === 'service' ? 'service' : '');
+    res.json({ data: setTokenDescription(ca, chain, parsed.summary, parsed.details, author) });
+  });
+
+  app.get('/api/tokens/:chain/:ca/description/history', (req, res) => {
+    const { chain, ca } = req.params;
+    if (!isChain(chain) || ca.length < 1 || ca.length > 128) {
+      res.status(400).json({ error: 'invalid token identity' });
+      return;
+    }
+    const limit = Math.max(1, Math.min(100, Number(req.query.limit) || 50));
+    res.json({ data: getTokenDescriptionHistory(ca, chain, limit) });
   });
 
   // User note updates are admin-only and chain-scoped; unknown tracked CA → 404.
@@ -1385,6 +1480,7 @@ export function createApp(providerName: string, authDeps?: AuthDeps, warmDashboa
       res.status(404).json({ error: 'wallet not tracked' });
       return;
     }
+    const valuation = resolveWalletTradeValue(parsed);
     const inserted =
       parsed.side === 'transfer'
         ? 0
@@ -1397,14 +1493,24 @@ export function createApp(providerName: string, authDeps?: AuthDeps, warmDashboa
                 side: parsed.side,
                 ca: parsed.ca,
                 chain: wallet.chain,
-                amountUsd: parsed.amountUsd ?? 0,
-                price: parsed.price ?? 0,
+                amountUsd: valuation.amountUsd,
+                price: valuation.price,
+                valuationSource: valuation.valuationSource,
+                priceAt: valuation.priceAt,
               },
             ],
             'watch',
           );
-    if (parsed.provenance !== 'historical' && parsed.side === 'buy' && inserted > 0 && parsed.amountUsd !== undefined) {
-      appendAlertMetricObservation(getDb(), parsed.ca, parsed.chain, 'trackerBuy', parsed.amountUsd, parsed.ts, {
+    if (parsed.provenance !== 'historical' && parsed.side === 'buy' && inserted > 0 &&
+        valuation.amountUsd !== null && valuation.amountUsd > 0) {
+      appendAlertMetricObservation(getDb(), parsed.ca, parsed.chain, 'trackerBuy', valuation.amountUsd, parsed.ts, {
+        name: wallet.name,
+        address: wallet.address,
+      });
+    }
+    if (parsed.provenance !== 'historical' && parsed.side === 'sell' && inserted > 0 &&
+        valuation.amountUsd !== null && valuation.amountUsd > 0) {
+      appendAlertMetricObservation(getDb(), parsed.ca, parsed.chain, 'trackerSell', valuation.amountUsd, parsed.ts, {
         name: wallet.name,
         address: wallet.address,
       });
@@ -1416,7 +1522,7 @@ export function createApp(providerName: string, authDeps?: AuthDeps, warmDashboa
         note: 'wallet-trade',
         buyTs: parsed.ts,
         provenance: parsed.provenance,
-        ...(parsed.amountUsd !== undefined ? { entryUsd: parsed.amountUsd } : {}),
+        ...(valuation.amountUsd !== null && valuation.amountUsd > 0 ? { entryUsd: valuation.amountUsd } : {}),
       });
     }
     // Transfers refresh balances for already-active CAs but cannot admit them.
@@ -1475,7 +1581,13 @@ export function createApp(providerName: string, authDeps?: AuthDeps, warmDashboa
         parsed.tradeUsd !== undefined && parsed.tradeUsd > 0) {
       appendAlertMetricObservation(getDb(), parsed.ca, parsed.chain, 'trackerBuy', parsed.tradeUsd, parsed.ts, {
         name: user.handle,
-      });
+      }, 'fomo');
+    }
+    if (created && parsed.provenance !== 'historical' && parsed.type === 'sell' &&
+        parsed.tradeUsd !== undefined && parsed.tradeUsd > 0) {
+      appendAlertMetricObservation(getDb(), parsed.ca, parsed.chain, 'trackerSell', parsed.tradeUsd, parsed.ts, {
+        name: user.handle,
+      }, 'fomo');
     }
     // A watched user's BUY pulls the CA into the tracked queue EXACTLY like a
     // wallet-watch buy (user 2026-09-30): same enqueueTrackedCa gate, the buy's
@@ -1511,18 +1623,32 @@ export function createApp(providerName: string, authDeps?: AuthDeps, warmDashboa
     res.json({ inserted: created ? 1 : 0 });
   });
 
-  /* Token detail page DISABLED (2026-09-16) — no /detail, no /balance-chart.
-   * Both endpoints only ever served TokenDetailPage, which is no longer rendered.
-   * /balance-chart was the heavy one: it drives the Nansen browser-sidecar crawl.
-   * Re-enable by uncommenting this block + the 2 imports at the top of the file.
-  // CA detail: 5 Nansen distribution metrics + top-100 table (from local store).
+  // CA detail is assembled from cached token state and the latest holder snapshot.
+  app.get('/api/tokens/:chain/:ca/signal', (req, res) => {
+    const { chain, ca } = req.params;
+    if (!(CHAINS as readonly string[]).includes(chain)) {
+      res.status(400).json({ error: `invalid chain "${chain}"` });
+      return;
+    }
+    if (chain === 'sol' ? !isSolanaAddress(ca) : !EVM_ADDRESS.test(ca)) {
+      res.status(400).json({ error: 'invalid CA address' });
+      return;
+    }
+    const signal = assembleTrackedCaSignal(ca, chain as Chain);
+    if (!signal) {
+      res.status(404).json({ error: 'tracked CA not found' });
+      return;
+    }
+    res.json(signal);
+  });
+
   app.get('/api/tokens/:chain/:ca/detail', (req, res) => {
     const { chain, ca } = req.params;
     if (!(CHAINS as readonly string[]).includes(chain)) {
       res.status(400).json({ error: `invalid chain "${chain}"` });
       return;
     }
-    const detail = buildTokenDetail(ca, chain as Chain);
+    const detail = buildTokenDetail(ca, chain as Chain, 'gmgn');
     if (!detail) {
       res.status(404).json({ error: 'token not tracked (waiting for first poll)' });
       return;
@@ -1530,20 +1656,22 @@ export function createApp(providerName: string, authDeps?: AuthDeps, warmDashboa
     res.json(detail);
   });
 
-  // Balance chart (the yellow Nansen series): Nansen crawl via browser sidecar,
-  // falls back to our own snapshot series.
+  // Serve cached chart data only; opening a dashboard detail must not trigger upstream crawling.
   app.get('/api/tokens/:chain/:ca/balance-chart', (req, res) => {
     const { chain, ca } = req.params;
-    const window = ['day', 'week', 'month'].includes(String(req.query.window)) ? (req.query.window as 'day' | 'week' | 'month') : 'day';
+    const window = ['day', 'week', 'month'].includes(String(req.query.window))
+      ? (req.query.window as 'day' | 'week' | 'month')
+      : 'day';
     if (!(CHAINS as readonly string[]).includes(chain)) {
       res.status(400).json({ error: `invalid chain "${chain}"` });
       return;
     }
-    balanceSeries(ca, chain as Chain, window)
+    balanceSeries(ca, chain as Chain, window, { allowRefresh: false })
       .then((series) => res.json(series))
-      .catch((e: unknown) => res.status(502).json({ error: String(e).slice(0, 200) }));
+      .catch((error: unknown) => {
+        res.status(502).json({ error: String(error).slice(0, 200) });
+      });
   });
-  */
 
   app.use((_req, res) => {
     res.status(404).json({ error: 'not found' });

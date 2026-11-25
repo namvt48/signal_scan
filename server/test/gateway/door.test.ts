@@ -140,11 +140,38 @@ test('FW direct pool load-balances calls across its configured Browserless endpo
   }
 });
 
+test('pausing FW blocks requests before they enter either pool', async () => {
+  const general = await startedPool(fakeDeps({}));
+  const freshWallet = await startedPool(fakeDeps({}));
+  setPoolForTest(general);
+  setFreshWalletPoolForTest(freshWallet);
+  const previous = process.env.NANSEN_FW_ENABLED;
+  process.env.NANSEN_FW_ENABLED = '0';
+
+  try {
+    const fw = await nansenBrowserPostJson(NANSEN_HOLDERS_GINI_URL, {});
+    assert.deepEqual(fw, { status: 503, json: null, classification: 'unavailable' });
+    assert.equal(freshWallet.stats()[0]?.requests, 0);
+    assert.equal(general.stats()[0]?.requests, 0);
+    assert.equal((await nansenBrowserPostJson(NANSEN_VOLUME_DETAILS_URL, {})).status, 200);
+    assert.equal(general.stats()[0]?.requests, 1);
+  } finally {
+    if (previous === undefined) delete process.env.NANSEN_FW_ENABLED;
+    else process.env.NANSEN_FW_ENABLED = previous;
+    setPoolForTest(null);
+    setFreshWalletPoolForTest(null);
+    general.stop();
+    freshWallet.stop();
+  }
+});
+
 test('shared collector sends Gini through the Fresh Wallet pool and other questions through the general pool', async () => {
   const general = await startedPool(fakeDeps({}));
   const freshWallet = await startedPool(fakeDeps({}));
   setPoolForTest(general);
   setFreshWalletPoolForTest(freshWallet);
+  const previous = process.env.NANSEN_FW_ENABLED;
+  process.env.NANSEN_FW_ENABLED = '1';
 
   try {
     await nansenBrowserPostJson(NANSEN_HOLDERS_GINI_URL, { ca: 'gini' });
@@ -167,6 +194,8 @@ test('shared collector sends Gini through the Fresh Wallet pool and other questi
       [1],
     );
   } finally {
+    if (previous === undefined) delete process.env.NANSEN_FW_ENABLED;
+    else process.env.NANSEN_FW_ENABLED = previous;
     setPoolForTest(null);
     setFreshWalletPoolForTest(null);
     general.stop();

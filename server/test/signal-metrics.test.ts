@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { freshDisplayValue, holderCountClass, netInflowUsd, percentageInRange, sumKnownPercentages, sumKnownUsd, totalBalanceUsd, trackedHoldingClass, trackedUsdClass, volume24hClass, volumeClass } from '../../src/lib/signalMetrics.js';
+import { holderCountClass, netInflowUsd, percentageInRange, sumKnownPercentages, sumKnownUsd, totalBalanceUsd, trackedHoldingClass, trackedUsdClass, volume24hClass, volumeClass } from '../../src/lib/signalMetrics.js';
 import { sortTrackedWalletsByBalance } from '../../src/lib/walletSort.js';
 import type { TrackedWalletStat } from '../../src/types.js';
 
@@ -16,16 +16,6 @@ test('percentage ranges are inclusive, preserve zero, and exclude unknown only w
   assert.equal(percentageInRange(15, 'bad', ''), false);
   assert.equal(percentageInRange(15, '-1', ''), false);
   assert.equal(percentageInRange(15, '', '101'), false);
-});
-
-test('dashboard Fresh cell hides below-threshold values but keeps threshold equality and debug values', () => {
-  assert.equal(freshDisplayValue(11.99, 12, false), undefined);
-  assert.equal(freshDisplayValue(12, 12, false), 12);
-  assert.equal(freshDisplayValue(12.01, 12, false), 12.01);
-  assert.equal(freshDisplayValue(50, 12, false), 50, 'stale high historical readings may stay visible');
-  assert.equal(freshDisplayValue(11.99, 12, true), 11.99, 'all-factors debug remains ungated');
-  assert.equal(freshDisplayValue(11.99, null, false), undefined, 'unknown thresholds fail closed in normal mode');
-  assert.equal(freshDisplayValue(undefined, 12, true), undefined);
 });
 
 test('tracked-wallet Bal sort is per-list, stable for ties, and keeps unknown balances last', () => {
@@ -70,9 +60,10 @@ test('Total balance sums all native and FOMO balances, including members beyond 
   assert.equal(totalBalanceUsd([{ balUsd: 0 }], [{ balUsd: 0 }]), 0);
 });
 
-test('Total balance never presents incomplete or invalid member balances as a complete sum', () => {
+test('Total balance treats unknown FOMO balances as zero but preserves unknown native balances', () => {
   assert.equal(totalBalanceUsd([{}], []), undefined);
-  assert.equal(totalBalanceUsd([{ balUsd: 100 }], [{}]), undefined);
+  assert.equal(totalBalanceUsd([{ balUsd: 100 }], [{}]), 100);
+  assert.equal(totalBalanceUsd([], [{}]), 0);
   assert.equal(totalBalanceUsd([{}, { balUsd: 100 }], []), undefined);
   assert.equal(totalBalanceUsd([], [{ balUsd: Number.NaN }]), undefined);
   assert.equal(totalBalanceUsd([{ balUsd: Infinity }], []), undefined);

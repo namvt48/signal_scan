@@ -66,6 +66,27 @@ body {
   font-family: "Plus Jakarta Sans Variable", ui-sans-serif, system-ui, sans-serif;
   -webkit-font-smoothing: antialiased;
 }
+/* CA Details uses dashboard-sized type without enlarging the dense main table. */
+.ca-details-modal :is(
+  [class~="text-[9px]"],
+  [class~="text-[10px]"],
+  [class~="text-[10.5px]"],
+  [class~="text-[11px]"],
+  [class~="text-[11.5px]"],
+  [class~="text-[12px]"],
+  [class~="text-[12.65px]"],
+  .text-xs
+) {
+  font-size: 13px !important;
+}
+
+.ca-details-modal :is(
+  [class~="text-[13px]"],
+  [class~="text-[13.8px]"]
+),
+.ca-details-modal svg text {
+  font-size: 14px !important;
+}
 
 ::selection {
   background-color: var(--c-accent);
@@ -239,6 +260,24 @@ body {
 .trade-breakdown-content p.text-xs { font-size: 14.4px !important; }
 /* ---------- per-token note ---------- */
 .signal-ticker-col{ width:var(--ticker-width,128px) !important; }
+.signal-identity-grid{ display:grid; width:100%; grid-template-columns:80fr var(--ticker-width-fr) 64fr 96fr 160fr; }
+.signal-identity-grid.with-index{ grid-template-columns:40fr 80fr var(--ticker-width-fr) 64fr 96fr 160fr; }
+.signal-identity-index,
+.signal-identity-avatar,
+.signal-identity-ticker,
+.signal-identity-tier,
+.signal-identity-market,
+.signal-identity-ca{ display:flex; min-width:0; align-items:center; padding:14px; }
+.signal-identity-index{ justify-content:center; }
+.signal-identity-avatar{ justify-content:center; padding-right:10px; padding-left:10px; }
+.signal-identity-ticker{ overflow:hidden; }
+.signal-identity-tier,
+.signal-identity-market,
+.signal-identity-ca{ justify-content:center; }
+.signal-description-inline,
+.signal-description-pending{ grid-column:1/-1; min-width:0; }
+.signal-description-inline{ padding:0 14px 6px; }
+.signal-description-pending{ height:1px; }
 .ticker-cell{ white-space: nowrap; }
 .note-flag{
   display:inline-flex; align-items:center; justify-content:center;
@@ -277,6 +316,11 @@ body {
 .note-editor.below::after{ top:-11px; }
 .note-editor.above::after{ bottom:-11px; }
 .note-pop-content{ box-sizing:border-box; max-height:inherit; overflow-y:auto; }
+.token-description-pop{ width:min(620px,calc(100vw - 24px)); padding:0; pointer-events:auto; }
+.token-description-pop-content{ box-sizing:border-box; max-height:min(520px,calc(100vh - 24px)); overflow-y:auto; padding:14px 18px 16px; }
+.token-description-pop-head{ display:flex; align-items:center; gap:10px; margin-bottom:8px; color:var(--c-ink); font-size:15px; font-weight:800; }
+.token-description-chain{ border-radius:999px; background:var(--c-good-ink); color:var(--c-pos); padding:2px 7px; font-family:monospace; font-size:9.5px; font-weight:700; text-transform:uppercase; }
+.token-description-pop-body{ color:var(--c-ink2); font-size:15px; line-height:1.6; white-space:pre-wrap; overflow-wrap:anywhere; }
  .note-editor{ width:min(1080px,calc(100vw - 24px)); min-height:var(--editor-min-height,360px); padding:0; }
  .note-editor-content{ display:flex; min-height:var(--editor-min-height,360px); flex-direction:column; padding:24px 28px; }
 .note-ed-head{ display:flex; align-items:center; gap:24px; margin-bottom:24px; }
@@ -324,6 +368,8 @@ body {
   .signal-mc-col { width: 76px !important; }
   .signal-ca-col { width: 104px !important; }
   .signal-tracked-col { width: 480px !important; }
+  .signal-identity-grid { grid-template-columns:80fr var(--ticker-width-fr) 52fr 76fr 104fr; }
+  .signal-identity-grid.with-index { grid-template-columns:40fr 80fr var(--ticker-width-fr) 52fr 76fr 104fr; }
 }
 
 @media (max-width:520px){

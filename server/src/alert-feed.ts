@@ -1,6 +1,6 @@
 import type { Chain } from './shared/chain.js';
 
-export type AlertMetric = 'fresh' | 't100' | 'trackerBuy';
+export type AlertMetric = 'fresh' | 't100' | 'trackerBuy' | 'trackerSell';
 
 export type AlertOrigin = 'market' | 'wallet' | 'fomo';
 
@@ -21,6 +21,8 @@ export interface AlertMetricSnapshot {
   marketCap: number | null;
   marketCapAt: number | null;
   freshPct: number | null;
+  /** Absent on legacy Nansen observations. */
+  freshSource?: 'gmgn';
   t100Multiple: number | null;
   /** Visible holder count when the observation was captured. */
   holders?: number | null;

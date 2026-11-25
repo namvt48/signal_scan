@@ -1,6 +1,6 @@
 import { renderCaIdenticon } from '../token-avatar.js';
 import type { Chain } from '../shared/chain.js';
-import type { AlertTrackedMetadata } from '../alert-feed.js';
+import type { AlertMetricSnapshot, AlertTrackedMetadata } from '../alert-feed.js';
 import type { PeriodicScanItem } from '../periodic-scan.js';
 export type TelegramAlert = {
   alertId: string;
@@ -10,13 +10,15 @@ export type TelegramAlert = {
   marketCap?: number;
   marketCapAt?: number;
   trigger: {
-    metric: 'fresh' | 't100' | 'trackerBuy';
+    metric: 'fresh' | 't100' | 'trackerBuy' | 'trackerSell';
     previous: number;
     current: number;
     responseAt: number;
+    freshSource?: AlertMetricSnapshot['freshSource'];
     buyer?: { name: string; address?: string };
   };
   nansen: { freshPct?: number; t100Multiple?: number; lf?: number };
+  holders?: number;
   trackedHoldingPct?: number;
   iconUrl?: string;
   xHandle?: string;
@@ -53,8 +55,8 @@ function escapeHtml(value: string): string {
   return value.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;').replaceAll('"', '&quot;');
 }
 
-function value(value: number | undefined, suffix = ''): string {
-  return value === undefined || !Number.isFinite(value) ? 'chưa có' : `${dashboardNumber(value)}${suffix}`;
+function value(value: number | null | undefined, suffix = ''): string {
+  return value === null || value === undefined || !Number.isFinite(value) ? 'chưa có' : `${dashboardNumber(value)}${suffix}`;
 }
 function marketCapText(value: number | undefined): string {
   if (value === undefined || !Number.isFinite(value)) return 'chưa có';
@@ -160,13 +162,17 @@ export function formatTelegramAlert(alert: TelegramAlert): string {
   const rawTicker = alert.symbol?.trim().slice(0, 128) || `${alert.ca.slice(0, 6)}…${alert.ca.slice(-4)}`;
   const ticker = rawTicker.startsWith('$') ? rawTicker : `$${rawTicker}`;
   const url = `https://gmgn.ai/${alert.chain}/token/${encodeURIComponent(alert.ca)}`;
+  const gmgnFresh = alert.trigger.metric === 'fresh' && alert.trigger.freshSource === 'gmgn';
+  const freshLabel = gmgnFresh ? 'Fresh wallet growth (GMGN)' : 'Fresh wallet growth';
   const triggerText = alert.trigger.metric === 'fresh'
     ? alert.trigger.previous > 0
-      ? `Fresh wallet growth: +${numberText(((alert.trigger.current - alert.trigger.previous) / alert.trigger.previous) * 100)}% (${numberText(alert.trigger.previous)}% → ${numberText(alert.trigger.current)}%)`
-      : `Fresh wallet growth: unavailable (0% → ${numberText(alert.trigger.current)}%)`
+      ? `${freshLabel}: +${numberText(((alert.trigger.current - alert.trigger.previous) / alert.trigger.previous) * 100)}% (${numberText(alert.trigger.previous)}% → ${numberText(alert.trigger.current)}%)`
+      : `${freshLabel}: 0% → ${numberText(alert.trigger.current)}% (from zero)`
     : alert.trigger.metric === 't100'
       ? `Top100 increase: ${numberText(alert.trigger.previous)} → ${numberText(alert.trigger.current)}`
-      : `Tracker Buying: ${trackerBuyerText(alert.trigger.buyer)} bought ${usdText(alert.trigger.current)}`;
+      : alert.trigger.metric === 'trackerSell'
+        ? `Tracker Selling: ${trackerBuyerText(alert.trigger.buyer)} sold ${usdText(alert.trigger.current)}`
+        : `Tracker Buying: ${trackerBuyerText(alert.trigger.buyer)} bought ${usdText(alert.trigger.current)}`;
   const xHandle = alert.xHandle && /^[A-Za-z0-9_]{1,15}$/.test(alert.xHandle) ? alert.xHandle : undefined;
   const xSearchUrl = `https://x.com/search?q=${encodeURIComponent(alert.ca)}`;
   const trackedLines = alert.tracked === undefined
@@ -179,7 +185,8 @@ export function formatTelegramAlert(alert: TelegramAlert): string {
     ? trackedNamesLines('FOMO users', alert.tracked.fomoUsers)
     : [];
   const metricLines = [
-    `Nansen: Top100 ${metricValue(alert.nansen.t100Multiple, dashboardNumber)} | Low Float ${metricValue(alert.nansen.lf, dashboardCompact)} | Fresh ${metricValue(alert.nansen.freshPct, dashboardNumber, '%')}`,
+    `Nansen: Top100 ${metricValue(alert.nansen.t100Multiple, dashboardNumber)} | Low Float ${metricValue(alert.nansen.lf, dashboardCompact)}${gmgnFresh ? '' : ` | Fresh ${metricValue(alert.nansen.freshPct, dashboardNumber, '%')}`}`,
+    `Holders: ${metricValue(alert.holders, (count) => Math.round(count).toLocaleString('en-US'))}`,
     `Tracker holding: ${value(alert.trackedHoldingPct, '%')}`,
     ...trackedLines,
   ];
@@ -249,8 +256,20 @@ export class TelegramBot {
     private readonly renderAvatar?: (symbol?: string, ca?: string, chain?: Chain, source?: 'A' | 'B') => Promise<Uint8Array>,
     private readonly threads: TelegramThreadIds = {},
     private readonly periodicChatId: string = '',
+    private readonly resourceChatId: string = '',
   ) {
     this.configured = token.trim().length > 0 && alertChatId.trim().length > 0;
+  }
+
+  async sendResourceAlert(text: string): Promise<void> {
+    if (!this.token.trim() || !this.resourceChatId.trim()) {
+      throw new TelegramSendError('Resource alert Telegram channel is not configured');
+    }
+    await this.request('sendMessage', {
+      chat_id: this.resourceChatId,
+      text,
+      disable_web_page_preview: true,
+    });
   }
 
   async send(

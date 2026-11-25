@@ -1,28 +1,54 @@
-import { getDb, getLatestAlertMetricObservationId } from './db.js';
+import { canonicalCa, CHAINS, type Chain } from './shared/chain.js';
+import { findTrackedCa, getDb, getLatestAlertMetricObservationId, getTokenState, hasPublicTokenData, isPassTier } from './db.js';
+import { isGmgnFwCurrent } from './gmgn-fw.js';
 import {
   exportActivity,
   exportAlerts,
   exportBalanceSeries,
   exportFomoPositions,
-  exportFomoToken,
   exportFomoTokenStats,
   exportFomoTokens,
   exportFomoTrades,
   exportFomoUsers,
   exportSnapshot,
-  exportToken,
   exportTokenDetail,
   exportTrades,
+  exportTrackedFomoToken,
+  exportTrackedToken,
   exportWallets,
+  readPublicFresh,
 } from './public-export.js';
-import { assembleSignals, type TokenSignal } from './signals.js';
+import { assemblePublicCaSignal, assemblePublicSignals, type TokenSignal } from './signals.js';
 import type { PublicFomoToken, PublicToken } from './public-api-contract.js';
-import { canonicalCa, CHAINS, type Chain } from './shared/chain.js';
+import { getTokenDescription, getTokenDescriptionHistory } from './token-description.js';
 
 export interface PublicExportResult {
   status: number;
   body: unknown;
   headers?: Record<string, string>;
+}
+
+function isPriceEligible(token: Pick<PublicToken, 'market'>): boolean {
+  return token.market.price == null || token.market.price <= 5;
+}
+
+function tokenForLookup(
+  chain: Chain,
+  ca: string,
+  cachedToken: PublicToken | undefined,
+  getSignals: () => readonly TokenSignal[],
+): PublicToken | undefined {
+  if (isPassTier(ca, chain)) return undefined;
+  if (cachedToken) return isPriceEligible(cachedToken) ? cachedToken : undefined;
+  const token = exportTrackedToken(chain, ca, Date.now(), getSignals());
+  return token && isPriceEligible(token) ? token : undefined;
+}
+
+
+function isCurrentPriceEligible(chain: Chain, ca: string): boolean {
+  const state = getDb().prepare('SELECT price FROM token_state WHERE chain = ? AND ca = ?').get(chain, ca) as
+    { price: number | null } | undefined;
+  return state?.price == null || state.price <= 5;
 }
 
 let cachedExportSnapshot: { revision: number; externalRevision: number; computedAt: number; signals: TokenSignal[] } | null = null;
@@ -37,7 +63,7 @@ function cachedSignals(): readonly TokenSignal[] {
       Date.now() - cachedExportSnapshot.computedAt < 500) {
     return cachedExportSnapshot.signals;
   }
-  const signals = db.transaction(() => assembleSignals(Date.now(), true))();
+  const signals = assemblePublicSignals();
   const after = dbRevision();
   if (before.local !== after.local || before.external !== after.external) return signals;
   cachedExportSnapshot = { revision: after.local, externalRevision: after.external, computedAt: Date.now(), signals };
@@ -45,6 +71,33 @@ function cachedSignals(): readonly TokenSignal[] {
 }
 
 
+export interface PublicExportNotFound {
+  resource: string;
+  chain: string;
+  ca: string;
+  reason: 'untracked' | 'incomplete' | 'stale';
+  missingFields?: string[];
+}
+
+export function diagnosePublicExportNotFound(chain: Chain, ca: string, resource: string, now = Date.now()): PublicExportNotFound {
+  const state = getTokenState(ca, chain);
+  if (!state && !findTrackedCa(ca, chain, true) && !hasPublicTokenData(ca, chain)) {
+    return { resource, chain, ca, reason: 'untracked' };
+  }
+  const missingFields: string[] = [];
+  if (!state) missingFields.push('token_state');
+  else {
+    if (!state.symbol?.trim()) missingFields.push('symbol');
+    if (state.supply == null) missingFields.push('supply');
+    if (state.price == null) missingFields.push('price');
+    if (state.t100_multiple == null) missingFields.push('t100');
+    if (state.genesis_bal == null) missingFields.push('genesis');
+    const fw = readPublicFresh(state, now);
+    if (!fw) missingFields.push('fresh');
+    else if (!isGmgnFwCurrent(fw.t, now)) missingFields.push('fresh_current');
+  }
+  return { resource, chain, ca, reason: missingFields.includes('fresh_current') ? 'stale' : 'incomplete', missingFields };
+}
 export async function publicExportResource(
   query: Record<string, unknown>,
   options: { signals?: () => readonly TokenSignal[]; snapshot?: () => Promise<{ generatedAt: number; tokens: PublicToken[]; fomoTokens: PublicFomoToken[]; findToken?: (chain: string, ca: string) => PublicToken | undefined; findFomoToken?: (chain: string, ca: string) => PublicFomoToken | undefined }>; readOnly?: boolean } = {},
@@ -58,14 +111,22 @@ export async function publicExportResource(
     return { status: 400, body: { error: 'invalid pagination' } };
   }
   const signals = options.signals ?? cachedSignals;
+  const lookupSignals = (chain: Chain, ca: string): readonly TokenSignal[] => {
+    if (options.signals && findTrackedCa(ca, chain)) {
+      const signal = options.signals().find((item) => item.chain === chain && item.ca === ca);
+      if (signal) return [signal];
+    }
+    const signal = assemblePublicCaSignal(ca, chain);
+    return signal ? [signal] : [];
+  };
   if (resource === 'tokens') {
     if (options.snapshot) {
       const snapshot = await options.snapshot();
-      return { status: 200, headers: { 'X-Signal-Scan-Snapshot-At': String(snapshot.generatedAt) }, body: { generatedAt: snapshot.generatedAt, data: snapshot.tokens.slice(afterId, afterId + limit), nextOffset: afterId + limit < snapshot.tokens.length ? afterId + limit : null } };
+      const eligible = snapshot.tokens.filter(isPriceEligible);
+      return { status: 200, headers: { 'X-Signal-Scan-Snapshot-At': String(snapshot.generatedAt) }, body: { generatedAt: snapshot.generatedAt, data: eligible.slice(afterId, afterId + limit), nextOffset: afterId + limit < eligible.length ? afterId + limit : null } };
     }
-    const all = signals();
-    const snapshot = exportSnapshot(Date.now(), all.slice(afterId, afterId + limit));
-    return { status: 200, body: { generatedAt: snapshot.generatedAt, data: snapshot.tokens, nextOffset: afterId + limit < all.length ? afterId + limit : null } };
+    const snapshot = exportSnapshot(Date.now(), signals());
+    return { status: 200, body: { generatedAt: snapshot.generatedAt, data: snapshot.tokens.slice(afterId, afterId + limit), nextOffset: afterId + limit < snapshot.tokens.length ? afterId + limit : null } };
   }
   if (resource === 'wallets') {
     const data = exportWallets();
@@ -76,6 +137,25 @@ export async function publicExportResource(
     const origin = query.origin === 'fomo' ? 'fomo' : 'main';
     return { status: 200, body: exportAlerts(afterId, limit, origin) };
   }
+  if (resource === 'description') {
+    const { chain, ca } = query;
+    if (typeof chain !== 'string' || !CHAINS.includes(chain as Chain) || typeof ca !== 'string' || ca.length < 1 || ca.length > 128) {
+      return { status: 400, body: { error: 'invalid token identity' } };
+    }
+    const description = getTokenDescription(ca, chain as Chain);
+    return description
+      ? { status: 200, body: { data: description } }
+      : { status: 404, body: { error: 'description not found' } };
+  }
+  if (resource === 'descriptionHistory') {
+    const { chain, ca } = query;
+    if (typeof chain !== 'string' || !CHAINS.includes(chain as Chain) || typeof ca !== 'string' || ca.length < 1 || ca.length > 128) {
+      return { status: 400, body: { error: 'invalid token identity' } };
+    }
+    const limit = Math.max(1, Math.min(100, Number(query.limit) || 50));
+    const history = getTokenDescriptionHistory(ca, chain as Chain, limit);
+    return { status: 200, body: { data: history } };
+  }
   if (resource === 'token' || resource === 'detail' || resource === 'fomoToken') {
     const chain = query.chain;
     const ca = query.ca;
@@ -84,17 +164,34 @@ export async function publicExportResource(
     }
     const normalized = canonicalCa(ca, chain as Chain);
     if (resource === 'detail') {
-      const detail = exportTokenDetail(chain as Chain, normalized);
+      const tokenSnapshot = options.snapshot ? await options.snapshot() : undefined;
+      const cachedToken = tokenSnapshot?.findToken?.(chain, normalized) ?? tokenSnapshot?.tokens.find((item) => item.chain === chain && item.ca === normalized);
+      const token = tokenForLookup(chain as Chain, normalized, cachedToken, () => lookupSignals(chain as Chain, normalized));
+      if (!token) {
+        return { status: 404, body: { error: 'token not found' } };
+      }
+      const detail = exportTokenDetail(chain as Chain, normalized, token.metrics);
       return detail ? { status: 200, body: detail } : { status: 404, body: { error: 'token not found' } };
     }
     if (resource === 'fomoToken') {
-      const snapshot = options.snapshot ? await options.snapshot() : undefined;
-      const token = snapshot ? snapshot.findFomoToken?.(chain, normalized) ?? snapshot.fomoTokens.find((item) => item.chain === chain && item.ca === normalized) : exportFomoToken(chain as Chain, normalized, Date.now(), signals());
-      return token ? { status: 200, ...(snapshot ? { headers: { 'X-Signal-Scan-Snapshot-At': String(snapshot.generatedAt) } } : {}), body: token } : { status: 404, body: { error: 'token not found' } };
+      if (isPassTier(normalized, chain as Chain)) return { status: 404, body: { error: 'token not found' } };
+      const tokenSnapshot = options.snapshot ? await options.snapshot() : undefined;
+      const cachedToken = tokenSnapshot
+        ? tokenSnapshot.findFomoToken?.(chain, normalized) ?? tokenSnapshot.fomoTokens.find((item) => item.chain === chain && item.ca === normalized)
+        : undefined;
+      const token = cachedToken ?? exportTrackedFomoToken(chain as Chain, normalized, Date.now(), lookupSignals(chain as Chain, normalized));
+      return token && isPriceEligible(token)
+        ? { status: 200, ...(cachedToken && tokenSnapshot ? { headers: { 'X-Signal-Scan-Snapshot-At': String(tokenSnapshot.generatedAt) } } : {}), body: token }
+        : { status: 404, body: { error: 'token not found' } };
     }
-    const snapshot = options.snapshot ? await options.snapshot() : undefined;
-    const token = snapshot ? snapshot.findToken?.(chain, normalized) ?? snapshot.tokens.find((item) => item.chain === chain && item.ca === normalized) : exportToken(chain as Chain, normalized, Date.now(), signals());
-    return token ? { status: 200, ...(snapshot ? { headers: { 'X-Signal-Scan-Snapshot-At': String(snapshot.generatedAt) } } : {}), body: token } : { status: 404, body: { error: 'token not found' } };
+    const tokenSnapshot = options.snapshot ? await options.snapshot() : undefined;
+    const cachedToken = tokenSnapshot
+      ? tokenSnapshot.findToken?.(chain, normalized) ?? tokenSnapshot.tokens.find((item) => item.chain === chain && item.ca === normalized)
+      : undefined;
+    const token = tokenForLookup(chain as Chain, normalized, cachedToken, () => lookupSignals(chain as Chain, normalized));
+    return token
+      ? { status: 200, ...(cachedToken && tokenSnapshot ? { headers: { 'X-Signal-Scan-Snapshot-At': String(tokenSnapshot.generatedAt) } } : {}), body: token }
+      : { status: 404, body: { error: 'token not found' } };
   }
   if (resource === 'balance') {
     const chain = query.chain;
@@ -104,8 +201,15 @@ export async function publicExportResource(
         (window !== 'day' && window !== 'week' && window !== 'month')) {
       return { status: 400, body: { error: 'invalid balance query' } };
     }
+    const normalized = canonicalCa(ca, chain as Chain);
+    const tokenSnapshot = options.snapshot ? await options.snapshot() : undefined;
+    const cachedToken = tokenSnapshot?.findToken?.(chain, normalized) ?? tokenSnapshot?.tokens.find((item) => item.chain === chain && item.ca === normalized);
+    if (!tokenForLookup(chain as Chain, normalized, cachedToken, () => lookupSignals(chain as Chain, normalized))) {
+      return { status: 404, body: { error: 'token not found' } };
+    }
     try {
-      return { status: 200, body: await exportBalanceSeries(chain as Chain, canonicalCa(ca, chain as Chain), window, { allowRefresh: options.readOnly !== true }) };
+      const allowRefresh = options.readOnly !== true && findTrackedCa(normalized, chain as Chain) !== undefined;
+      return { status: 200, body: await exportBalanceSeries(chain as Chain, normalized, window, { allowRefresh }) };
     } catch {
       return { status: 503, body: { error: 'balance series unavailable' } };
     }
@@ -118,7 +222,13 @@ export async function publicExportResource(
         !Number.isSafeInteger(from) || !Number.isSafeInteger(to) || from < 0 || to <= from || to - from > 31 * 86_400_000) {
       return { status: 400, body: { error: 'invalid activity query' } };
     }
-    return { status: 200, body: exportActivity(chain as Chain, canonicalCa(ca, chain as Chain), from, to) };
+    const normalized = canonicalCa(ca, chain as Chain);
+    const tokenSnapshot = options.snapshot ? await options.snapshot() : undefined;
+    const cachedToken = tokenSnapshot?.findToken?.(chain, normalized) ?? tokenSnapshot?.tokens.find((item) => item.chain === chain && item.ca === normalized);
+    if (!tokenForLookup(chain as Chain, normalized, cachedToken, () => lookupSignals(chain as Chain, normalized))) {
+      return { status: 404, body: { error: 'token not found' } };
+    }
+    return { status: 200, body: exportActivity(chain as Chain, normalized, from, to) };
   }
   if (resource === 'trades') {
     const walletId = query.walletId;
@@ -136,11 +246,11 @@ export async function publicExportResource(
   if (resource === 'fomoTokens') {
     if (options.snapshot) {
       const snapshot = await options.snapshot();
-      return { status: 200, headers: { 'X-Signal-Scan-Snapshot-At': String(snapshot.generatedAt) }, body: { generatedAt: snapshot.generatedAt, data: snapshot.fomoTokens.slice(afterId, afterId + limit), nextOffset: afterId + limit < snapshot.fomoTokens.length ? afterId + limit : null } };
+      const eligible = snapshot.fomoTokens.filter(isPriceEligible);
+      return { status: 200, headers: { 'X-Signal-Scan-Snapshot-At': String(snapshot.generatedAt) }, body: { generatedAt: snapshot.generatedAt, data: eligible.slice(afterId, afterId + limit), nextOffset: afterId + limit < eligible.length ? afterId + limit : null } };
     }
-    const all = signals();
-    const snapshot = exportFomoTokens(Date.now(), all.slice(afterId, afterId + limit));
-    return { status: 200, body: { generatedAt: snapshot.generatedAt, data: snapshot.tokens, nextOffset: afterId + limit < all.length ? afterId + limit : null } };
+    const snapshot = exportFomoTokens(Date.now(), signals());
+    return { status: 200, body: { generatedAt: snapshot.generatedAt, data: snapshot.tokens.slice(afterId, afterId + limit), nextOffset: afterId + limit < snapshot.tokens.length ? afterId + limit : null } };
   }
   if (resource === 'fomoTokenStats') {
     const chain = query.chain;
@@ -148,7 +258,9 @@ export async function publicExportResource(
     if (typeof chain !== 'string' || !CHAINS.includes(chain as Chain) || typeof ca !== 'string' || ca.length < 1 || ca.length > 128) {
       return { status: 400, body: { error: 'invalid token identity' } };
     }
-    return { status: 200, body: { data: exportFomoTokenStats(chain as Chain, canonicalCa(ca, chain as Chain)) } };
+    const normalized = canonicalCa(ca, chain as Chain);
+    if (!isCurrentPriceEligible(chain as Chain, normalized)) return { status: 404, body: { error: 'token not found' } };
+    return { status: 200, body: { data: exportFomoTokenStats(chain as Chain, normalized) } };
   }
   if (resource === 'fomoTrades') {
     const userId = query.userId;

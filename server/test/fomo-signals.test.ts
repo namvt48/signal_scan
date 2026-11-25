@@ -1,9 +1,11 @@
 import { before, test } from 'node:test';
 import assert from 'node:assert/strict';
+import { config } from '../src/config.js';
 import { getDb, insertFomoTrade, insertFomoUser, insertTrackedCa, insertWallet, listTrackedCas, open, syncFomoPositionsSnapshot, upsertFomoPosition } from '../src/db.js';
-import { insertTrades, upsertTokenInfo } from '../src/ingest.js';
+import { insertTrades, replaceWalletBalances, upsertTokenInfo } from '../src/ingest.js';
 import { assembleSignals, fomoUserStats, fomoUserStatsByCa } from '../src/signals.js';
 import type { TokenInfo } from '../src/providers/provider.js';
+import { thresholdDefaults, updateThresholds } from '../src/settings.js';
 
 // FOMO stats mirror trackedWalletStats' membership-vs-window split:
 // MEMBERSHIP = has EVER had a type='buy' row for this (ca, chain) (ever-bought,
@@ -53,6 +55,8 @@ function token(ca: string, chain: 'sol' | 'base' = 'sol'): TokenInfo {
 
 before(() => {
   open(':memory:');
+  // This suite tests FOMO aggregation, not the independent dashboard minUsd gate.
+  updateThresholds({ ...thresholdDefaults(), minUsd: 0 });
 
   alice = insertFomoUser({ handle: '@alice', name: 'Alice', clan: 'fomolab' }).id;
   bob = insertFomoUser({ handle: '@bob' }).id; // name '' + clan NULL -> both keys omitted
@@ -169,7 +173,6 @@ test('fomoUserStats: a sell-only user IS listed when FOMO recorded a bought posi
     trades: 1,
     lastTs: NOW - 600_000,
     holdingAmount: 1000,
-    balUsd: 2,
   });
   assert.deepStrictEqual(fomoUserStatsByCa(NOW).get(`sol:${CA_Q}`), [r]);
 });
@@ -256,6 +259,101 @@ test('assembleSignals: fomoUsers populated; FOMO trades leak nothing into the tr
   const empty = assembleSignals(NOW).find((s) => s.ca === CA_E);
   assert.ok(empty);
   assert.deepStrictEqual(empty.fomoUsers, []);
+});
+test('assembleSignals merges visible FOMO and native totals without hiding unknowns', () => {
+  const previousShowFomo = config.showFomo;
+  config.showFomo = true;
+  try {
+    const wallet = insertWallet({ address: 'mixed-native-wallet', name: 'Native', tags: [], chain: 'sol', source: 'manual' });
+    insertTrades(wallet.id, [{
+      tx: 'mixed-native-buy', ts: NOW - 1000, side: 'buy', ca: CA_F, chain: 'sol', amountUsd: 100, price: 1,
+    }], 'watch');
+    replaceWalletBalances(wallet.id, 'sol', [{ ca: CA_F, amount: 500 }]);
+    getDb().prepare('INSERT INTO fomo_holdings (fomo_user_id, ca, chain, wallet, amount, measured_at) VALUES (?, ?, ?, ?, ?, ?)')
+      .run(alice, CA_F, 'sol', 'alice-wallet', 100, NOW);
+    getDb().prepare('INSERT INTO fomo_holdings (fomo_user_id, ca, chain, wallet, amount, measured_at) VALUES (?, ?, ?, ?, ?, ?)')
+      .run(bob, CA_F, 'sol', 'bob-wallet', 200, NOW);
+
+    const mixed = assembleSignals(NOW).find((signal) => signal.ca === CA_F);
+    assert.ok(mixed);
+    assert.ok(Math.abs(mixed.trackedHolding - 0.00008) < 1e-12, 'native and FOMO token units share the token supply denominator');
+    config.showFomo = false;
+    const nativeOnly = assembleSignals(NOW).find((signal) => signal.ca === CA_F);
+    assert.ok(nativeOnly);
+    assert.equal(nativeOnly.trackedInflow, 100);
+    assert.ok(Math.abs(nativeOnly.trackedHolding - 0.00005) < 1e-12);
+    config.showFomo = true;
+    getDb().prepare('UPDATE token_state SET supply = 0 WHERE ca = ? AND chain = ?').run(CA_F, 'sol');
+    assert.equal(assembleSignals(NOW).find((signal) => signal.ca === CA_F)?.trackedHolding, null, 'non-positive supply is unknown');
+    getDb().prepare('UPDATE token_state SET supply = ? WHERE ca = ? AND chain = ?').run(1e9, CA_F, 'sol');
+
+    const unknownUsd = assembleSignals(NOW).find((signal) => signal.ca === CA_P);
+    assert.ok(unknownUsd);
+    assert.equal(unknownUsd.trackedInflow, null, 'an unresolved FOMO buy makes merged inflow unknown');
+    assert.equal(unknownUsd.trackedHolding, null, 'missing supply keeps holding percentage unknown');
+
+    const zeroCa = 'fomoCa-measured-zero-010';
+    const zeroUser = insertFomoUser({ handle: '@zero-total' }).id;
+    insertTrackedCa({ address: zeroCa, chain: 'sol', note: '', entryUsd: 60 });
+    upsertTokenInfo(token(zeroCa));
+    insertFomoTrade({ fomo_user_id: zeroUser, event_id: 'zero-total-buy', ca: zeroCa, chain: 'sol', type: 'buy', trade_usd: 10, ts: NOW - 1000 });
+    getDb().prepare('INSERT INTO fomo_holdings (fomo_user_id, ca, chain, wallet, amount, pct, measured_at) VALUES (?, ?, ?, ?, ?, ?, ?)')
+      .run(zeroUser, zeroCa, 'sol', 'zero-wallet', 0, 0, NOW);
+    const measuredZero = assembleSignals(NOW).find((signal) => signal.ca === zeroCa);
+    assert.ok(measuredZero);
+    assert.equal(measuredZero.trackedHolding, 0, 'a measured zero with known supply remains zero');
+  } finally {
+    config.showFomo = previousShowFomo;
+  }
+});
+
+test('unknown FOMO holding contributes zero to tracked holding, but unknown native holding stays unknown', () => {
+  const previousShowFomo = config.showFomo;
+  config.showFomo = true;
+  try {
+    const ca = 'fomoCa-unknown-holding-011';
+    const user = insertFomoUser({ handle: '@unknown-holding' }).id;
+    insertTrackedCa({ address: ca, chain: 'sol', note: '', entryUsd: 60 });
+    upsertTokenInfo(token(ca));
+    insertFomoTrade({ fomo_user_id: user, event_id: 'unknown-holding-buy', ca, chain: 'sol', type: 'buy', trade_usd: 10, ts: NOW - 1000 });
+
+    const fomoOnly = assembleSignals(NOW).find((signal) => signal.ca === ca);
+    assert.ok(fomoOnly);
+    assert.equal(fomoOnly.trackedHolding, 0);
+
+    const wallet = insertWallet({ address: 'unknown-native-holding', name: 'Native unknown', tags: [], chain: 'sol', source: 'manual' });
+    insertTrades(wallet.id, [{
+      tx: 'unknown-native-holding-buy', ts: NOW - 500, side: 'buy', ca, chain: 'sol', amountUsd: 100, price: 1,
+    }], 'watch');
+    const mixed = assembleSignals(NOW).find((signal) => signal.ca === ca);
+    assert.ok(mixed);
+    assert.equal(mixed.trackedHolding, null);
+  } finally {
+    config.showFomo = previousShowFomo;
+  }
+});
+
+test('FOMO-only CAs contribute to tracked inflow and tracked holding', () => {
+  const previousShowFomo = config.showFomo;
+  config.showFomo = true;
+  try {
+    const ca = 'fomo-only-aggregate-012';
+    const user = insertFomoUser({ handle: '@fomo-only-aggregate' }).id;
+    insertTrackedCa({ address: ca, chain: 'sol', note: '', entryUsd: 60 });
+    upsertTokenInfo(token(ca));
+    insertFomoTrade({ fomo_user_id: user, event_id: 'fomo-only-buy', ca, chain: 'sol', type: 'buy', trade_usd: 125, ts: NOW - 2_000 });
+    insertFomoTrade({ fomo_user_id: user, event_id: 'fomo-only-sell', ca, chain: 'sol', type: 'sell', trade_usd: 25, ts: NOW - 1_000 });
+    getDb().prepare('INSERT INTO fomo_holdings (fomo_user_id, ca, chain, wallet, amount, pct, measured_at) VALUES (?, ?, ?, ?, ?, ?, ?)')
+      .run(user, ca, 'sol', 'fomo-only-wallet', 1_250, 0.000125, NOW);
+
+    const signal = assembleSignals(NOW).find((row) => row.ca === ca);
+    assert.ok(signal);
+    assert.deepEqual(signal.trackedWallets, []);
+    assert.equal(signal.trackedInflow, 100);
+    assert.equal(signal.trackedHolding, 0.000125);
+  } finally {
+    config.showFomo = previousShowFomo;
+  }
 });
 
 
@@ -418,8 +516,8 @@ test('FOMO position amount and derived percentage beat a zero RPC holding in bot
   const direct = fomoUserStats(ca, 'base', NOW);
   const batched = fomoUserStatsByCa(NOW).get(`base:${ca}`);
   assert.equal(direct[0]?.holdingAmount, 120);
-  assert.equal(direct[0]?.balUsd, 120);
-  assert.ok(Math.abs((direct[0]?.holdingPct ?? Number.NaN) - 0.012) < 1e-12);
+  assert.equal(direct[0]?.balUsd, 0.12);
+  assert.ok(Math.abs((direct[0]?.holdingPct ?? Number.NaN) - 0.000012) < 1e-12);
   assert.deepEqual(batched, direct);
 });
 
@@ -520,8 +618,8 @@ test('fresh FOMO API balance beats position and RPC measurements in both aggrega
   const direct = fomoUserStats(ca, 'base', NOW);
   const batched = fomoUserStatsByCa(NOW).get(`base:${ca}`);
   assert.equal(direct[0]?.holdingAmount, 150);
-  assert.equal(direct[0]?.holdingPct, 0.015);
-  assert.equal(direct[0]?.balUsd, 150, 'Bal is token amount × the FOMO position price');
+  assert.equal(direct[0]?.holdingPct, 0.000015);
+  assert.equal(direct[0]?.balUsd, 0.15, 'Bal is token amount × the shared CA price');
   assert.deepEqual(batched, direct);
   getDb().prepare('UPDATE fomo_api_balance_snapshots SET complete = 0, truncated = 1 WHERE fomo_user_id = ?').run(user.id);
   assert.equal(fomoUserStats(ca, 'base', NOW)[0]?.holdingAmount, 150, 'a token present in a truncated API snapshot remains a valid measurement');
@@ -559,7 +657,7 @@ test('fresh FOMO API balance beats position and RPC measurements in both aggrega
     .run(NOW - 86_400_001, user.id);
   const staleApi = fomoUserStats(ca, 'base', NOW);
   assert.equal(staleApi[0]?.holdingAmount, 90, 'stale API rows fall back to position amount');
-  assert.equal(staleApi[0]?.holdingPct, 0.009);
+  assert.equal(staleApi[0]?.holdingPct, 0.000009);
   assert.deepEqual(fomoUserStatsByCa(NOW).get(`base:${ca}`), staleApi);
   getDb().prepare('UPDATE fomo_positions SET amount = NULL WHERE fomo_user_id = ? AND ca = ? AND chain = ?').run(user.id, ca, 'base');
   getDb().prepare('UPDATE fomo_api_holdings SET captured_at = ? WHERE fomo_user_id = ? AND ca = ? AND chain = ?')
@@ -570,7 +668,7 @@ test('fresh FOMO API balance beats position and RPC measurements in both aggrega
   assert.equal(omittedByNewPartialSnapshot[0]?.holdingAmount, 0, 'a prior API row omitted by a newer partial snapshot is not current');
   assert.deepEqual(fomoUserStatsByCa(NOW).get(`base:${ca}`), omittedByNewPartialSnapshot);
 });
-test('FOMO Bal falls back to token price when the position has no price', () => {
+test('FOMO Bal uses the shared CA price when the position has no price', () => {
   const ca = 'fomo-bal-token-price-fallback';
   const user = insertFomoUser({ handle: '@bal-fallback' });
   insertTrackedCa({ address: ca, chain: 'base', note: '', entryUsd: 60 });
@@ -589,7 +687,7 @@ test('FOMO Bal falls back to token price when the position has no price', () => 
   assert.deepStrictEqual(fomoUserStatsByCa(NOW).get(`base:${ca}`), [r]);
 });
 
-test('FOMO positions retain token amounts across unchanged snapshots and value Bal at the FOMO price', () => {
+test('FOMO positions retain token amounts across unchanged snapshots and value Bal at the shared CA price', () => {
   const ca = 'fomo-position-live-price-023';
   const user = insertFomoUser({ handle: '@position-live-price' });
   insertTrackedCa({ address: ca, chain: 'base', note: '', entryUsd: 60 });
@@ -612,25 +710,25 @@ test('FOMO positions retain token amounts across unchanged snapshots and value B
   });
 
   syncFomoPositionsSnapshot(user.id, [position(100, 0.5, NOW)], NOW);
-  assert.equal(fomoUserStats(ca, 'base', NOW)[0]?.balUsd, 50);
+  assert.equal(fomoUserStats(ca, 'base', NOW)[0]?.balUsd, 0.1);
 
-  // token_state.price is only a fallback; the FOMO position's own price drives Bal.
+  // A CA price update revalues the position without rewriting its measured amount.
   getDb().prepare('UPDATE token_state SET price = ? WHERE ca = ? AND chain = ?').run(0.002, ca, 'base');
-  assert.equal(fomoUserStats(ca, 'base', NOW)[0]?.balUsd, 50);
+  assert.equal(fomoUserStats(ca, 'base', NOW)[0]?.balUsd, 0.2);
 
   syncFomoPositionsSnapshot(user.id, [position(100, 0.5, NOW + 1_000)], NOW + 1_000);
   const unchanged = getDb().prepare(
     'SELECT amount, fetched_at FROM fomo_positions WHERE fomo_user_id = ? AND ca = ? AND chain = ?',
   ).get(user.id, ca, 'base') as { amount: number; fetched_at: number };
   assert.deepEqual(unchanged, { amount: 100, fetched_at: NOW }, 'unchanged positions do not rewrite the stored position');
-  assert.equal(fomoUserStats(ca, 'base', NOW + 1_000)[0]?.balUsd, 50, 'snapshot check time keeps the unchanged amount fresh');
+  assert.equal(fomoUserStats(ca, 'base', NOW + 1_000)[0]?.balUsd, 0.2, 'snapshot check time keeps the unchanged amount fresh');
 
   syncFomoPositionsSnapshot(user.id, [position(150, 2, NOW + 2_000)], NOW + 2_000);
   const changed = getDb().prepare(
     'SELECT amount, fetched_at FROM fomo_positions WHERE fomo_user_id = ? AND ca = ? AND chain = ?',
   ).get(user.id, ca, 'base') as { amount: number; fetched_at: number };
   assert.deepEqual(changed, { amount: 150, fetched_at: NOW + 2_000 });
-  assert.equal(fomoUserStatsByCa(NOW + 2_000).get(`base:${ca}`)?.[0]?.balUsd, 300);
+  assert.equal(fomoUserStatsByCa(NOW + 2_000).get(`base:${ca}`)?.[0]?.balUsd, 0.3);
 });
 
 test('an omitted position is not closed by the snapshot alone', () => {
@@ -777,4 +875,25 @@ test('verifying one unchanged position does not refresh a sibling CA amount or i
   assert.equal(staleSibling[0]?.balUsd, undefined);
   assert.deepEqual(fomoUserStatsByCa(NOW).get(`base:${caA}`), verified);
   assert.deepEqual(fomoUserStatsByCa(NOW).get(`base:${caB}`), staleSibling);
+});
+
+test('a verified closed position leaves the CA membership, while a later BUY restores it', () => {
+  const ca = 'fomo-verified-close-reentry-024';
+  const user = insertFomoUser({ handle: '@verified-close-reentry' });
+  insertTrackedCa({ address: ca, chain: 'sol', note: '', entryUsd: 60 });
+  insertFomoTrade({ fomo_user_id: user.id, event_id: 'verified-close-buy', ca, chain: 'sol', type: 'buy', trade_usd: 25, ts: NOW - 10_000 });
+  upsertFomoPosition({
+    fomo_user_id: user.id, ca, chain: 'sol', trade_id: 'verified-close-trade', status: 'closed',
+    amount: 0, cost_basis_usd: null, avg_entry_price: null, price_usd: null,
+    realized_pnl_usd: 10, unrealized_pnl_usd: null, fetched_at: NOW,
+  });
+  getDb().prepare('UPDATE fomo_positions SET verified_at=? WHERE fomo_user_id=? AND ca=? AND chain=?')
+    .run(NOW, user.id, ca, 'sol');
+
+  assert.deepEqual(fomoUserStats(ca, 'sol', NOW), []);
+  assert.equal(fomoUserStatsByCa(NOW).get(`sol:${ca}`), undefined);
+
+  insertFomoTrade({ fomo_user_id: user.id, event_id: 'verified-close-reentry-buy', ca, chain: 'sol', type: 'buy', trade_usd: 40, ts: NOW + 1 });
+  assert.equal(fomoUserStats(ca, 'sol', NOW + 1)[0]?.handle, '@verified-close-reentry');
+  assert.equal(fomoUserStatsByCa(NOW + 1).get(`sol:${ca}`)?.[0]?.handle, '@verified-close-reentry');
 });

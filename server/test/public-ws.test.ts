@@ -62,6 +62,11 @@ test('streams only new durable inflow alerts, paginates bursts and isolates new 
   assert.equal(new Set(inflows.map((item) => item.id)).size, 206);
   assert.ok(inflows.every((item) => item.metric === 'trackerBuy'));
   assert.ok(inflows.every((item) => !('trackerBuyer' in item.snapshot) && !('tracked' in item.snapshot)));
+  const outflows = first.messages.filter((message) => message.type === 'outflow').map((message) => message.data!);
+  assert.equal(outflows.length, 1);
+  assert.equal(outflows[0].ca, 'ws-ca');
+  assert.equal(outflows[0].metric, 'trackerSell');
+  assert.equal(outflows[0].value, 250);
   const second = await connect();
   await buy('after-second');
   await until(() => second.messages.some((message) => message.type === 'inflow'));
@@ -75,7 +80,7 @@ test('streams only new durable inflow alerts, paginates bursts and isolates new 
   assert.equal((await fetch(url.replace('ws:', 'http:').replace('/ws', '/status'))).status, 200);
 });
 
-test('streams tracker-buy alerts from the FOMO upstream on its own path', { timeout: 10_000 }, async (t) => {
+test('streams tracker-buy and tracker-sell alerts from the FOMO upstream on its own path', { timeout: 10_000 }, async (t) => {
   let alerts: Array<PublicAlert> = [];
   const fomoApp = express();
   fomoApp.get('/api/internal/public-export', (req, res) => {
@@ -98,18 +103,33 @@ test('streams tracker-buy alerts from the FOMO upstream on its own path', { time
     await Promise.all([new Promise<void>((resolve) => service.close(() => resolve())), new Promise<void>((resolve) => fomoSource.close(() => resolve()))]);
   });
   await until(() => messages.some((message) => message.type === 'ready'));
-  alerts = [{
-    id: 1, ca: 'fomo-ca', chain: 'eth', metric: 'trackerBuy', value: 42, responseAt: 1_758_000_000_000,
-    snapshot: {
-      capturedAt: 1_758_000_000_000, symbol: 'FOMO', marketCap: 1000, marketCapAt: 1_758_000_000_000,
-      freshPct: 10, t100Multiple: 1, lf: 1, trackedHoldingPct: null, iconUrl: null, xHandle: null,
+  alerts = [
+    {
+      id: 1, ca: 'fomo-ca', chain: 'eth', metric: 'trackerBuy', value: 42, responseAt: 1_758_000_000_000,
+      snapshot: {
+        capturedAt: 1_758_000_000_000, symbol: 'FOMO', marketCap: 1000, marketCapAt: 1_758_000_000_000,
+        freshPct: 10, t100Multiple: 1, lf: 1, trackedHoldingPct: null, iconUrl: null, xHandle: null,
+      },
     },
-  }];
+    {
+      id: 2, ca: 'fomo-ca-sell', chain: 'sol', metric: 'trackerSell', value: 88, responseAt: 1_758_000_001_000,
+      snapshot: {
+        capturedAt: 1_758_000_001_000, symbol: 'FOMOSELL', marketCap: 2000, marketCapAt: 1_758_000_001_000,
+        freshPct: 10, t100Multiple: 1, lf: 1, trackedHoldingPct: null, iconUrl: null, xHandle: null,
+      },
+    },
+  ];
   await until(() => messages.some((message) => message.type === 'inflow'));
   const inflow = messages.find((message) => message.type === 'inflow')!.data!;
   assert.equal(inflow.ca, 'fomo-ca');
   assert.equal(inflow.metric, 'trackerBuy');
   assert.equal(inflow.value, 42);
+
+  await until(() => messages.some((message) => message.type === 'outflow'));
+  const outflow = messages.find((message) => message.type === 'outflow')!.data!;
+  assert.equal(outflow.ca, 'fomo-ca-sell');
+  assert.equal(outflow.metric, 'trackerSell');
+  assert.equal(outflow.value, 88);
 });
 
 async function until(predicate: () => boolean, timeoutMs = 15_000) {
@@ -133,6 +153,41 @@ test('closes with an explicit error when the private data source is unavailable'
   const [fomoCode] = await once(fomoWs, 'close');
   assert.equal(fomoCode, 1011);
 });
+test('cancels an unfinished upstream error body when WebSocket alert polling fails', { timeout: 5_000 }, async (t) => {
+  let upstreamClosed!: () => void;
+  const bodyClosed = new Promise<void>((resolve) => { upstreamClosed = resolve; });
+  const source = express().get('/api/internal/public-export', (_req, res) => {
+    res.once('close', upstreamClosed);
+    res.status(503).write(Buffer.alloc(128 * 1024, 'x'));
+  }).listen(0, '127.0.0.1');
+  await once(source, 'listening');
+  const sourceUrl = `http://127.0.0.1:${(source.address() as AddressInfo).port}`;
+  const service = createPublicApiServer({ internalUrl: sourceUrl, internalToken: 'error-body-test-token' });
+  service.listen(0, '127.0.0.1');
+  await once(service, 'listening');
+  const ws = new WebSocket(`ws://127.0.0.1:${(service.address() as AddressInfo).port}/api/v1/ws`);
+  t.after(async () => {
+    ws.terminate();
+    await Promise.all([
+      new Promise<void>((resolve) => service.close(() => resolve())),
+      new Promise<void>((resolve) => source.close(() => resolve())),
+    ]);
+  });
+  const [code] = await once(ws, 'close');
+  assert.equal(code, 1011);
+  let timer: NodeJS.Timeout | undefined;
+  try {
+    await Promise.race([
+      bodyClosed,
+      new Promise<never>((_resolve, reject) => {
+        timer = setTimeout(() => reject(new Error('WebSocket upstream error body was left open')), 1_000);
+      }),
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
+});
+
 
 test('terminates a client that does not answer heartbeat pings', { timeout: 5_000 }, async (t) => {
   const sourceServer = express().get('/api/internal/public-export', (_req, res) => res.json({ data: [], nextId: 0 })).listen(0, '127.0.0.1');
