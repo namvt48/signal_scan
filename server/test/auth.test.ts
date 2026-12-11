@@ -9,6 +9,8 @@ import type { Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { insertWallet, open, setSetting } from '../src/db.js';
 import { createApp } from '../src/api.js';
+import { config } from '../src/config.js';
+import { rpcEndpointId, type RpcKeyEntry } from '../src/shared/rpc-key.js';
 import { matchServiceToken, parseUserRoles, resolveRouteAccess, type AuthDeps } from '../src/auth.js';
 import { createTestAuth, TEST_SERVICE_TOKEN, type TestAuth } from './auth-testkit.js';
 const TEST_MONITOR_TOKEN = 'monitor-token-7c9bfe12e8';
@@ -87,6 +89,7 @@ test('GET /api/health: always public — 200 with NO Authorization header', asyn
   const res = await get('/api/health');
   assert.equal(res.status, 200);
   assert.deepEqual((res.json as { healthy: boolean }).healthy, true);
+  assert.equal(Object.hasOwn(res.json as object, 'rpcKeys'), false);
 });
 
 test('viewer token: 403 on PUT /api/tier but 200 on GET /api/signals', async () => {
@@ -191,19 +194,24 @@ test('service token: allowed on the read-only GETs (/api/wallets, /api/settings)
   assert.equal((await get('/api/wallets', TEST_SERVICE_TOKEN)).status, 200);
   assert.equal((await get('/api/settings', TEST_SERVICE_TOKEN)).status, 200);
 });
-test('monitor telemetry accepts only its dedicated token, not the general service token', async () => {
+test('monitor telemetry accepts only its dedicated token, not the general service token', async t => {
+  const saved = { solanaRpcFile: config.solanaRpcFile, solanaRpcUrl: config.solanaRpcUrl };
+  t.after(() => { Object.assign(config, saved); });
+  const endpoint = 'https://solana-mainnet.g.alchemy.com/v2/fixture-api-key';
+  Object.assign(config, { solanaRpcFile: '', solanaRpcUrl: endpoint });
   await withApp({ ...auth.deps, monitorToken: TEST_MONITOR_TOKEN }, async (url) => {
     assert.equal((await req(url, 'GET', '/api/monitor/metrics')).status, 401);
     assert.equal((await req(url, 'GET', '/api/monitor/metrics', { token: TEST_SERVICE_TOKEN })).status, 403);
     const result = await req(url, 'GET', '/api/monitor/metrics', { token: TEST_MONITOR_TOKEN });
     assert.equal(result.status, 200);
-    let rpcUsage: unknown;
-    if (typeof result.json === 'object' && result.json !== null && 'rpcUsage' in result.json) {
-      rpcUsage = result.json.rpcUsage;
-    }
-    assert.equal(Array.isArray(rpcUsage), true);
-    assert.deepEqual(result.json.fomoApiUsage.endpoints.map((item: { endpoint: string }) => item.endpoint), ['balances', 'swaps']);
-    assert.equal(JSON.stringify(result.json.fomoApiUsage).includes('handle'), false);
+    const body = result.json as { rpcUsage: unknown; rpcKeys: RpcKeyEntry[]; fomoApiUsage: { endpoints: { endpoint: string }[] } };
+    assert.ok(Array.isArray(body.rpcUsage));
+    assert.deepEqual(body.rpcKeys.filter(r => r.chain === 'sol').map(r => [r.vendor, r.endpointIndex, r.endpointId]), [
+      ['Alchemy', 1, rpcEndpointId(endpoint)],
+    ]);
+    assert.doesNotMatch(JSON.stringify(body), /fixture-api-key|solana-mainnet\.g\.alchemy\.com/);
+    assert.deepEqual(body.fomoApiUsage.endpoints.map(item => item.endpoint), ['balances', 'swaps']);
+    assert.equal(JSON.stringify(body.fomoApiUsage).includes('handle'), false);
   });
 });
 

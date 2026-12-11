@@ -4,10 +4,12 @@ import assert from 'node:assert/strict';
 import type { Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { createApp } from '../src/api.js';
-import { appendAlertMetricObservation, getDb, insertFomoTrade, insertFomoUser, insertTrackedCa, insertWallet, open, upsertFomoHolding, upsertFomoPosition, upsertFomoPositionSnapshot } from '../src/db.js';
+import { appendAlertMetricObservation, getDb, getTokenState, insertFomoTrade, insertFomoUser, insertTrackedCa, insertWallet, open, saveMetricPollResponse, upsertFomoHolding, upsertFomoPosition, upsertFomoPositionSnapshot } from '../src/db.js';
+import { config } from '../src/config.js';
 import { cacheGmgnFw } from '../src/gmgn-fw.js';
+import { SOLANA_FW_CACHE_KIND } from '../src/solana-fw.js';
 import { insertSnapshot, insertTrades, replaceWalletBalances, updateTokenAnalytics, updateTokenMetrics, upsertTokenInfo } from '../src/ingest.js';
-import { exportActivity, exportSnapshot, exportTrades } from '../src/public-export.js';
+import { exportActivity, exportSnapshot, exportTrades, readPublicFresh } from '../src/public-export.js';
 import { assemblePublicSignals } from '../src/signals.js';
 import { setTokenDescription } from '../src/token-description.js';
 import { createTestAuth } from './auth-testkit.js';
@@ -371,4 +373,46 @@ test('public export includes latest token description in snapshot, token, and fo
   const singleFomo = await singleFomoResponse.json() as { description: { summary: string; details: string; updated_at: number } | null };
   assert.ok(singleFomo.description);
   assert.equal(singleFomo.description.summary, 'exported summary');
+});
+
+test('public export merges solanaFw over older gmgnFw history when SOLANA_FW_MODE=prefer', () => {
+  const prevMode = config.solanaFwMode;
+  config.solanaFwMode = 'prefer';
+  try {
+    const ca = 'public-solana-fw-ca';
+    const t0 = now - 60_000;
+    const t1 = now - 10_000;
+    insertTrackedCa({ address: ca, chain: 'sol', note: '', entryUsd: 100 });
+    upsertTokenInfo({
+      ca, chain: 'sol', symbol: 'SOLFW', price: 0.01, holders: 10, volume24h: 100, buyVol24h: 60,
+      sellVol24h: 40, marketCap: 10_000, liquidity: 5_000, supply: 1e6, freshCount: 0, top10Rate: 0,
+    });
+    updateTokenAnalytics(ca, 'sol', { t100Pct: 10, t100Multiple: 2, genesisBal: 100 });
+    cacheGmgnFw(ca, 'sol', t0, 12.5);
+    saveMetricPollResponse(ca, 'sol', SOLANA_FW_CACHE_KIND, t1, t1 + 10_800_000, {
+      generatedAt: t1,
+      pct: 27.4,
+      history: [{ t: t1, value: 27.4 }],
+    });
+
+    const state = getTokenState(ca, 'sol');
+    assert.ok(state);
+    assert.deepEqual(readPublicFresh(state, now), { t: t1, value: 27.4 });
+
+    const signals = assemblePublicSignals(now);
+    const snapshot = exportSnapshot(now, signals);
+    const token = snapshot.tokens.find((item) => item.ca === ca);
+    assert.ok(token);
+    assert.equal(token.metrics.fresh, 27.4);
+    assert.equal(token.metrics.rawFresh, 27.4);
+    assert.equal(token.metrics.freshCurrent, true);
+    assert.equal(token.metrics.freshUpdatedAt, t1);
+    assert.equal(token.market.dataUpdatedAt.fresh, t1);
+    assert.deepEqual(token.history.fresh, [
+      { t: t0, value: 12.5 },
+      { t: t1, value: 27.4 },
+    ]);
+  } finally {
+    config.solanaFwMode = prevMode;
+  }
 });

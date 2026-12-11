@@ -1,6 +1,6 @@
 import { listWallets, type TrackedCaRow, type WalletRow } from './db.js';
 import { log } from './log.js';
-import { SolanaRpcClient, solanaRpcEndpoints } from './providers/solana.js';
+import { getSharedSolanaRpc, SolanaRpcClient } from './providers/solana.js';
 import { enqueueWalletDiscoveriesForWallets, runWalletDiscovery } from './wallet-holdings-discovery.js';
 
 export interface SolWalletRefreshResult {
@@ -25,7 +25,7 @@ export async function refreshSolWalletHoldings(
   if (wallets.length === 0 || solCas.length === 0) {
     return { refreshed: 0, failed: 0, completedWallets: [] };
   }
-  const rpc = deps.rpc ?? new SolanaRpcClient(solanaRpcEndpoints());
+  const rpc = deps.rpc ?? getSharedSolanaRpc();
 
   let refreshed = 0;
   let failed = 0;

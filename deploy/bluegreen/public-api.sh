@@ -101,8 +101,21 @@ trap 'rollback 130' INT
 trap 'rollback 129' HUP
 trap 'rollback 143' TERM
 
-dc build "$candidate" "$candidate_main_export" "$candidate_fomo_export"
-dc up -d --no-deps --force-recreate "$candidate" "$candidate_main_export" "$candidate_fomo_export"
+if [[ -n ${PUBLIC_API_PINNED_IMAGES:-} ]]; then
+  # Per-service overlays built and tested against the active images, not against
+  # a potentially newer checkout. Recheck the parents under the cutover lock.
+  for pair in "$previous_service:$candidate" "$previous_main_export:$candidate_main_export" "$previous_fomo_export:$candidate_fomo_export"; do
+    previous=${pair%:*}; next=${pair#*:}
+    expected=$(<"$PUBLIC_API_PINNED_IMAGES/$previous.previous")
+    image=$(<"$PUBLIC_API_PINNED_IMAGES/$previous.candidate")
+    [[ $expected =~ ^sha256:[a-f0-9]{64}$ && $image =~ ^sha256:[a-f0-9]{64}$ ]]
+    [[ $(docker inspect -f '{{.Image}}' "$(dc ps -q "$previous")") == "$expected" ]]
+    docker image tag "$image" "$PROJECT-$next"
+  done
+else
+  dc build "$candidate" "$candidate_main_export" "$candidate_fomo_export"
+fi
+dc up -d --no-deps --no-build --force-recreate "$candidate" "$candidate_main_export" "$candidate_fomo_export"
 candidate_id=$(dc ps -q "$candidate")
 [[ -n "$candidate_id" ]]
 

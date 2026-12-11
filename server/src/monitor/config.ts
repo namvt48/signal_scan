@@ -13,6 +13,7 @@ export interface MonitorConfig {
   chromeBUrl: string;
   gatewayChromeUrl: string;
   publicSiteUrl: string;
+  fomoProdUrl: string;
   fomoHeartbeatPath: string;
   walletHeartbeatPath: string;
   nansenWarnRemaining: number;
@@ -25,6 +26,7 @@ export interface MonitorConfig {
   telegramChatId: string;
   telegramPeriodicChatId: string;
   telegramResourceChatId: string;
+  telegramOpsChatId: string;
   telegramAlertThreadId?: number;
 }
 
@@ -61,6 +63,7 @@ export function readMonitorConfig(env: NodeJS.ProcessEnv = process.env): Monitor
   const telegramChatId = env.TELEGRAM_CHAT_ID?.trim() || '';
   const telegramPeriodicChatId = env.TELEGRAM_PERIODIC_CHAT_ID?.trim() || '';
   const telegramResourceChatId = env.TELEGRAM_RESOURCE_CHAT_ID?.trim() || '';
+  const telegramOpsChatId = env.TELEGRAM_OPS_CHAT_ID?.trim() || '';
   const telegramBotToken = env.TELEGRAM_BOT_TOKEN?.trim() || '';
   const telegramAlertThreadId = optionalThreadId(env.TELEGRAM_ALERT_THREAD_ID, 'TELEGRAM_ALERT_THREAD_ID');
   if (telegramAlertThreadId !== undefined && telegramChatId === '') {
@@ -79,6 +82,9 @@ export function readMonitorConfig(env: NodeJS.ProcessEnv = process.env): Monitor
   if (telegramResourceChatId !== '' && telegramBotToken === '') {
     throw new Error('TELEGRAM_BOT_TOKEN is required when TELEGRAM_RESOURCE_CHAT_ID is configured');
   }
+  if (telegramOpsChatId !== '' && telegramBotToken === '') {
+    throw new Error('TELEGRAM_BOT_TOKEN is required when TELEGRAM_OPS_CHAT_ID is configured');
+  }
 
   return {
     apiToken: required(env.MONITOR_API_TOKEN, 'MONITOR_API_TOKEN'),
@@ -95,6 +101,7 @@ export function readMonitorConfig(env: NodeJS.ProcessEnv = process.env): Monitor
     chromeBUrl: env.MONITOR_CHROME_B_URL?.trim() || '',
     gatewayChromeUrl: env.MONITOR_GATEWAY_CHROME_URL?.trim() || 'http://signal-scan-gateway-chrome:3000/pressure',
     publicSiteUrl: env.MONITOR_PUBLIC_SITE_URL?.trim() || 'http://167.86.101.228:8443/healthz',
+    fomoProdUrl: env.MONITOR_FOMO_PROD_URL?.trim() || 'http://signal-scan-fomo-a:8080/health',
     fomoHeartbeatPath: env.MONITOR_FOMO_HEARTBEAT_PATH?.trim() || '/run/watcher-heartbeats/fomo',
     walletHeartbeatPath: env.MONITOR_WALLET_HEARTBEAT_PATH?.trim() || '/run/watcher-heartbeats/wallet',
     nansenWarnRemaining: nonNegative(env.MONITOR_NANSEN_WARN_REMAINING, 2, 'MONITOR_NANSEN_WARN_REMAINING'),
@@ -107,6 +114,7 @@ export function readMonitorConfig(env: NodeJS.ProcessEnv = process.env): Monitor
     telegramChatId,
     telegramPeriodicChatId,
     telegramResourceChatId,
+    telegramOpsChatId,
     ...(telegramAlertThreadId !== undefined ? { telegramAlertThreadId } : {}),
   };
 }

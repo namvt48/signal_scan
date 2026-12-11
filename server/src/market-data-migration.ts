@@ -1,7 +1,26 @@
 import { existsSync } from 'node:fs';
 import Database from 'better-sqlite3';
-import { getDb } from './db.js';
+import { getDb, setSetting } from './db.js';
+import type { SetupCacheEntry } from './setup-cache.js';
 import { log } from './log.js';
+
+/** Run on the writable market owner before serving. The worker treats the marker
+ * as a readiness barrier: cache-only mints (including zero) must win before RPC. */
+export function restoreLegacySolLf(entries: Iterable<SetupCacheEntry>): void {
+  const db = getDb();
+  db.transaction(() => {
+    const fill = 'ON CONFLICT(ca, chain) DO UPDATE SET genesis_bal = excluded.genesis_bal WHERE token_state.genesis_bal IS NULL';
+    db.exec(`INSERT INTO token_state (ca, chain, genesis_bal)
+      SELECT ca, chain, response_json ->> '$.total' FROM metric_poll_cache
+      WHERE chain = 'sol' AND kind = 'lf' AND json_type(response_json, '$.total') IN ('integer', 'real')
+      ${fill}`);
+    const fromFile = db.prepare(`INSERT INTO token_state (ca, chain, genesis_bal) VALUES (?, 'sol', ?) ${fill}`);
+    for (const entry of entries) {
+      if (entry.chain === 'sol' && entry.genesis_bal != null) fromFile.run(entry.ca, entry.genesis_bal);
+    }
+    setSetting('solLfCacheReadyV1', '1');
+  }).immediate();
+}
 
 export interface LegacyMarketSource {
   id: 'a' | 'b';
@@ -12,6 +31,8 @@ const MERGED_TABLES = [
   { name: 'token_state', keys: ['ca', 'chain'], freshness: 'fetched_at' },
   { name: 'metric_poll_cache', keys: ['ca', 'chain', 'kind'], freshness: 'last_attempt_at' },
   { name: 'nansen_series', keys: ['ca', 'chain', 'window'], freshness: 'taken_at' },
+  { name: 't100_first_observations', keys: ['ca', 'chain'], freshness: 'recorded_at' },
+  { name: 'fresh_first_observations', keys: ['ca', 'chain', 'source'], freshness: 'recorded_at' },
 ] as const;
 
 function identifier(value: string): string {
@@ -41,16 +62,31 @@ function mergeTable(
   const keySet = new Set<string>(table.keys);
   const updates = fields
     .filter((field) => !keySet.has(field))
-    .map((field) => `${identifier(field)} = COALESCE(excluded.${identifier(field)}, ${identifier(table.name)}.${identifier(field)})`)
+    .map((field) => {
+      const col = identifier(field);
+      const existing = `${identifier(table.name)}.${col}`;
+      if (table.name === 'token_state' && (field === 'genesis_bal' || field === 'sol_lf_json')) {
+        return `${col} = CASE WHEN token_state.chain = 'sol' AND token_state.genesis_bal IS NOT NULL THEN ${existing} ELSE COALESCE(excluded.${col}, ${existing}) END`;
+      }
+      return `${col} = COALESCE(excluded.${col}, ${existing})`;
+    })
     .join(', ');
   const conflict = table.keys.map(identifier).join(', ');
+  const order = table.freshness === 'recorded_at' ? '<' : '>=';
   const statement = destination.prepare(
     `INSERT INTO ${identifier(table.name)} (${names}) VALUES (${placeholders})
      ON CONFLICT (${conflict}) DO UPDATE SET ${updates}
-     WHERE COALESCE(excluded.${identifier(table.freshness)}, 0) >= COALESCE(${identifier(table.name)}.${identifier(table.freshness)}, 0)`,
+     WHERE COALESCE(excluded.${identifier(table.freshness)}, 0) ${order} COALESCE(${identifier(table.name)}.${identifier(table.freshness)}, 0)`,
   );
   const rows = source.prepare(`SELECT ${names} FROM ${identifier(table.name)}`).all() as Record<string, unknown>[];
-  for (const row of rows) statement.run(...fields.map((field) => row[field]));
+  // LF is independent of fetched_at: an older source may hold the only value.
+  const fillLf = table.name === 'token_state' && fields.includes('genesis_bal') ? destination.prepare(
+    "UPDATE token_state SET genesis_bal = ?, sol_lf_json = ? WHERE ca = ? AND chain = 'sol' AND genesis_bal IS NULL",
+  ) : undefined;
+  for (const row of rows) {
+    const { changes } = statement.run(...fields.map((field) => row[field]));
+    if (!changes && row.chain === 'sol' && row.genesis_bal != null) fillLf?.run(row.genesis_bal, row.sol_lf_json ?? null, row.ca);
+  }
   return rows.length;
 }
 

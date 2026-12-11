@@ -1,10 +1,22 @@
+import type { RpcKeyInventory } from './rpc-key-inventory.js';
 import Database from 'better-sqlite3';
 import { mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
 import type { AlertMetricObservation } from '../alert-feed.js';
 import { DEFAULT_TELEGRAM_ALERT_RULES, type TelegramAlertRules } from '../telegram-alert-settings.js';
 import type { TelegramAlert } from './telegram.js';
-import type { FomoApiSample, HistorySeries, MetricSample, MonitorSnapshot, ServiceSample } from './types.js';
+import type {
+  FomoApiSample,
+  FomoProdHealthStatus,
+  HistorySeries,
+  MetricSample,
+  MonitorSnapshot,
+  ServiceSample,
+  SolanaFwBucket,
+  SolanaFwRunSample,
+  SolanaFwStats,
+  SolanaRpcEndpointStatus,
+} from './types.js';
 
 
 interface MetricRow {
@@ -52,6 +64,44 @@ interface PendingTelegramAlert {
   sentParts: number;
   deliveryMode: 'photo' | 'text';
   payload: TelegramAlert;
+}
+
+interface AlertBaseline {
+  value: number;
+  first_value: number | null;
+  first_at: number | null;
+}
+
+// Legacy rolling values cannot identify the original sample. An older, dated
+// producer anchor can repair a first point established locally after migration.
+function firstAlertPoint(obs: AlertMetricObservation, prior?: AlertBaseline) {
+  const fw = obs.metric === 'fresh';
+  if (!fw && obs.metric !== 't100') return undefined;
+  const fromFeed = fw ? obs.snapshot.freshFirst : obs.snapshot.t100First;
+  const fromFeedAt = obs.snapshot.firstObservedAt ?? obs.responseAt;
+  if (typeof fromFeed === 'number' && Number.isFinite(fromFeed) && (fw ? fromFeed >= 0 : fromFeed > 0)
+      && (prior?.first_at == null || fromFeedAt < prior.first_at)) {
+    return { value: fromFeed, at: fromFeedAt };
+  }
+  if (prior?.first_value != null && prior.first_at != null) return { value: prior.first_value, at: prior.first_at };
+  return (fw ? obs.value >= 0 : obs.value > 0) ? { value: obs.value, at: obs.responseAt } : undefined;
+}
+
+/** Exact fraction of a finite number's serialized decimal, including scientific notation. */
+function decimalFraction(value: number): [bigint, bigint] {
+  const [mantissa, exponent] = String(value).split('e');
+  const [whole, decimals = ''] = mantissa!.split('.');
+  const n = BigInt(whole + decimals);
+  const scale = decimals.length - Number(exponent ?? 0);
+  return scale <= 0 ? [n * 10n ** BigInt(-scale), 1n] : [n, 10n ** BigInt(scale)];
+}
+
+function exceedsGrowth(current: number, first: number, pct: number): boolean {
+  if (current <= first) return false;
+  if (first === 0 || pct === 0) return true;
+  // Compare 100 * current > first * (100 + pct) without rounding equality into an alert.
+  const [c, cd] = decimalFraction(current), [f, fd] = decimalFraction(first), [p, pd] = decimalFraction(pct);
+  return 100n * c * fd * pd > f * (100n * pd + p) * cd;
 }
 
 export class MonitorStore {
@@ -109,7 +159,8 @@ export class MonitorStore {
         ca TEXT NOT NULL,
         metric TEXT NOT NULL,
         value REAL NOT NULL,
-        previous_value REAL,
+        first_value REAL,
+        first_at INTEGER,
         PRIMARY KEY (source, chain, ca, metric)
       );
       CREATE TABLE IF NOT EXISTS telegram_alert_outbox (
@@ -147,10 +198,33 @@ export class MonitorStore {
       );
       CREATE INDEX IF NOT EXISTS fomo_api_samples_key_time
         ON fomo_api_samples(instance, endpoint, ts DESC, id DESC);
+      CREATE TABLE IF NOT EXISTS solana_fw_runs (
+        ts INTEGER NOT NULL,
+        ca TEXT NOT NULL,
+        dur_ms INTEGER NOT NULL,
+        credits INTEGER NOT NULL,
+        cache_hits INTEGER NOT NULL,
+        checked INTEGER NOT NULL,
+        PRIMARY KEY (ts, ca)
+      );
+      CREATE INDEX IF NOT EXISTS solana_fw_runs_ts ON solana_fw_runs(ts DESC);
+      CREATE TABLE IF NOT EXISTS solana_fw_db_stats (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        total INTEGER NOT NULL,
+        established INTEGER NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS monitor_kv (
+        key TEXT PRIMARY KEY,
+        value_json TEXT NOT NULL,
+        updated_at INTEGER NOT NULL
+      );
     `);
     const baselineColumns = this.db.pragma('table_info(alert_baselines)') as { name: string }[];
-    if (!baselineColumns.some((column) => column.name === 'previous_value')) {
-      this.db.exec('ALTER TABLE alert_baselines ADD COLUMN previous_value REAL');
+    for (const [name, type] of [['first_value', 'REAL'], ['first_at', 'INTEGER']]) {
+      if (!baselineColumns.some((column) => column.name === name)) {
+        this.db.exec(`ALTER TABLE alert_baselines ADD COLUMN ${name} ${type}`);
+      }
     }
     const outboxColumns = this.db.pragma('table_info(telegram_alert_outbox)') as { name: string }[];
     if (!outboxColumns.some((column) => column.name === 'delivery_state')) {
@@ -276,7 +350,36 @@ export class MonitorStore {
     writeAll(samples);
   }
 
-  snapshot(now = Date.now(), staleAfterMs = 300_000): Pick<MonitorSnapshot, 'services' | 'credits' | 'fomoApi'> {
+  recordSolanaFw(stats: SolanaFwStats, now = Date.now()): void {
+    this.db.prepare(`
+      INSERT INTO solana_fw_db_stats (id, total, established, updated_at)
+      VALUES (1, ?, ?, ?)
+      ON CONFLICT(id) DO UPDATE SET
+        total = excluded.total,
+        established = excluded.established,
+        updated_at = excluded.updated_at
+    `).run(stats.walletAgeTotal, stats.walletAgeEstablished, stats.updatedAt ?? new Date(now).toISOString());
+    if (stats.health) {
+      this.db.prepare(`
+        INSERT INTO monitor_kv (key, value_json, updated_at)
+        VALUES ('solana_fw_health', ?, ?)
+        ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at
+      `).run(JSON.stringify(stats.health), now);
+    }
+    if (stats.recentRuns.length === 0) return;
+    const insertRun = this.db.prepare(`
+      INSERT OR IGNORE INTO solana_fw_runs (ts, ca, dur_ms, credits, cache_hits, checked)
+      VALUES (?, ?, ?, ?, ?, ?)
+    `);
+    const writeRuns = this.db.transaction((runs: readonly SolanaFwRunSample[]) => {
+      for (const r of runs) {
+        insertRun.run(r.ts, r.ca, r.durMs, r.credits, r.cacheHits, r.checked);
+      }
+    });
+    writeRuns(stats.recentRuns);
+  }
+
+  snapshot(now = Date.now(), staleAfterMs = 300_000): Pick<MonitorSnapshot, 'services' | 'credits' | 'fomoApi' | 'solanaFw'> {
     const serviceRows = this.db.prepare(`
       SELECT s.service_id AS id, s.name, s.scope, s.status, s.checked_at AS checked_at,
              s.latency_ms AS latency_ms, s.detail, s.ts
@@ -350,6 +453,71 @@ export class MonitorStore {
           stale,
         };
       }),
+      solanaFw: this.readSolanaFwStats(now),
+    };
+  }
+
+  private readSolanaFwStats(now: number): SolanaFwStats {
+    const counts = this.db.prepare(
+      'SELECT total, established, updated_at FROM solana_fw_db_stats WHERE id = 1',
+    ).get() as { total: number; established: number; updated_at: string } | undefined;
+    const since = now - 24 * 3_600_000;
+    const rows = this.db.prepare(`
+      SELECT ts, ca, dur_ms AS durMs, credits, cache_hits AS cacheHits, checked
+      FROM solana_fw_runs
+      WHERE ts >= ?
+      ORDER BY ts ASC
+    `).all(since) as SolanaFwRunSample[];
+
+    const BUCKET_MS = 30 * 60_000;
+    const byBucket = new Map<number, {
+      caCount: number;
+      durSum: number;
+      creditsSum: number;
+      cacheHitsSum: number;
+      checkedSum: number;
+    }>();
+    for (const r of rows) {
+      const bucketTs = Math.floor(r.ts / BUCKET_MS) * BUCKET_MS;
+      const b = byBucket.get(bucketTs) ?? { caCount: 0, durSum: 0, creditsSum: 0, cacheHitsSum: 0, checkedSum: 0 };
+      b.caCount++;
+      b.durSum += r.durMs;
+      b.creditsSum += r.credits;
+      b.cacheHitsSum += r.cacheHits;
+      b.checkedSum += r.checked;
+      byBucket.set(bucketTs, b);
+    }
+    const buckets30m: SolanaFwBucket[] = [...byBucket.entries()]
+      .sort(([a], [b]) => a - b)
+      .map(([ts, b]) => ({
+        ts,
+        caCount: b.caCount,
+        avgDurMs: Math.round(b.durSum / b.caCount),
+        avgCredits: Math.round((b.creditsSum / b.caCount) * 10) / 10,
+        totalCredits: b.creditsSum,
+        avgCacheHits: Math.round(b.cacheHitsSum / b.caCount),
+        avgChecked: Math.round(b.checkedSum / b.caCount),
+      }));
+
+    const healthRow = this.db.prepare(
+      "SELECT value_json FROM monitor_kv WHERE key = 'solana_fw_health'",
+    ).get() as { value_json: string } | undefined;
+    let health: SolanaFwStats['health'];
+    if (healthRow) {
+      try {
+        health = JSON.parse(healthRow.value_json) as SolanaFwStats['health'];
+      } catch {
+        // Ignore corrupt JSON.
+      }
+    }
+
+    return {
+      walletAgeTotal: counts?.total ?? 0,
+      walletAgeEstablished: counts?.established ?? 0,
+      updatedAt: counts?.updated_at ?? null,
+      recentRuns: rows.slice(-120),
+      buckets30m,
+      ...(health ? { health } : {}),
     };
   }
   history(hours: number, now = Date.now()): { series: HistorySeries[] } {
@@ -513,15 +681,14 @@ export class MonitorStore {
         ? throughId as number
         : cursor;
       const previousValue = this.db.prepare(`
-        SELECT value, previous_value FROM alert_baselines
+        SELECT value, first_value, first_at FROM alert_baselines
         WHERE source = ? AND chain = ? AND ca = ? AND metric = ?
       `);
       const saveBaseline = this.db.prepare(`
-        INSERT INTO alert_baselines (source, chain, ca, metric, value, previous_value)
-        VALUES (?, ?, ?, ?, ?, NULL)
+        INSERT INTO alert_baselines (source, chain, ca, metric, value, first_value, first_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(source, chain, ca, metric) DO UPDATE SET
-          previous_value = alert_baselines.value,
-          value = excluded.value
+          value = excluded.value, first_value = excluded.first_value, first_at = excluded.first_at
       `);
       const enqueue = this.db.prepare(`
         INSERT OR IGNORE INTO telegram_alert_outbox
@@ -530,14 +697,15 @@ export class MonitorStore {
       `);
       for (const observation of rows) {
         if (observation.id <= cursor) continue;
+        cursor = observation.id;
+        const freshSource = observation.metric === 'fresh' ? observation.snapshot.freshSource : undefined;
+        // A legacy FW sample can come from any provider. Consume its ID, not its value.
+        if (observation.metric === 'fresh' && freshSource === undefined) continue;
         const activeRules = observation.origin === 'fomo' ? fomoRules : rules;
-        const gmgnFresh = observation.metric === 'fresh' && observation.snapshot.freshSource === 'gmgn';
-        // Keep GMGN growth independent of any Nansen values already persisted.
-        const baselineMetric = gmgnFresh ? 'fresh:gmgn' : observation.metric;
+        const nansenFresh = freshSource === undefined || freshSource === 'nansen';
+        const baselineMetric = freshSource === undefined ? observation.metric : `fresh:${freshSource}`;
         const baseline = (observation.metric === 'trackerBuy' || observation.metric === 'trackerSell') ? undefined :
-          previousValue.get(source, observation.chain, observation.ca, baselineMetric) as
-            | { value: number; previous_value: number | null }
-            | undefined;
+          previousValue.get(source, observation.chain, observation.ca, baselineMetric) as AlertBaseline | undefined;
         const current = observation.value;
         const freshPctForAlert = observation.metric === 'fresh' ? current : observation.snapshot.freshPct;
         const marketCapK = observation.snapshot.marketCap === null ? null : observation.snapshot.marketCap / 1000;
@@ -557,23 +725,13 @@ export class MonitorStore {
           (freshPctForAlert !== null &&
             Number.isFinite(freshPctForAlert) &&
             freshPctForAlert >= activeRules.minFwPct);
-        const firstT100 = observation.metric === 't100' &&
-          typeof observation.snapshot.t100First === 'number' &&
-          Number.isFinite(observation.snapshot.t100First) &&
-          observation.snapshot.t100First > 0
-          ? observation.snapshot.t100First
-          : undefined;
-        // Relative growth is undefined from zero; a positive FW recovery still qualifies.
-        const qualifyingBaseline = (observation.metric === 'trackerBuy' || observation.metric === 'trackerSell') || !freshAllowed
-          ? undefined
-          : observation.metric === 't100' && firstT100 !== undefined
-            ? current > firstT100 * (1 + growthThreshold / 100) ? firstT100 : undefined
-            : [baseline?.value, baseline?.previous_value].find((candidate) => {
-              if (candidate === undefined || candidate === null) return false;
-              if (observation.metric === 'fresh' && candidate === 0) return current > 0;
-              return candidate > 0 && current > candidate * (1 + growthThreshold / 100);
-            });
-        const shouldAlert = marketCapAllowed && holdersAllowed && (
+        const first = firstAlertPoint(observation, baseline);
+        // Zero is a valid FW anchor; any positive FW clears the relative-growth gate from zero.
+        const qualifyingBaseline = freshAllowed && first && exceedsGrowth(current, first.value, growthThreshold)
+          ? first.value : undefined;
+        const last = observation.metric === 't100' ? observation.snapshot.t100Previous ?? baseline?.value : baseline?.value;
+        const increased = last === undefined || current > last;
+        const shouldAlert = increased && marketCapAllowed && holdersAllowed && (
           observation.metric === 'trackerBuy'
             ? activeRules.trackerBuyingK > 0 &&
               observation.snapshot.trackerBuyer !== undefined &&
@@ -596,13 +754,14 @@ export class MonitorStore {
               previous: qualifyingBaseline ?? 0,
               current,
               responseAt: observation.responseAt,
-              ...(gmgnFresh ? { freshSource: 'gmgn' } : {}),
+              ...(freshSource !== undefined ? { freshSource } : {}),
+              ...(snapshot.t100HistoryWarning ? { t100HistoryWarning: snapshot.t100HistoryWarning } : {}),
               ...(observation.metric === 'trackerBuy' && observation.snapshot.trackerBuyer
                 ? { buyer: observation.snapshot.trackerBuyer }
                 : {}),
             },
             nansen: {
-              ...(!gmgnFresh && snapshot.freshPct !== null ? { freshPct: snapshot.freshPct } : {}),
+              ...(nansenFresh && snapshot.freshPct !== null ? { freshPct: snapshot.freshPct } : {}),
               ...(snapshot.t100Multiple !== null ? { t100Multiple: snapshot.t100Multiple } : {}),
               ...(snapshot.lf !== null ? { lf: snapshot.lf } : {}),
             },
@@ -616,10 +775,9 @@ export class MonitorStore {
           enqueue.run(alert.alertId, JSON.stringify(alert), snapshot.capturedAt, snapshot.capturedAt);
         }
         if (observation.metric !== 'trackerBuy' && observation.metric !== 'trackerSell') {
-          // Advance even outside the MC range; otherwise entering range could replay old growth.
-          saveBaseline.run(source, observation.chain, observation.ca, baselineMetric, current);
+          // Track new readings even outside the filters, without moving the first point forward.
+          saveBaseline.run(source, observation.chain, observation.ca, baselineMetric, current, first?.value ?? null, first?.at ?? null);
         }
-        cursor = observation.id;
       }
       cursor = Math.max(cursor, skippedHighId);
       this.db.prepare(`
@@ -707,11 +865,62 @@ export class MonitorStore {
     `).run(error.slice(0, 200), alertId);
   }
 
+  setOpsTelemetry(
+    solanaEndpoints: readonly SolanaRpcEndpointStatus[],
+    fomoProdHealth: FomoProdHealthStatus | null,
+    ts: number,
+    inventories: readonly RpcKeyInventory[] = [],
+  ): void {
+    const stmt = this.db.prepare(`
+      INSERT INTO monitor_kv (key, value_json, updated_at)
+      VALUES (?, ?, ?)
+      ON CONFLICT(key) DO UPDATE SET
+        value_json = excluded.value_json,
+        updated_at = excluded.updated_at
+    `);
+    stmt.run('ops_solana_endpoints', JSON.stringify(solanaEndpoints), ts);
+    stmt.run('ops_rpc_key_inventories', JSON.stringify(inventories), ts);
+    if (fomoProdHealth !== null) {
+      stmt.run('ops_fomo_prod_health', JSON.stringify(fomoProdHealth), ts);
+    }
+  }
+
+  getOpsTelemetry(): {
+    solanaEndpoints: SolanaRpcEndpointStatus[];
+    inventories: RpcKeyInventory[];
+    fomoProdHealth: FomoProdHealthStatus | null;
+  } {
+    const rows = this.db
+      .prepare('SELECT key, value_json FROM monitor_kv WHERE key IN (?, ?, ?)')
+      .all('ops_solana_endpoints', 'ops_fomo_prod_health', 'ops_rpc_key_inventories') as { key: string; value_json: string }[];
+    let solanaEndpoints: SolanaRpcEndpointStatus[] = [];
+    let inventories: RpcKeyInventory[] = [];
+    let fomoProdHealth: FomoProdHealthStatus | null = null;
+    for (const row of rows) {
+      try {
+        if (row.key === 'ops_solana_endpoints') {
+          const parsed = JSON.parse(row.value_json);
+          if (Array.isArray(parsed)) solanaEndpoints = parsed as SolanaRpcEndpointStatus[];
+        } else if (row.key === 'ops_rpc_key_inventories') {
+          const parsed = JSON.parse(row.value_json);
+          if (Array.isArray(parsed)) inventories = parsed as RpcKeyInventory[];
+        } else if (row.key === 'ops_fomo_prod_health') {
+          const parsed = JSON.parse(row.value_json);
+          if (typeof parsed === 'object' && parsed !== null) fomoProdHealth = parsed as FomoProdHealthStatus;
+        }
+      } catch {
+        // Ignore malformed persisted telemetry.
+      }
+    }
+    return { solanaEndpoints, fomoProdHealth, inventories };
+  }
+
   prune(now = Date.now()): void {
     if (now - this.lastPrunedAt < 3_600_000) return;
     this.db.prepare('DELETE FROM metric_samples WHERE ts < ?').run(now - 90 * 86_400_000);
     this.db.prepare('DELETE FROM fomo_api_samples WHERE ts < ?').run(now - 14 * 86_400_000);
     this.db.prepare('DELETE FROM service_samples WHERE ts < ?').run(now - 14 * 86_400_000);
+    this.db.prepare('DELETE FROM solana_fw_runs WHERE ts < ?').run(now - 7 * 86_400_000);
     this.lastPrunedAt = now;
   }
 

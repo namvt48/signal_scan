@@ -19,12 +19,12 @@ import type { MarketDataProvider, MetricPatch, TokenInfo, WalletTokenHolding } f
 import type { Chain } from '../src/shared/chain.js';
 
 const { getDb, getTokenState, open, insertTrackedCa } = await import('../src/db.js');
-const { upsertTokenInfo, updateTokenMetrics } = await import('../src/ingest.js');
+const { upsertTokenInfo, updateTokenAnalytics, updateTokenMetrics } = await import('../src/ingest.js');
 const { getSetupCacheEntry, loadSetupCache, setupCacheSize, stampSetupCacheField } = await import('../src/setup-cache.js');
 const { DoorPool, setPoolForTest } = await import('../src/crawl.js');
 const { setPollerDeps, setupSweep } = await import('../src/poller.js');
 
-const CHAIN: Chain = 'sol';
+const CHAIN: Chain = 'base'; // Nansen exchange LF is an EVM-only path.
 const CA1 = 'CA-CAP-1';
 const CA2 = 'CA-CAP-2';
 const CA3 = 'CA-CAP-3';
@@ -194,4 +194,36 @@ test('both Fresh and series/LF debt progress when each pass crosses the Fresh TT
   } finally {
     Date.now = realNow;
   }
+});
+
+test('overdue T100 without cache drains beyond the cap even as new CAs owe every dataset', async (t) => {
+  open(':memory:');
+  loadSetupCache(join(mkdtempSync(join(tmpdir(), 'setup-cap-no-json-')), 'cache.json'));
+  const start = Date.now();
+  let clock = start;
+  t.mock.method(Date, 'now', () => clock);
+  const old = ['OLD-C', 'OLD-B', 'OLD-A'];
+  const seriesCalls: string[] = [];
+  const freshCalls = new Map<string, number>();
+  const provider = countingProvider(start, freshCalls);
+  setPollerDeps(provider, null, { tokenFlows: async ({ token_address, label }) => {
+    if (label !== 'exchange') seriesCalls.push(token_address);
+    return label === 'exchange' ? flowRows([[2, 120], [1, 130]], start) : flowRows([[2, 900], [1, 600]], start);
+  } });
+  for (const [i, ca] of old.entries()) {
+    insertTrackedCa({ address: ca, chain: CHAIN, note: '' });
+    upsertTokenInfo(info(ca, start));
+    updateTokenAnalytics(ca, CHAIN, { t100Multiple: 1.056 }, start - (6 - i) * DAY);
+    updateTokenMetrics(ca, CHAIN, { nansenFreshPct: 12 }, start);
+  }
+  for (let i = 0; i < old.length + 1; i++) {
+    const ca = `NEW-${i}`;
+    insertTrackedCa({ address: ca, chain: CHAIN, note: '' });
+    upsertTokenInfo(info(ca, start));
+    await setupSweep(provider);
+    assert.equal(seriesCalls.length, i + 1, 'cap=1 also limits first captures and catch-up after cache loss');
+    clock += 100;
+  }
+  assert.deepEqual(seriesCalls, [...old, 'NEW-0']);
+  assert.deepEqual([...freshCalls.keys()], ['NEW-0'], 'Fresh progresses without drowning older T100 deadlines');
 });

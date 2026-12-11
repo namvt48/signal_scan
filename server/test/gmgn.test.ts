@@ -1,5 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { config } from '../src/config.js';
 import { open } from '../src/db.js';
 import { updateTokenMetrics } from '../src/ingest.js';
 import { applyVolumeDelta } from '../src/poller.js';
@@ -58,9 +59,11 @@ test('parseTokenInfo: zero/absent readings are OMITTED so they cannot clobber a 
   assert.equal('marketCap' in p, false);
   assert.equal('supply' in p, false);
   assert.equal('holders' in p, false);
-  // volumes are a reading on a valid row, so they are kept even at 0
-  assert.equal(p.volume24h, 0);
-  assert.equal(p.volume1h, 0);
+  assert.equal(p.volume24h, undefined);
+  assert.equal(p.volume1h, undefined);
+  const measured = parseTokenInfo({ code: 0, data: { price: { volume_24h: '0', volume_1h: 0 } } });
+  assert.equal(measured.volume24h, 0);
+  assert.equal(measured.volume1h, 0);
 });
 
 test('GMGN FW uses the explicit rate on indexed tokens, including true zero', () => {
@@ -274,7 +277,10 @@ test('CompositeProvider.tokenInfo: BOTH essential doors failing still throws (no
   await assert.rejects(new CompositeProvider(gmgn, nansen).tokenInfo('ca', 'sol'), /nansen essential 403/);
 });
 
-test('applyVolumeDelta: keeps a provider-supplied 1h volume, derives only when absent', () => {
+test('applyVolumeDelta: uses a reported 1h value and limits the estimate to Nansen', (t) => {
+  const mode = config.mode;
+  t.after(() => { config.mode = mode; });
+  config.mode = 'gmgn';
   open(':memory:');
   const now = Date.now();
   updateTokenMetrics('CA-V', 'sol', { volume24h: 1000, vol24hPrev: 900, vol24hPrevAt: now - 3_600_000 });
@@ -284,6 +290,7 @@ test('applyVolumeDelta: keeps a provider-supplied 1h volume, derives only when a
   assert.equal(fromProvider.volume1h, 42, 'GMGN real 1h volume was clobbered by the derived delta');
 
   const derived: { volume24h: number; volume1h?: number } = { volume24h: 1200 };
+  config.mode = 'nansen';
   applyVolumeDelta('CA-V', 'sol', derived);
   assert.equal(derived.volume1h, 300, 'Nansen mode must still derive 1h volume from the 24h delta');
 });

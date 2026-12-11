@@ -11,11 +11,12 @@ import { configureFomoDiscovery, enqueueAllFomoDiscoveries, fomoDiscoverySweep, 
 import { configureWalletDiscovery, enqueueWalletDiscoveriesForCas, pendingWalletDiscoveryPairs, walletDiscoverySweep, serializeWalletHoldings, startWalletDiscovery } from './wallet-holdings-discovery.js';
 import { pruneDiscoveryTargets } from './wallet-discovery-state.js';
 import { runAlitaFollowSync } from './fomo-follow-sync.js';
+import { backfillUnpricedWalletTrades } from './trade-valuation.js';
 import { CA_INFLOW_WINDOW_MS, SNAPSHOT_RETENTION_MS, TRACKED_BY_WINDOW_MS, config } from './config.js';
 import { firstDueMissingDashboardMetric } from './dashboard-fill.js';
 import { reconcileFomoBalancePositions } from './fomo-position-reconciliation.js';
 import { saveFomoBalanceOutcome } from './fomo-balance-retry.js';
-import { canonicalCa, type Chain } from './shared/chain.js';
+import { canonicalCa, EVM_CHAINS, type Chain } from './shared/chain.js';
 import {
   deleteSnapshotsBefore,
   deactivateTrackedCasByIds,
@@ -38,6 +39,7 @@ import {
   listCaTargetsMissingEssential,
   listCaTargetsMissingSymbol,
   listCaTargetsMissingIcon,
+  listCaTargetsNeedingDirectIcon,
   getFomoApiRequestState,
   getFomoPositionEvidence,
   clearFomoPositionPrice,
@@ -91,8 +93,11 @@ import { getThresholds } from './settings.js';
 import type { MarketDataProvider, MetricKind, MetricPatch, TokenInfo } from './providers/provider.js';
 import type { GmgnIconProvider } from './providers/gmgn.js';
 import { enqueueSetup } from './setup-queue.js';
-import { fetchTokenMeta, validatedIconUrl, type DexTokenMeta } from './providers/dexscreener.js';
+import { fetchTokenMeta, isDirectFetchableIconUrl, validatedIconUrl, type DexTokenMeta } from './providers/dexscreener.js';
+import { fetchFallbackIcons } from './providers/token-icons.js';
 import { GatewayTransportError } from './gateway-client.js';
+import { SOLANA_FW_POLL_MS, solanaFwSweep } from './solana-fw.js';
+import { EVM_FW_POLL_MS, evmFwSweep } from './evm-fw.js';
 import { log } from './log.js';
 import { NansenDoorError } from './shared/nansen-door.js';
 import { cacheGmgnFw } from './gmgn-fw.js';
@@ -102,7 +107,7 @@ interface PollTask {
   intervalMs: number;
   /** Override for the i*20s boot stagger — setupSweep phase-locks to systemDeployAt. */
   initialDelayMs?: number;
-  fn: () => Promise<void>;
+  fn: () => Promise<'drain' | void>;
 }
 
 /**
@@ -677,6 +682,94 @@ export async function gmgnIconSweep(provider: GmgnIconProvider): Promise<void> {
       }
     });
   });
+}
+
+/**
+ * Resolve direct-fetchable CDN icons (Jupiter for Solana, GeckoTerminal for
+ * all supported chains) for active CAs that have no icon or only a
+ * Cloudflare-blocked gmgn.ai URL.
+ */
+export async function fallbackIconSweep(): Promise<void> {
+  const intervalMs = config.pollIconMs;
+  const targets = orderedMetricTargets(listCaTargetsNeedingDirectIcon(), 'fallbackIcon').slice(0, 150);
+  if (targets.length === 0) return;
+  const reserved = targets.flatMap((target) => {
+    const reservation = reserveMetricPoll(target.address, target.chain, 'fallbackIcon', Date.now(), intervalMs);
+    return reservation.claimed ? [{ target, reservation }] : [];
+  });
+  if (reserved.length === 0) return;
+
+  try {
+    const icons = await fetchFallbackIcons(reserved.map(({ target }) => target));
+    const responseAt = Date.now();
+    getDb().transaction(() => {
+      for (const { target, reservation } of reserved) {
+        if (isDirectFetchableIconUrl(getTokenState(target.address, target.chain)?.icon_url)) {
+          saveMetricPollResponse(target.address, target.chain, 'fallbackIcon', responseAt, responseAt + intervalMs, { skipped: true });
+          continue;
+        }
+        const iconUrl = icons.get(`${target.chain}:${canonicalCa(target.address, target.chain)}`);
+        if (!iconUrl) {
+          failMetricPoll(
+            target.address,
+            target.chain,
+            'fallbackIcon',
+            failureNextAllowedAt(reservation.row?.failure_count ?? 0, intervalMs, responseAt),
+          );
+          continue;
+        }
+        updateTokenIconIfMissing(target.address, target.chain, iconUrl, responseAt);
+        saveMetricPollResponse(target.address, target.chain, 'fallbackIcon', responseAt, responseAt + intervalMs, { iconUrl });
+      }
+    })();
+  } catch (error) {
+    const failedAt = Date.now();
+    for (const { target, reservation } of reserved) {
+      failMetricPoll(
+        target.address,
+        target.chain,
+        'fallbackIcon',
+        failureNextAllowedAt(reservation.row?.failure_count ?? 0, intervalMs, failedAt),
+      );
+    }
+    log.warn('[poller] fallbackIconSweep failed', error instanceof Error ? error.message : String(error));
+  }
+}
+
+/**
+ * Best-effort immediate icon lookup on CA add: DexScreener first, then
+ * Jupiter/GeckoTerminal for any remaining misses. Never blocks CA creation.
+ */
+async function kickTokenIcons(cas: readonly { address: string; chain: Chain }[]): Promise<void> {
+  const needing = cas.filter((c) => !isDirectFetchableIconUrl(getTokenState(c.address, c.chain)?.icon_url));
+  if (needing.length === 0) return;
+  const stillMissing: { address: string; chain: Chain }[] = [];
+  try {
+    const dexMeta = await fetchTokenMeta(needing.map((c) => canonicalCa(c.address, c.chain)));
+    const now = Date.now();
+    for (const c of needing) {
+      const canon = canonicalCa(c.address, c.chain);
+      const dexIcon = isDirectFetchableIconUrl(dexMeta.get(canon)?.iconUrl);
+      if (dexIcon) {
+        updateTokenIconIfMissing(canon, c.chain, dexIcon, now);
+      } else {
+        stillMissing.push({ address: canon, chain: c.chain });
+      }
+    }
+  } catch {
+    for (const c of needing) stillMissing.push({ address: canonicalCa(c.address, c.chain), chain: c.chain });
+  }
+  if (stillMissing.length === 0) return;
+  try {
+    const fallback = await fetchFallbackIcons(stillMissing);
+    const now = Date.now();
+    for (const c of stillMissing) {
+      const iconUrl = fallback.get(`${c.chain}:${c.address}`);
+      if (iconUrl) updateTokenIconIfMissing(c.address, c.chain, iconUrl, now);
+    }
+  } catch (error) {
+    log.warn('[poller] kickTokenIcons fallback failed', error instanceof Error ? error.message : String(error));
+  }
 }
 
 
@@ -1385,18 +1478,35 @@ export async function walletSweep(provider: MarketDataProvider): Promise<void> {
 
   const tracked = listTrackedCas();
   const pairs = newCaPairsFirst(tracked, trackedByPairs(tracked.map((c) => c.address)));
-  await pacedFor(pairs, config.pollWalletsMs, async (p) => {
+  // Group pairs by wallet (preserving newCaPairsFirst priority order) so
+  // multi-CA Solana wallets trigger the 2-call program batch in walletTokenHoldings
+  // instead of firing one getTokenAccountsByOwner RPC per CA.
+  const grouped: Array<{ wallet: (typeof pairs)[number]['wallet']; cas: string[] }> = [];
+  const byWallet = new Map<string, { wallet: (typeof pairs)[number]['wallet']; cas: string[]; seen: Set<string> }>();
+  for (const p of pairs) {
+    let entry = byWallet.get(p.wallet.id);
+    if (!entry) {
+      entry = { wallet: p.wallet, cas: [], seen: new Set() };
+      byWallet.set(p.wallet.id, entry);
+      grouped.push(entry);
+    }
+    if (!entry.seen.has(p.ca)) {
+      entry.seen.add(p.ca);
+      entry.cas.push(p.ca);
+    }
+  }
+  await pacedFor(grouped, config.pollWalletsMs, async (g) => {
     try {
-      await serializeWalletHoldings(p.wallet.id, async (lease) => {
-        const balances = await provider.walletTokenHoldings(p.wallet.address, p.wallet.chain, [p.ca]);
+      await serializeWalletHoldings(g.wallet.id, async (lease) => {
+        const balances = await provider.walletTokenHoldings(g.wallet.address, g.wallet.chain, g.cas);
         if (!lease.isCurrent()) return;
-        const current = getWallet(p.wallet.id);
-        if (current?.address === p.wallet.address && current.chain === p.wallet.chain) {
-          replaceWalletBalances(p.wallet.id, p.wallet.chain, balances);
+        const current = getWallet(g.wallet.id);
+        if (current?.address === g.wallet.address && current.chain === g.wallet.chain) {
+          replaceWalletBalances(g.wallet.id, g.wallet.chain, balances);
         }
       });
     } catch (e) {
-      log.error('[poller] walletSweep holdings', p.wallet.name, e);
+      log.error('[poller] walletSweep holdings', g.wallet.name, e);
     }
   });
   // FOMO social positions and holdings refresh only from incoming alert events.
@@ -1414,8 +1524,9 @@ export async function walletSweep(provider: MarketDataProvider): Promise<void> {
 
 async function run(task: PollTask): Promise<void> {
   const started = Date.now();
+  let drain = false;
   try {
-    await task.fn();
+    drain = (await task.fn()) === 'drain';
     const durationMs = Date.now() - started;
     log.info(`[poller] ${task.name} done in ${durationMs}ms`);
     // Ceiling detector: a sweep approaching its own interval means the free
@@ -1429,7 +1540,7 @@ async function run(task: PollTask): Promise<void> {
     // Fixed rate: the next run is due one INTERVAL after the last one STARTED, so a
     // slow pass no longer pushes its own next start back by its own duration (an
     // overrunning sweep used to drift further behind every cycle).
-    const waitMs = Math.max(1_000, task.intervalMs - (Date.now() - started));
+    const waitMs = drain ? 1_000 : Math.max(1_000, task.intervalMs - (Date.now() - started));
     setTimeout(() => {
       void run(task);
     }, waitMs);
@@ -2111,6 +2222,7 @@ export function kickCAs(cas: readonly { address: string; chain: Chain }[], refre
   const kicks = cas.map((ca) => kickToken(pollerDeps!.provider, ca.address, ca.chain).then(() => {
     kickSetupEarly([ca]);
   }));
+  void kickTokenIcons(cas);
   void Promise.all(kicks).then(() => {
     if (scanWallets) void walletDiscoverySweep();
   });
@@ -2461,6 +2573,7 @@ export function startPoller(
       { name: 'flowsSweep', intervalMs: config.pollFlowsMs, fn: () => flowsSweep() },
       { name: 'symbolBackfillSweep', intervalMs: config.pollSymbolBackfillMs, fn: () => symbolBackfillSweep(provider) },
       { name: 'dexMarketSweep', intervalMs: config.pollIconMs, fn: () => dexMarketSweep() },
+      { name: 'fallbackIconSweep', intervalMs: config.pollIconMs, fn: () => fallbackIconSweep() },
       { name: 'missingDashboardDataSweep', intervalMs: MISSING_DASHBOARD_INTERVAL_MS, fn: () => missingDashboardDataSweep(provider) },
     );
     if (gmgnIconProvider) {
@@ -2471,10 +2584,26 @@ export function startPoller(
     tasks.push(
       ...(config.fomoProdUrl !== '' ? [{ name: 'fomoHoldingsDiscovery', intervalMs: FOMO_BALANCE_REFILL_INTERVAL_MS, fn: () => fomoDiscoverySweep() }] : []),
       { name: 'walletSweep', intervalMs: config.pollWalletsMs, fn: () => walletSweep(provider) },
+      { name: 'unpricedTradesBackfill', intervalMs: 5 * 60_000, fn: async () => { await backfillUnpricedWalletTrades(); } },
     );
   }
   if (scope !== 'wallets' && config.showFomo && config.fomoAlitaSync) {
     tasks.push({ name: 'alitaFollowSync', intervalMs: config.fomoAlitaPollMs, fn: async () => { await runAlitaFollowSync(); } });
+  }
+  if (scope !== 'wallets' && (config.solanaFwMode === 'shadow' || config.solanaFwMode === 'prefer')) {
+    tasks.push({ name: 'solanaFwSweep', intervalMs: SOLANA_FW_POLL_MS, fn: () => solanaFwSweep() });
+    tasks.push({ name: 'solanaFwSlowSweep', intervalMs: SOLANA_FW_POLL_MS, fn: () => solanaFwSweep(undefined, 'slow') });
+  }
+  if (scope !== 'wallets' && (config.evmFwMode === 'shadow' || config.evmFwMode === 'prefer')) {
+    // Separate self-scheduling lanes: a slow scan never holds up another chain's next tick.
+    for (const [i, chain] of EVM_CHAINS.entries()) {
+      tasks.push({
+        name: `evmFwSweep:${chain}`,
+        intervalMs: EVM_FW_POLL_MS,
+        initialDelayMs: (i * EVM_FW_POLL_MS) / EVM_CHAINS.length,
+        fn: () => evmFwSweep(chain),
+      });
+    }
   }
   if (scope !== 'wallets' && config.crawlEnabled) {
     // F1=(b) (plan setup-fill-on-add T5): the marks count from the SYSTEM deploy

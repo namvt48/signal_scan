@@ -291,9 +291,12 @@ body {
 .note-flag:focus-visible{ opacity:1; }
 .note-flag:hover{ background:var(--c-good-ink); color:var(--c-pos); border-color:rgba(62,125,82,0.45); }
 .note-flag:focus-visible{ outline:2px solid var(--c-pos); outline-offset:2px; }
+ .note-flag.is-vision{ border:none; }
+ .note-flag.is-vision:hover{ background:transparent; color:var(--c-pos); border-color:transparent; }
  .note-flag.has-note{ opacity:1; width:34px; height:34px; border:none; border-radius:0; background:transparent; margin-left:4px; top:0; transition:transform .12s ease; }
  .note-flag.has-note:hover{ background:transparent; transform:scale(1.1); }
  .note-flag-mark{ position:relative; display:inline-flex; width:21.6px; height:21.6px; align-items:center; justify-content:center; color:#E5A900; }
+ .note-flag-mark.is-vision{ color:#F2B01E; }
  .note-flag-alert{ position:absolute; inset:0; display:flex; align-items:center; justify-content:center; color:#fff; font-size:12px; font-weight:900; line-height:1; }
 
 /* Shared floating surface for the editor and saved-note tooltip. */
@@ -346,6 +349,8 @@ body {
 }
 .note-btn.ghost{ background:none; color:var(--c-muted); }
 .note-btn.ghost:hover{ background:#FBEDEA; color:#B4483A; }
+.note-btn.danger{ background:#FBEDEA; color:#B4483A; }
+.note-btn.danger:hover{ background:#F5D8D2; color:#993428; }
 .note-btn.primary{ background:var(--c-pos); color:#fff; }
 .note-btn.primary:hover{ background:#336a45; }
 .note-btn:disabled{ cursor:wait; opacity:.6; }

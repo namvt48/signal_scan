@@ -9,7 +9,7 @@ import { test } from 'node:test';
 import type { AlertMetricObservation } from '../src/alert-feed.js';
 import { config } from '../src/config.js';
 import { createApp } from '../src/api.js';
-import { getDb, insertFomoUser, open, setSetting } from '../src/db.js';
+import { getDb, getTokenState, insertFomoUser, open, setSetting } from '../src/db.js';
 import { readMonitorConfig } from '../src/monitor/config.js';
 import { MonitorAlerts } from '../src/monitor/alerts.js';
 import { MonitorStore } from '../src/monitor/store.js';
@@ -36,6 +36,7 @@ function observation(
       marketCap,
       marketCapAt: 1_700_000_000_000,
       freshPct,
+      ...(metric === 'fresh' ? { freshSource: 'nansen' as const } : {}),
       t100Multiple: metric === 't100' ? value : 2.5,
       ...(holders === null ? {} : { holders }),
       ...(t100First === undefined ? {} : { t100First }),
@@ -1246,6 +1247,108 @@ test('resumes multipart alert at first unsent Telegram part after retryable reje
     for (const name of [...wallets, ...fomoUsers]) {
       assert.equal(delivered.filter((text) => text.includes(name)).length, 1);
     }
+  } finally {
+    store.close();
+  }
+});
+
+test('MonitorAlerts refreshes Telegram alert fields via API GMGN endpoint and syncs token_state DB', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'signal-scan-gmgn-refresh-'));
+  const dbPath = join(dir, 'api.sqlite');
+  const store = new MonitorStore(':memory:');
+  open(dbPath);
+  const auth = createTestAuth();
+  const prevMonitorToken = config.monitorApiToken;
+  config.monitorApiToken = 'feed-token';
+  const ca = 'GmgnRefreshMint1111111111111111111111111111';
+  const app = createApp('gmgn', auth.deps, false, async () => ({
+    symbol: 'NEW_SYM',
+    price: 0.002,
+    supply: 100_000_000,
+    marketCap: 200_000,
+    holders: 2_345,
+    xHandle: 'fresh_x',
+  }));
+  const server: Server = await new Promise((resolve) => {
+    const started = app.listen(0, '127.0.0.1', () => resolve(started));
+  });
+  try {
+    const port = (server.address() as AddressInfo).port;
+    const baseUrl = `http://127.0.0.1:${port}`;
+    const configuration = readMonitorConfig({
+      MONITOR_API_TOKEN: 'feed-token',
+      MONITOR_API_A_URL: baseUrl,
+    });
+    const sent: string[] = [];
+    const bot = new TelegramBot('test-token', 'test-chat', async (_url, init) => {
+      const payload = telegramPayload(init);
+      const text = String(payload.caption ?? payload.text ?? '');
+      sent.push(text);
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    });
+    const alerts = new MonitorAlerts(store, configuration, bot, fetch, () => 1_700_000_001_000);
+    store.commitAlertObservations('A', [
+      { ...observation(1, 'fresh', 15, 'OLD_SYM', ca, 15, 25_000, 1_000), snapshot: { ...observation(1, 'fresh', 15, 'OLD_SYM', ca, 15, 25_000, 1_000).snapshot, xHandle: 'old_x' } },
+      { ...observation(2, 'fresh', 20, 'OLD_SYM', ca, 20, 25_000, 1_000), snapshot: { ...observation(2, 'fresh', 20, 'OLD_SYM', ca, 20, 25_000, 1_000).snapshot, xHandle: 'old_x' } },
+    ]);
+    await alerts.tick();
+    assert.equal(sent.length, 1);
+    assert.ok(sent[0]?.includes('$NEW_SYM'));
+    assert.ok(sent[0]?.includes('MC: $200K'));
+    assert.ok(sent[0]?.includes('Holders: 2,345'));
+    assert.ok(sent[0]?.includes('@fresh_x'));
+    const tokenState = getTokenState(ca, 'sol');
+    assert.equal(tokenState?.symbol, 'NEW_SYM');
+    assert.equal(tokenState?.market_cap, 200_000);
+    assert.equal(tokenState?.holders, 2_345);
+    assert.equal(tokenState?.x_handle, 'fresh_x');
+  } finally {
+    config.monitorApiToken = prevMonitorToken;
+    server.close();
+    store.close();
+    getDb().close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('MonitorAlerts fails open to snapshot values when GMGN refresh returns 429 or throws', async () => {
+  const store = new MonitorStore(':memory:');
+  const configuration = readMonitorConfig({
+    MONITOR_API_TOKEN: 'feed-token',
+    MONITOR_API_A_URL: 'http://api-a',
+  });
+  const sent: string[] = [];
+  const bot = new TelegramBot('test-token', 'test-chat', async (_url, init) => {
+    const payload = telegramPayload(init);
+    sent.push(String(payload.caption ?? payload.text ?? ''));
+    return new Response(JSON.stringify({ ok: true }), { status: 200 });
+  });
+  let refreshCalls = 0;
+  const fetcher: typeof fetch = async (input) => {
+    const url = new URL(String(input));
+    if (url.pathname === '/api/monitor/alerts/refresh-gmgn') {
+      refreshCalls += 1;
+      if (refreshCalls === 1) return new Response(JSON.stringify({ error: 'rate_limited' }), { status: 429 });
+      throw new Error('network_timeout');
+    }
+    if (url.pathname.endsWith('/ack')) return new Response(null, { status: 204 });
+    return new Response(JSON.stringify({ observations: [] }), { status: 200 });
+  };
+  const alerts = new MonitorAlerts(store, configuration, bot, fetcher, () => 1_700_000_001_000);
+  store.commitAlertObservations('A', [
+    observation(1, 'fresh', 15, 'FALLBACK_ONE', 'FallbackMint1111111111111111111111111111111', 15, 30_000, 500),
+    observation(2, 'fresh', 20, 'FALLBACK_ONE', 'FallbackMint1111111111111111111111111111111', 20, 30_000, 500),
+    observation(3, 'fresh', 15, 'FALLBACK_TWO', 'FallbackMint2222222222222222222222222222222', 15, 40_000, 600),
+    observation(4, 'fresh', 20, 'FALLBACK_TWO', 'FallbackMint2222222222222222222222222222222', 20, 40_000, 600),
+  ]);
+  try {
+    await alerts.tick();
+    assert.equal(refreshCalls, 2);
+    assert.equal(sent.length, 2);
+    assert.ok(sent[0]?.includes('$FALLBACK_ONE'));
+    assert.ok(sent[0]?.includes('MC: $30K'));
+    assert.ok(sent[1]?.includes('$FALLBACK_TWO'));
+    assert.ok(sent[1]?.includes('MC: $40K'));
   } finally {
     store.close();
   }

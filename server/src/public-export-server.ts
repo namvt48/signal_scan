@@ -8,7 +8,12 @@ import { installGracefulShutdown } from './http-lifecycle.js';
 import { diagnosePublicExportNotFound, publicExportResource, type PublicExportNotFound, type PublicExportResult } from './public-export-route.js';
 import { PublicExportSnapshotManager, type PublicExportSnapshot } from './public-export-snapshot.js';
 import { PublicExportPool } from './public-export-pool.js';
-const snapshots = new PublicExportSnapshotManager();
+const snapshotRefreshMs = boundedEnvironmentInteger('PUBLIC_EXPORT_SNAPSHOT_REFRESH_MS', 15_000, 1_000, 600_000);
+const snapshotMaxAgeMs = Math.max(
+  snapshotRefreshMs * 2,
+  boundedEnvironmentInteger('PUBLIC_EXPORT_SNAPSHOT_MAX_AGE_MS', Math.max(60_000, snapshotRefreshMs * 3), 5_000, 3_600_000),
+);
+const snapshots = new PublicExportSnapshotManager(undefined, snapshotRefreshMs, snapshotMaxAgeMs);
 let runtimePool: PublicExportPool | undefined;
 
 export function createPublicExportApp(options: { token?: string; logger?: Logger; snapshot?: () => Promise<PublicExportSnapshot> } = {}): Express {

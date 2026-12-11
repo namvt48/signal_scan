@@ -46,6 +46,8 @@ LOG.setLevel(os.environ.get("FOMO_LOG_LEVEL", "INFO").upper())
 BASE = os.environ.get("FOMO_API_BASE", "https://prod-api.fomo.family").rstrip("/")
 TOKEN_FILE = os.environ.get("FOMO_AUTH_TOKEN_FILE", "/credentials/access_token")
 REFRESH_FILE = os.environ.get("FOMO_REFRESH_TOKEN_FILE", "/credentials/refresh_token")
+BACKUP_TOKEN_FILE = os.environ.get("FOMO_BACKUP_AUTH_TOKEN_FILE", "/credentials/backup/access_token")
+BACKUP_REFRESH_FILE = os.environ.get("FOMO_BACKUP_REFRESH_TOKEN_FILE", "/credentials/backup/refresh_token")
 PRIVY_TOKEN_URL = os.environ.get("FOMO_PRIVY_TOKEN_URL", "https://auth.privy.io/api/v1/sessions")
 PRIVY_ORIGIN = os.environ.get("FOMO_PRIVY_ORIGIN", "https://fomo.family").strip()
 PRIVY_APP_ID = os.environ.get("FOMO_PRIVY_APP_ID", "").strip()
@@ -54,6 +56,8 @@ REFRESH_SKEW_S = max(0, int(os.environ.get("FOMO_TOKEN_REFRESH_SKEW_SECONDS", "3
 REQUEST_DELAY_MS = max(0, int(os.environ.get("FOMO_REQUEST_DELAY_MS", "62")))
 MAX_CONCURRENCY = max(1, int(os.environ.get("FOMO_CONCURRENCY", "1")))
 TIMEOUT_S = max(1, int(os.environ.get("FOMO_TIMEOUT_SECONDS", "30")))
+CF_COOLDOWN_S = max(60, int(os.environ.get("FOMO_CF_COOLDOWN_SECONDS", "900")))
+PROXY_URL = os.environ.get("FOMO_PROXY_URL", "").strip()
 from request_guard import GuardError, RequestGuard
 PORT = int(os.environ.get("PORT", os.environ.get("FOMO_PROD_PORT", "8080")))
 ALLOWED = re.compile(r"^/v2/users/([^/]+)/(balances|swaps|followingPaginate)$")
@@ -85,12 +89,18 @@ def _read_private_text(path: str) -> str:
     return raw
 
 
-def _read_credentials() -> tuple[str, str]:
+def _read_credentials_from(
+    token_file: str,
+    refresh_file: str,
+    *,
+    env_access_key: str = "",
+    env_refresh_key: str = "",
+) -> tuple[str, str]:
     """Return (access, refresh) from files or env; never log either value."""
-    access = os.environ.get("FOMO_AUTH_TOKEN", "").strip()
-    refresh = os.environ.get("FOMO_REFRESH_TOKEN", "").strip()
-    if TOKEN_FILE:
-        raw = _read_private_text(TOKEN_FILE)
+    access = os.environ.get(env_access_key, "").strip() if env_access_key else ""
+    refresh = os.environ.get(env_refresh_key, "").strip() if env_refresh_key else ""
+    if token_file:
+        raw = _read_private_text(token_file)
         if raw.startswith("{"):
             try:
                 obj = json.loads(raw)
@@ -100,11 +110,29 @@ def _read_credentials() -> tuple[str, str]:
                 access = raw
         elif raw:
             access = raw
-    if REFRESH_FILE:
-        file_refresh = _read_private_text(REFRESH_FILE)
+    if refresh_file:
+        file_refresh = _read_private_text(refresh_file)
         if file_refresh:
             refresh = file_refresh
     return access.strip(), refresh.strip()
+
+
+def _read_credentials() -> tuple[str, str]:
+    return _read_credentials_from(
+        TOKEN_FILE,
+        REFRESH_FILE,
+        env_access_key="FOMO_AUTH_TOKEN",
+        env_refresh_key="FOMO_REFRESH_TOKEN",
+    )
+
+
+def _read_backup_credentials() -> tuple[str, str]:
+    return _read_credentials_from(
+        BACKUP_TOKEN_FILE,
+        BACKUP_REFRESH_FILE,
+        env_access_key="FOMO_BACKUP_AUTH_TOKEN",
+        env_refresh_key="FOMO_BACKUP_REFRESH_TOKEN",
+    )
 
 
 def _jwt_claims(token: str) -> dict[str, Any]:
@@ -122,6 +150,11 @@ def _jwt_claims(token: str) -> dict[str, Any]:
 def _jwt_expiry(token: str) -> int | None:
     exp = _jwt_claims(token).get("exp")
     return int(exp) if isinstance(exp, (int, float)) else None
+
+
+def _is_token_expired(token: str) -> bool:
+    expiry = _jwt_expiry(token)
+    return expiry is not None and expiry <= int(time.time())
 
 
 def _jwt_audience(token: str) -> str:
@@ -146,6 +179,12 @@ class TokenStore:
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._last_warning = 0.0
+        self._status_lock = threading.Lock()
+        self._refresh_retry_at = 0.0
+        self._failed_refresh: tuple[str, float] | None = None
+        self._failover_count = 0
+        self._last_failover_at: int | None = None
+        self._last_failover_reason: str | None = None
 
     def _warn(self, message: str, *args: Any) -> None:
         now = time.monotonic()
@@ -168,17 +207,22 @@ class TokenStore:
         if PRIVY_ORIGIN:
             headers["Origin"] = PRIVY_ORIGIN
         try:
-            response = curl_requests.post(
-                PRIVY_TOKEN_URL,
-                headers=headers,
-                json={"refresh_token": refresh_token},
-                impersonate=IMPERSONATE,
-                timeout=TIMEOUT_S,
-            )
+            kwargs: dict[str, Any] = {
+                "headers": headers,
+                "json": {"refresh_token": refresh_token},
+                "impersonate": IMPERSONATE,
+                "timeout": TIMEOUT_S,
+            }
+            if PROXY_URL:
+                kwargs["proxies"] = {"http": PROXY_URL, "https": PROXY_URL}
+            response = curl_requests.post(PRIVY_TOKEN_URL, **kwargs)
         except Exception as exc:
             self._warn("Privy refresh request failed: %s", type(exc).__name__)
             return None
         if response.status_code != 200:
+            retry_after = _retry_after(response.headers.get("retry-after"))
+            if retry_after is not None or response.status_code == 429:
+                self._refresh_retry_at = time.monotonic() + max(60, retry_after or 0)
             error = "unknown"
             try:
                 body = response.json()
@@ -197,6 +241,7 @@ class TokenStore:
             self._warn("Privy refresh returned invalid JSON")
             return None
         if body.get("session_update_action") == "clear":
+            self._failed_refresh = (refresh_token, float("inf"))
             self._warn("Privy refresh cleared the session; re-authentication required")
             return None
         access = body.get("token") or body.get("access_token")
@@ -228,19 +273,71 @@ class TokenStore:
         )
         return access.strip(), rotated_value or refresh_token
 
+    def _get_active_token_locked(self, *, force_refresh: bool = False) -> str:
+        access, refresh = _read_credentials()
+        if not access and not refresh:
+            return ""
+        expiry = _jwt_expiry(access) if access else 0
+        if access and not force_refresh and (expiry is None or expiry - int(time.time()) > REFRESH_SKEW_S):
+            return access
+        if not refresh:
+            self._warn("Privy access token is expiring but no refresh token is configured")
+            return access
+        now = time.monotonic()
+        if now < self._refresh_retry_at:
+            return access
+        if self._failed_refresh is not None:
+            failed_token, retry_at = self._failed_refresh
+            if refresh == failed_token and now < retry_at:
+                return access
+        self._failed_refresh = None
+        refreshed = self._refresh(refresh)
+        if refreshed is None:
+            if self._failed_refresh is None:
+                self._failed_refresh = (refresh, time.monotonic() + 60)
+            return access
+        return refreshed[0]
+
     def access_token(self, *, force_refresh: bool = False) -> str:
         with self._lock:
-            access, refresh = _read_credentials()
-            if not access:
-                return ""
-            expiry = _jwt_expiry(access)
-            if not force_refresh and (expiry is None or expiry - int(time.time()) > REFRESH_SKEW_S):
-                return access
-            if not refresh:
-                self._warn("Privy access token is expiring but no refresh token is configured")
-                return access
-            refreshed = self._refresh(refresh)
-            return refreshed[0] if refreshed is not None else access
+            return self._get_active_token_locked(force_refresh=force_refresh)
+
+    def has_backup(self) -> bool:
+        backup_access, backup_refresh = _read_backup_credentials()
+        return bool(backup_access or backup_refresh)
+
+    def promote_backup(self, reason: str) -> str | None:
+        """Promote backup credentials to primary and clear the backup slot."""
+        with self._lock:
+            backup_access, backup_refresh = _read_backup_credentials()
+            if not backup_access and not backup_refresh:
+                return None
+            try:
+                if TOKEN_FILE:
+                    _write_private(TOKEN_FILE, backup_access)
+                if REFRESH_FILE:
+                    _write_private(REFRESH_FILE, backup_refresh)
+                if BACKUP_TOKEN_FILE:
+                    _write_private(BACKUP_TOKEN_FILE, "")
+                if BACKUP_REFRESH_FILE:
+                    _write_private(BACKUP_REFRESH_FILE, "")
+            except OSError as exc:
+                self._warn("FOMO backup promotion failed: %s", type(exc).__name__)
+                return None
+            with self._status_lock:
+                self._failover_count += 1
+                self._last_failover_at = int(time.time())
+                self._last_failover_reason = reason
+            LOG.warning("FOMO primary credentials failed (%s); promoted backup credentials to primary", reason)
+            return self._get_active_token_locked(force_refresh=False)
+
+    def failover_status(self) -> dict[str, int | str | None]:
+        with self._status_lock:
+            return {
+                "failoverCount": self._failover_count,
+                "lastFailoverAt": self._last_failover_at,
+                "lastFailoverReason": self._last_failover_reason,
+            }
 
     def expires_at(self) -> int | None:
         access, _ = _read_credentials()
@@ -303,6 +400,25 @@ def following_query(query: dict[str, list[str]]) -> dict[str, str] | None:
     return {"lastId": last_id}
 
 
+def _is_cloudflare_block(response: Any) -> bool:
+    """Return True when a 403 looks like a Cloudflare WAF/challenge page rather than an API JSON ban."""
+    headers = getattr(response, "headers", None) or {}
+    cf_mitigated = ""
+    content_type = ""
+    if hasattr(headers, "get"):
+        cf_mitigated = str(headers.get("cf-mitigated") or "").lower()
+        content_type = str(headers.get("content-type") or "").lower()
+    if "challenge" in cf_mitigated:
+        return True
+    if "text/html" in content_type:
+        return True
+    body = getattr(response, "content", b"") or b""
+    if isinstance(body, str):
+        body = body.encode("utf-8", "ignore")
+    snippet = body[:2048].lower()
+    return b"<!doctype html" in snippet or b"<html" in snippet or b"just a moment" in snippet or b"attention required" in snippet
+
+
 def upstream_get(path: str, query: dict[str, str]) -> tuple[int, bytes, str]:
     """Guarded read-only GET; each actual outbound attempt is budgeted first."""
     try:
@@ -310,9 +426,17 @@ def upstream_get(path: str, query: dict[str, str]) -> tuple[int, bytes, str]:
     except GuardError as exc:
         return _guard_response(exc)
     token = TOKENS.access_token()
+    failed_over = False
+    if not token or _is_token_expired(token):
+        promoted = TOKENS.promote_backup("primary_token_missing_or_expired")
+        if isinstance(promoted, str) and promoted:
+            failed_over = True
+            GUARD.reset()
+            token = promoted
     if not token:
         return 503, b'{"error":"fomo prod token not configured"}', "application/json"
     last_status, last_body, last_type = 502, b'{"error":"fomo prod upstream failed"}', "application/json"
+    refreshed_on_auth = False
     for attempt in range(1, 4):
         try:
             headers = _request_headers(token)
@@ -321,12 +445,43 @@ def upstream_get(path: str, query: dict[str, str]) -> tuple[int, bytes, str]:
             with SLOTS:
                 PACER.wait()
                 GUARD.authorize()
-                response = curl_requests.get(f"{BASE}{path}", params=query or None, headers=headers,
-                                             impersonate=IMPERSONATE, timeout=TIMEOUT_S)
+                req_kwargs: dict[str, Any] = {
+                    "params": query or None,
+                    "headers": headers,
+                    "impersonate": IMPERSONATE,
+                    "timeout": TIMEOUT_S,
+                }
+                if PROXY_URL:
+                    req_kwargs["proxies"] = {"http": PROXY_URL, "https": PROXY_URL}
+                response = curl_requests.get(f"{BASE}{path}", **req_kwargs)
                 retry_after = _retry_after(response.headers.get("retry-after"))
                 content_type = response.headers.get("content-type", "application/json")
+                if response.status_code == 401:
+                    if not refreshed_on_auth:
+                        refreshed_on_auth = True
+                        new_token = TOKENS.access_token(force_refresh=True)
+                        if new_token and new_token != token and not _is_token_expired(new_token):
+                            token = new_token
+                            continue
+                    if not failed_over:
+                        promoted = TOKENS.promote_backup("upstream_401")
+                        if isinstance(promoted, str) and promoted:
+                            failed_over = True
+                            GUARD.reset()
+                            token = promoted
+                            continue
                 if response.status_code == 403:
-                    GUARD.suspend()
+                    if _is_cloudflare_block(response):
+                        GUARD.cooldown(retry_after if retry_after is not None and retry_after > 0 else CF_COOLDOWN_S)
+                    else:
+                        if not failed_over:
+                            promoted = TOKENS.promote_backup("upstream_403")
+                            if isinstance(promoted, str) and promoted:
+                                failed_over = True
+                                GUARD.reset()
+                                token = promoted
+                                continue
+                        GUARD.suspend()
                 elif response.status_code == 429:
                     GUARD.cooldown(retry_after if retry_after is not None and retry_after > 0 else 60)
                 elif response.status_code == 503 and retry_after is not None:
@@ -391,6 +546,8 @@ class Handler(BaseHTTPRequestHandler):
                 "base": BASE,
                 "tokenExpiresAt": expires,
                 "tokenExpiresInSeconds": None if expires is None else max(0, expires - now),
+                "backupConfigured": TOKENS.has_backup(),
+                **TOKENS.failover_status(),
                 "guard": guard,
                 "checkedAt": now,
             }
@@ -480,6 +637,17 @@ class Handler(BaseHTTPRequestHandler):
         self._send(status, body, content_type)
 
 
+def maintain_token(stop: threading.Event) -> None:
+    while not stop.is_set():
+        expiry = TOKENS.expires_at()
+        if expiry is not None and expiry - time.time() <= REFRESH_SKEW_S:
+            if GUARD.snapshot()["state"] == "ready":
+                # Rechecks expiry under the same lock as request-driven refresh.
+                TOKENS.access_token()
+        if stop.wait(30):
+            return
+
+
 def main() -> None:
     logging.basicConfig(level=LOG.level, format="%(asctime)s %(levelname)s %(message)s")
     LOG.info("fomo prod bridge listening on :%s upstream=%s", PORT, BASE)
@@ -491,9 +659,13 @@ def main() -> None:
 
     signal.signal(signal.SIGTERM, stop)
     signal.signal(signal.SIGINT, stop)
+    stopped = threading.Event()
+    worker = threading.Thread(target=maintain_token, args=(stopped,), daemon=True)
+    worker.start()
     try:
         server.serve_forever()
     finally:
+        stopped.set()
         server.server_close()
 
 

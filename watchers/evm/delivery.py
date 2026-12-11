@@ -6,6 +6,7 @@ import time
 import urllib.error
 
 from watchers.common import config
+from watchers.evm.lanes import MAX_RECENT_AGE_SECONDS
 
 _journal = None
 _MAX_BACKOFF = 3600
@@ -87,6 +88,12 @@ def _delivery_chain(item):
 
 def _send(journal, item, now):
     payload = _payload(item)
+    # The outbox may have waited hours through retries. Never promote a replay
+    # or change the on-chain timestamp/identity to make it eligible for admission.
+    ts = payload.get("ts")
+    if (payload.get("provenance") in ("cursor", "live")
+            and type(ts) in (int, float) and 0 < ts < (now - MAX_RECENT_AGE_SECONDS) * 1000):
+        payload = {**payload, "provenance": "historical"}
     try:
         result = config.http_json(
             f"{config._api_url}/api/wallet-watch/trades", payload,
@@ -124,7 +131,7 @@ def drain_once(limit=100, now=None, stop=None):
         chain = _delivery_chain(item)
         if chain is not None and journal.halted(chain):
             continue
-        delivered += _send(journal, item, current)
+        delivered += _send(journal, item, time.time() if now is None else current)
     return delivered
 
 

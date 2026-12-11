@@ -237,7 +237,7 @@ test('complete balance omission closes only after trade detail confirms zero', a
   ).get(user.id, CA, 'sol') as { amount: number; status: string };
   assert.equal(row.amount, 0);
   assert.equal(row.status, 'closed');
-  assert.equal(fomoUserStatsByCa(Date.now()).get(`sol:${CA}`)?.some((entry) => entry.handle === user.handle) ?? false, false);
+  assert.equal(fomoUserStatsByCa(Date.now()).get(`sol:${CA}`)?.find((entry) => entry.handle === user.handle)?.balUsd, 0);
 });
 
 test('failed position detail checks persist a per-CA retry and keep the old balance unknown', async () => {

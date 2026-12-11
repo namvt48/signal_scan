@@ -54,11 +54,13 @@ services:
       FOMO_API_BASE: https://prod-api.fomo.family
       FOMO_AUTH_TOKEN_FILE: /credentials/access_token
       FOMO_REFRESH_TOKEN_FILE: /credentials/refresh_token
+      FOMO_BACKUP_AUTH_TOKEN_FILE: /credentials/backup/access_token
+      FOMO_BACKUP_REFRESH_TOKEN_FILE: /credentials/backup/refresh_token
       FOMO_PRIVY_ORIGIN: https://fomo.family
       FOMO_PRIVY_APP_ID: ${FOMO_PRIVY_APP_ID:-}
       FOMO_IMPERSONATE: ${FOMO_IMPERSONATE:-chrome}
       FOMO_GUARD_STATE_FILE: /state/request-guard.json
-      FOMO_REQUEST_DELAY_MS: ${FOMO_REQUEST_DELAY_MS:-1000}
+      FOMO_REQUEST_DELAY_MS: ${FOMO_REQUEST_DELAY_MS:-3500}
       FOMO_CONCURRENCY: ${FOMO_CONCURRENCY:-1}
       FOMO_TIMEOUT_SECONDS: ${FOMO_TIMEOUT_SECONDS:-30}
       FOMO_SUPPORTED_CHAINS: "${FOMO_SUPPORTED_CHAINS:-1,56,143,4663,5042,8453}"
@@ -75,6 +77,11 @@ services:
     ports:
       # Host watcher only; API uses the compose DNS name on the internal net.
       - "127.0.0.1:${FOMO_BRIDGE_PORT:-8131}:8080"
+    networks:
+      default: {}
+      signal-scan-gateway:
+        aliases:
+          - "signal-scan-fomo-${INSTANCE:-a}"
     logging: *default-logging
   api:
     build: ./server
@@ -122,6 +129,25 @@ services:
           - "signal-scan-api-${INSTANCE:-a}"
       signal-scan-cohort-labels: {}
     restart: unless-stopped
+  sol-lf:
+    build: ./watchers/sol_lf
+    env_file:
+      - path: ./.env.sol-lf
+        required: false
+    environment:
+      SOL_LF_SOURCE_DB: /data/signal_scan.db
+      SOL_LF_MARKET_DB: /market-data/market.db
+      SOL_LF_STATE_DB: /data/solana-lf-shadow.db
+    volumes:
+      - ./${DATA_DIR:-data}:/data
+      - signal-scan-market-data:/market-data
+    depends_on:
+      - api
+    networks:
+      - signal-scan-gateway
+    restart: unless-stopped
+    logging: *default-logging
+
   web:
     build:
       context: .

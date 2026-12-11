@@ -1,7 +1,6 @@
 // T4 early setup trigger (plan setup-fill-on-add):
 //   - N CAs added in one kickCAs call each get exactly ONE early refreshSeries pass,
-//     AFTER their token_state row exists (filled columns are the ordering proof:
-//     refreshSeries no-ops without the row, so nothing could fill them earlier)
+//     after kickToken supplies the deployment time required for LF
 //   - one T100 + one LF request per CA; shared queue permits one active pass
 //   - a CA whose fresh file-cache entry already exists costs 0 flows calls
 // The browser door stays installed as a TRIPWIRE: the T100/LF path must never
@@ -27,7 +26,7 @@ const { DoorPool, setPoolForTest } = await import('../src/crawl.js');
 const { kickCAs, refreshSeries, setPollerDeps, earlySetupIdle } = await import('../src/poller.js');
 const { NANSEN_HOURLY_STATS_URL } = await import('../src/providers/nansen.js');
 
-const CHAIN: Chain = 'sol';
+const CHAIN: Chain = 'base'; // Nansen exchange LF is an EVM-only path.
 const CA1 = 'CA-EARLY-1';
 const CA2 = 'CA-EARLY-2';
 const DAY = 86_400_000;

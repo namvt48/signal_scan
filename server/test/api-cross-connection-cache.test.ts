@@ -38,10 +38,18 @@ test('public token snapshot invalidates when a separate worker connection commit
   assert.equal(initial.data.some((token) => token.ca === 'worker-added-ca'), false);
 
   const capturedAt = Date.now();
+  const details = {
+    chain: 'sol', mint: 'worker-added-ca', rule: 'sol-lf-v1', status: 'verified_subtotal',
+    phase: 'backfill', reason: null, retryAt: null, counts: { history: 2 }, cutoffExclusiveUTCSeconds: 123,
+    origin: { slot: 1 }, totalUnits: '9007199254740993.01', poolUnits: '9007199254740993.01',
+    mayhemUnits: null, coverage: 'partial', pending: [], evidence: { mayhemEligibleUnits: '0',
+      proofs: [{ raw: '900719925474099301', decimals: 2, role: 'pool', method: 'post_token_balance' }] },
+  };
   writer.prepare(`INSERT INTO tracked_cas(id,address,chain,added_at,status,entry_usd)
-    VALUES('worker-added-id','worker-added-ca','sol',datetime('now'),'active',100)`).run();
-  writer.prepare(`INSERT INTO token_state(ca,chain,symbol,supply,price,t100_multiple,genesis_bal)
-    VALUES(?,?,?,?,?,?,?)`).run('worker-added-ca', 'sol', 'WORKER', 1_000_000, 1, 1, 0);
+    VALUES('worker-added-id','worker-added-ca','sol',datetime('now'),'active',NULL)`).run();
+  writer.prepare(`INSERT INTO token_state(ca,chain,symbol,supply,price,t100_multiple,genesis_bal,sol_lf_json)
+    VALUES(?,?,?,?,?,?,?,?)`).run('worker-added-ca', 'sol', 'WORKER', 1_000_000, 1, 1,
+    Number(details.totalUnits), JSON.stringify(details));
   writer.prepare(`INSERT INTO metric_poll_cache
     (ca,chain,kind,last_attempt_at,response_at,next_allowed_at,response_json)
     VALUES(?,?,?,?,?,?,?)`).run('worker-added-ca', 'sol', 'gmgnFw', capturedAt, capturedAt, capturedAt,
@@ -49,6 +57,17 @@ test('public token snapshot invalidates when a separate worker connection commit
 
   const second = await fetch(`${base}/api/internal/public-export?resource=tokens`, { headers });
   assert.equal(second.status, 200);
-  const updated = await second.json() as { data: Array<{ ca: string; metrics: { fresh: number } }> };
-  assert.equal(updated.data.find((token) => token.ca === 'worker-added-ca')?.metrics.fresh, 6.33);
+  const updated = await second.json() as { data: Array<{ ca: string; metrics: { fresh: number; lf: number; lfDetails: unknown } }> };
+  const metrics = updated.data.find((token) => token.ca === 'worker-added-ca')?.metrics;
+  assert.equal(metrics?.fresh, 6.33);
+  assert.equal(metrics?.lf, Number(details.totalUnits));
+  assert.deepEqual(metrics?.lfDetails, details);
+
+  const normal = await fetch(`${base}/api/signals`, { headers: { authorization: await auth.bearer(auth.adminEmail) } });
+  assert.equal(normal.status, 200);
+  const signals = await normal.json() as { ca: string; nansen: { lf: number; lfDetails: unknown; pass: { lf: boolean } } }[];
+  const nansen = signals.find(({ ca }) => ca === 'worker-added-ca')?.nansen;
+  assert.equal(nansen?.lf, Number(details.totalUnits));
+  assert.equal(nansen?.pass.lf, false);
+  assert.deepEqual(nansen?.lfDetails, details);
 });

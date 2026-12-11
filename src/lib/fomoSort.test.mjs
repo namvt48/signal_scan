@@ -8,7 +8,7 @@ const helperSource = await readFile(new URL('./activitySort.ts', import.meta.url
 const helperJavaScript = ts.transpileModule(helperSource, {
   compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 },
 }).outputText;
-const { compareTrackedActivity } = await import(`data:text/javascript;base64,${Buffer.from(helperJavaScript).toString('base64')}`);
+const { compareSignalsByDefaultView, compareTrackedActivity } = await import(`data:text/javascript;base64,${Buffer.from(helperJavaScript).toString('base64')}`);
 
 const SAPLING = {
   symbol: 'SAPLING',
@@ -48,4 +48,25 @@ test('mixed wallet and FOMO rows use the newest tracked event, not source priori
   const fomo = { symbol: 'FOMO', trackedActivityAt: 0, fomoUsers: [{ lastTs: 40 }] };
   const native = { symbol: 'NATIVE', trackedActivityAt: 20, fomoUsers: [] };
   assert.deepEqual([native, mixed, fomo].sort(compareTrackedActivity).map((row) => row.symbol), ['FOMO', 'MIXED', 'NATIVE']);
+});
+
+test('default dashboard view keeps an older re-passing head row below newer rows and sinks P tier', () => {
+  const johnnyHead = { symbol: 'JOHNNY', tier: null, trackedActivityAt: 100, fomoUsers: [] };
+  const neurabook = { symbol: 'NEURABOOK', tier: null, trackedActivityAt: 500, fomoUsers: [] };
+  const fomoRecent = { symbol: 'FOMO', tier: null, trackedActivityAt: 50, fomoUsers: [{ lastTs: 400 }] };
+  const passNewest = { symbol: 'PASS', tier: 'P', trackedActivityAt: 999, fomoUsers: [] };
+  const merged = [johnnyHead, neurabook, fomoRecent, passNewest].sort((a, b) =>
+    compareSignalsByDefaultView(a, b, 'dashboard', true),
+  );
+  assert.deepEqual(merged.map((row) => row.symbol), ['NEURABOOK', 'FOMO', 'JOHNNY', 'PASS']);
+});
+
+test('default rated view orders by tier rank first, then newest activity', () => {
+  const aNew = { symbol: 'A_NEW', tier: 'A', trackedActivityAt: 500, fomoUsers: [] };
+  const sOld = { symbol: 'S_OLD', tier: 'S', trackedActivityAt: 100, fomoUsers: [] };
+  const aOld = { symbol: 'A_OLD', tier: 'A', trackedActivityAt: 200, fomoUsers: [] };
+  const merged = [aOld, aNew, sOld].sort((a, b) =>
+    compareSignalsByDefaultView(a, b, 'rated', true),
+  );
+  assert.deepEqual(merged.map((row) => row.symbol), ['S_OLD', 'A_NEW', 'A_OLD']);
 });

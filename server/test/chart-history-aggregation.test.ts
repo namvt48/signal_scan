@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { aggregateHistoryPoints, MAX_CHART_POINTS, MAX_MARKET_CAP_OVERLAY_POINTS } from '../../src/lib/chartHistory.ts';
+import { freshReading } from '../../src/lib/format.ts';
 
 
 test('empty and single-point histories remain valid', () => {
@@ -98,5 +99,32 @@ test('non-finite timestamps and values are excluded before aggregation', () => {
   ]), [
     { t: 1, value: 10, sampleCount: 1 },
     { t: 2, value: 20, sampleCount: 1 },
+  ]);
+});
+
+test('FW labels retain each reading’s coverage, including a sub-display gap and exact zero', () => {
+  const points = aggregateHistoryPoints([
+    { t: 1, value: 0, supplyGapPct: 1.25 }, { t: 2, value: 2, supplyGapPct: 0.00001 }, { t: 3, value: 0 },
+    { t: 4, value: 10, supplyGapPct: -0.20286879 }, { t: 5, value: 2, supplyGapPct: -0.00001 },
+  ]);
+  assert.deepEqual(points.map(p => freshReading(p.value, p)), ['≈0%', '≈2%', '0%', '≈10%', '≈2%']);
+  assert.deepEqual(points.map(p => freshReading(p.value, p, true)), [
+    '≈0% · 98.75% supply covered', '≈2% · >99.999% supply covered', '0%',
+    '≈10% · 0.203% excess supply', '≈2% · <0.001% excess supply',
+  ]);
+});
+
+test('age bounds and signed inventory coverage are independent debug-only details of each reading', () => {
+  const points = aggregateHistoryPoints([
+    { t: 1, value: 0, ageUpperPct: 0.0025, unresolvedSupplyPct: 0.0025 },
+    { t: 2, value: 12, ageUpperPct: 12.005, unresolvedSupplyPct: 0.00505, supplyGapPct: -1 },
+    { t: 3, value: 12 },
+    { t: 4, value: 14, ageLowerPct: 12, ageUpperPct: 14.005, assumed30dSupplyPct: 2, unresolvedSupplyPct: 2.005 },
+  ]);
+  assert.deepEqual(points.map(p => freshReading(p.value, p)), ['≈0%', '≈12%', '12%', '≈14%']);
+  assert.deepEqual(points.map(p => freshReading(p.value, p, true)), [
+    '≈0% · 0%–0.0025% · 0.0025% supply with unknown age',
+    '≈12% · 12%–12.005% · 0.00505% supply with unknown age · 1% excess supply', '12%',
+    '≈14% · 12%–14.005% · 2.005% supply with unknown age · 2% of supply assigned age 30D',
   ]);
 });

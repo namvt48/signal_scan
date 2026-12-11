@@ -1,4 +1,4 @@
-import type { HistoryPoint } from './lib/chartHistory';
+import type { FreshEstimate, HistoryPoint } from './lib/chartHistory';
 
 export const CHAINS = ['sol', 'base', 'bsc', 'robinhood', 'eth'] as const;
 export type Chain = (typeof CHAINS)[number];
@@ -25,6 +25,11 @@ export interface Wallet {
   groups?: string[];
 }
 
+export interface FomoUserWallet {
+  chain: Chain;
+  address: string;
+}
+
 /** One FOMO trader on the watch list (mirrors server `fomo_users`). */
 export interface FomoUser {
   id: string;
@@ -49,9 +54,8 @@ export interface NansenSetup {
   score: number;
   /**
    * Per-factor gate result under the thresholds in force for THIS response.
-   * false = the factor has a value but misses the current threshold (only
-   * visible when the allFactors debug flag is on, and rendered struck-through).
-   * A factor with no value at all is false too — `fresh`/`t100`/`lf` stay absent.
+   * A missing or out-of-band factor is false. Solana LF remains visible
+   * whenever stored; visibility does not award a point.
    */
   pass: { fresh: boolean; t100: boolean; lf: boolean };
   /** Percent of holders that are fresh wallets. */
@@ -62,11 +66,10 @@ export interface NansenSetup {
   t100?: { pct: number; multiple?: number };
   /** Timestamped T100 multiple observations; legacy samples may lack balances or dates. */
   t100History?: HistoryPoint[];
-  /**
-   * Low float: the top-100 cohort balance AT price=0 (genesis series A), in
-   * TOKEN UNITS — not a market cap (semantics changed 2026-09-10).
-   */
+  /** Stored LF, in units of the token. */
   lf?: number;
+  /** Exact on-chain subtotal and cutoff, absent for legacy scalar measurements. */
+  lfDetails?: { totalUnits: string; cutoffExclusiveUTCSeconds: number };
 }
 
 /** Peak/trough holder balance (USD, exchange-classified rows included) inside a window. */
@@ -148,10 +151,11 @@ export interface TokenSignal {
   /** FOMO watch-list activity for this CA. */
   fomoUsers: FomoUserStat[];
   note?: string;
+  visionNote?: string;
   buyVol24h?: number;
   sellVol24h?: number;
   nansen: NansenSetup & { freshCurrent: boolean; freshHistory?: { t: number; value: number }[]; freshUpdatedAt?: number };
-  gmgnFw?: { pct: number; updatedAt: number; current: boolean; history: { t: number; value: number }[] };
+  gmgnFw?: FreshEstimate & { pct: number; updatedAt: number; current: boolean; history: HistoryPoint[] };
   holders: number;
   /** Historical displayed holder counts, from successful existing metric writes. */
   holdersHistory?: { t: number; value: number }[];
@@ -238,7 +242,13 @@ export interface TokenDetail {
   supply: number;
   holders: number;
   gmgnFreshPct?: number;
+  gmgnFreshSupplyGapPct?: number;
+  gmgnFreshAgeUpperPct?: number;
+  gmgnFreshAgeLowerPct?: number;
+  gmgnFreshAssumed30dSupplyPct?: number;
+  gmgnFreshUnresolvedSupplyPct?: number;
   gmgnFreshCurrent?: boolean;
+  gmgnFreshUpdatedAt?: number;
   top100SupplyPct?: number;
   medianHolderAmount?: number;
   medianHolderUsd?: number;

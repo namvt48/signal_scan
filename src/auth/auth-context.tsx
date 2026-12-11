@@ -46,13 +46,13 @@ export function FirebaseAuthProvider({ children }: { children: ReactNode }) {
     return current.getIdToken();
   }, []);
 
-  // Plug auth into the data layer once: supply the bearer token, and drop the
-  // session when any request comes back 401.
+  // Plug auth into the data layer once: supply the bearer token (supporting
+  // force-refresh on 401), and drop the session only if a retry still 401s.
   useEffect(() => {
     setAuthBridge(
-      async () => {
+      async (forceRefresh = false) => {
         const current = auth.currentUser;
-        return current ? current.getIdToken() : null;
+        return current ? current.getIdToken(forceRefresh) : null;
       },
       () => {
         void firebaseSignOut(auth);
@@ -72,11 +72,19 @@ export function FirebaseAuthProvider({ children }: { children: ReactNode }) {
     let alive = true;
     void (async () => {
       try {
-        const res = await fetch(`${API_BASE}/api/me`, {
+        let res = await fetch(`${API_BASE}/api/me`, {
           headers: { Authorization: `Bearer ${await user.getIdToken()}` },
         });
         if (res.status === 401) {
-          await firebaseSignOut(auth); // stale token → back to the login wall
+          const freshToken = await user.getIdToken(true).catch(() => null);
+          if (freshToken) {
+            res = await fetch(`${API_BASE}/api/me`, {
+              headers: { Authorization: `Bearer ${freshToken}` },
+            });
+          }
+        }
+        if (res.status === 401) {
+          await firebaseSignOut(auth); // still 401 after force refresh → back to the login wall
           return;
         }
         // 403 = signed in but not on the server's allowlist: a hard denial, not a

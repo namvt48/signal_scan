@@ -26,7 +26,7 @@ export interface MetricSample {
 }
 
 export type FomoApiEndpoint = 'balances' | 'swaps';
-export type FomoApiHealthStatus = 'operational' | 'degraded' | 'down' | 'unknown';
+export type FomoApiHealthStatus = 'operational' | 'degraded' | 'down' | 'budget_exhausted' | 'unknown';
 
 export interface FomoApiSample {
   instance: 'A' | 'B';
@@ -48,11 +48,75 @@ export interface FomoApiSample {
   stale: boolean;
 }
 
+export interface SolanaFwRunSample {
+  ts: number;
+  ca: string;
+  durMs: number;
+  credits: number;
+  cacheHits: number;
+  checked: number;
+}
+
+export interface SolanaFwBucket {
+  ts: number;
+  caCount: number;
+  avgDurMs: number;
+  avgCredits: number;
+  totalCredits: number;
+  avgCacheHits: number;
+  avgChecked: number;
+}
+
+export interface SolanaFwHealth {
+  mode: 'off' | 'shadow' | 'prefer';
+  intervalMs: number;
+  tracked: number;
+  due: number;
+  staleCount: number;
+  lastPublishedAt: number | null;
+  oldestOverdueMs: number;
+  checkedAt: number;
+}
+
+export interface SolanaFwStats {
+  walletAgeTotal: number;
+  walletAgeEstablished: number;
+  updatedAt: string | null;
+  recentRuns: SolanaFwRunSample[];
+  buckets30m?: SolanaFwBucket[];
+  health?: SolanaFwHealth;
+}
+
+export interface SolanaRpcEndpointStatus {
+  endpointId: string;
+  keyId?: string; // quota identity across URLs; older producers only supply endpointId
+  endpointIndex: number;
+  requests: number;
+  successes: number;
+  failures: number;
+  creditExhausted: number;
+  retiredUntil: number | null;
+  retiredReason: string | null;
+  lastSuccessfulAt?: number | null;
+  lastCreditExhaustedAt?: number | null;
+  updatedAt: string | null;
+}
+
+export interface FomoProdHealthStatus {
+  ok: boolean;
+  failoverCount: number;
+  lastFailoverAt: number | null;
+  lastFailoverReason: string | null;
+  backupConfigured: boolean;
+  checkedAt: number;
+}
+
 export interface MonitorSnapshot {
   generatedAt: string;
   services: ServiceSample[];
   credits: MetricSample[];
   fomoApi: FomoApiSample[];
+  solanaFw?: SolanaFwStats;
   notifications: { discordConfigured: boolean; lastDeliveryAt: string | null; lastError: string | null };
 }
 

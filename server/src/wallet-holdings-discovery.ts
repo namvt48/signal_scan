@@ -2,7 +2,7 @@ import { getDb, getWallet, listWallets, type WalletRow } from './db.js';
 import { listTrackedCasSinceDeploy } from './settings.js';
 import { replaceWalletBalances } from './ingest.js';
 import { saveSolWalletHoldings } from './sol-wallet-holdings.js';
-import { SolanaRpcClient, solanaRpcEndpoints, TOKEN_PROGRAM_IDS } from './providers/solana.js';
+import { getSharedSolanaRpc, SolanaRpcClient, TOKEN_PROGRAM_IDS } from './providers/solana.js';
 import type { MarketDataProvider, WalletTokenHolding } from './providers/provider.js';
 import type { Chain } from './shared/chain.js';
 import { log } from './log.js';
@@ -136,7 +136,7 @@ async function readSolHoldings(
   options: DiscoveryReadOptions,
   lease: WalletHoldingsLease,
 ): Promise<WalletTokenHolding[]> {
-  const rpc = options.rpc ?? (solRpc ??= new SolanaRpcClient(solanaRpcEndpoints()));
+  const rpc = options.rpc ?? (solRpc ??= getSharedSolanaRpc());
   const pause = options.sleep ?? sleep;
   const delay = Math.max(PACE_MS, options.delayMs ?? PACE_MS);
   if (!options.forceFull && batch.targets.length <= 2) {

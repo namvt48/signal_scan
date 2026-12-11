@@ -4,40 +4,691 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="color-scheme" content="dark">
-<title>System monitor</title>
+<title>System monitor · Signal Scan</title>
 <style>
-:root{color-scheme:dark;--bg:#101516;--panel:#171f20;--panel2:#1d2828;--line:#34403e;--text:#e5ece5;--muted:#98a79f;--mint:#9de2c0;--amber:#e8bd72;--red:#f08c7b;--blue:#98c5e5;--mono:ui-monospace,"SFMono-Regular",Consolas,monospace;--sans:Inter,ui-sans-serif,system-ui,-apple-system,"Segoe UI",sans-serif}
-*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--text);font:14px/1.5 var(--sans);background-image:linear-gradient(90deg,transparent 49px,#ffffff08 50px,transparent 51px);background-size:100% 100%;}main{width:min(1220px,calc(100% - 40px));margin:0 auto;padding:30px 0 56px}.topline{display:flex;align-items:center;justify-content:space-between;border-bottom:1px solid var(--line);padding-bottom:22px;gap:20px}.brand{display:flex;gap:14px;align-items:center}.mark{width:34px;height:34px;border:1px solid var(--mint);display:grid;place-items:center;color:var(--mint);font:700 15px var(--mono);transform:rotate(45deg)}.mark span{transform:rotate(-45deg)}.eyebrow,.kicker{font:11px var(--mono);letter-spacing:.12em;text-transform:uppercase;color:var(--muted)}h1{font-size:23px;line-height:1.2;letter-spacing:-.04em;margin:2px 0 0;font-weight:650}.controls{display:flex;align-items:center;gap:14px}.live{font:11px var(--mono);color:var(--mint);display:flex;align-items:center;gap:8px}.live:before{content:"";width:7px;height:7px;background:currentColor;border-radius:50%;box-shadow:0 0 12px currentColor}button{font:12px var(--mono);color:var(--text);background:var(--panel2);border:1px solid var(--line);padding:9px 13px;cursor:pointer}button:hover{border-color:var(--mint);color:var(--mint)}button:focus-visible{outline:2px solid var(--mint);outline-offset:3px}.statusline{min-height:34px;color:var(--muted);font:11px var(--mono);display:flex;align-items:center;justify-content:space-between;gap:12px}.statusline [role=alert]{color:var(--red)}.section-head{display:flex;justify-content:space-between;align-items:baseline;margin:28px 0 12px}h2{font-size:15px;letter-spacing:-.01em;margin:0;font-weight:600}.section-head p{margin:0;color:var(--muted);font:11px var(--mono)}.service-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:10px}.service{background:var(--panel);border:1px solid var(--line);padding:15px 16px;min-height:116px;position:relative}.service:before{content:"";position:absolute;inset:0 auto 0 0;width:2px;background:var(--tone,var(--muted))}.service-top{display:flex;justify-content:space-between;gap:8px;align-items:flex-start}.service h3{font-size:14px;margin:0;font-weight:600}.badge{font:10px var(--mono);text-transform:uppercase;letter-spacing:.06em;color:var(--tone,var(--muted));border:1px solid color-mix(in srgb,var(--tone,var(--muted)) 45%,transparent);padding:3px 6px}.service-meta{margin-top:15px;display:flex;justify-content:space-between;gap:12px;color:var(--muted);font:10px var(--mono)}.detail{margin-top:8px;color:#c2cec6;font-size:12px;overflow-wrap:anywhere}.credits-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:10px}.credit{background:var(--panel);border:1px solid var(--line);padding:16px;min-width:0}.credit-head{display:flex;justify-content:space-between;gap:10px;align-items:flex-start}.credit h3{font-size:14px;margin:0 0 3px}.credit-id{font:10px var(--mono);color:var(--muted);overflow-wrap:anywhere}.numbers{display:grid;grid-template-columns:repeat(3,1fr);gap:8px;margin:18px 0 14px}.metric{border-left:1px solid var(--line);padding-left:9px;min-width:0}.metric:first-child{border:0;padding-left:0}.metric b{display:block;font:16px var(--mono);overflow-wrap:anywhere}.metric span{font:9px var(--mono);text-transform:uppercase;color:var(--muted);letter-spacing:.08em}.credit-foot{border-top:1px solid var(--line);padding-top:10px;display:flex;justify-content:space-between;gap:10px;color:var(--muted);font:10px var(--mono)}.charts{display:grid;grid-template-columns:repeat(auto-fit,minmax(340px,1fr));gap:10px}.chart{background:var(--panel);border:1px solid var(--line);padding:16px;min-width:0}.chart-head{display:flex;justify-content:space-between;align-items:baseline;gap:10px}.chart h3{font-size:13px;margin:0}.chart-unit{font:10px var(--mono);color:var(--muted)}.plot{height:156px;width:100%;display:block;margin-top:16px;overflow:visible}.gridline{stroke:#34403e;stroke-width:1;stroke-dasharray:2 5}.axis-label{fill:#98a79f;font:9px var(--mono)}.series-line{fill:none;stroke:var(--mint);stroke-width:2}.series-area{fill:url(#chart-fill);opacity:.18}.point{fill:var(--mint);stroke:var(--panel);stroke-width:2}.empty{height:156px;display:grid;place-items:center;color:var(--muted);font:11px var(--mono);text-align:center}.empty:before{content:"";height:1px;width:100%;background:repeating-linear-gradient(90deg,var(--line) 0 4px,transparent 4px 9px);position:absolute}.empty span{background:var(--panel);padding:6px 10px;position:relative}.empty-wrap{position:relative}.sr-only{position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip:rect(0,0,0,0);white-space:nowrap;border:0}.footnote{margin-top:24px;border-top:1px solid var(--line);padding-top:12px;color:var(--muted);font:10px var(--mono)}
-@media(max-width:620px){main{width:calc(100% - 28px);padding-top:18px}.topline{align-items:flex-start}.controls{align-items:flex-end;flex-direction:column;gap:8px}.service-grid{grid-template-columns:1fr 1fr}.service{padding:13px 12px}.charts{grid-template-columns:1fr}.section-head{align-items:flex-start;gap:8px;flex-direction:column}.statusline{align-items:flex-start;flex-direction:column;padding:8px 0}}@media(max-width:390px){.service-grid{grid-template-columns:1fr}.brand{gap:9px}h1{font-size:19px}}
-@media(prefers-reduced-motion:reduce){*{scroll-behavior:auto!important;transition:none!important}}
-.fomo-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:10px}.fomo-card{background:var(--panel);border:1px solid var(--line);padding:15px;position:relative;min-width:0}.fomo-card:before{content:"";position:absolute;inset:0 auto 0 0;width:2px;background:var(--tone,var(--muted))}.fomo-card-head{display:flex;justify-content:space-between;gap:10px;align-items:flex-start}.fomo-card h3{font-size:14px;margin:0}.fomo-meta{margin-top:12px;color:var(--muted);font:10px var(--mono);display:flex;justify-content:space-between;gap:10px}.fomo-stats{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px;margin-top:14px}.fomo-stat{border-left:1px solid var(--line);padding-left:8px;min-width:0}.fomo-stat b{display:block;font:14px var(--mono);overflow-wrap:anywhere}.fomo-stat span{font:9px var(--mono);text-transform:uppercase;color:var(--muted);letter-spacing:.05em}.fomo-card.stale{opacity:.65}
+:root{
+  color-scheme:dark;
+  --bg:#0e1314;--panel:#151d1e;--panel2:#1b2526;--line:#2b3836;--line2:#384845;
+  --text:#e6ede7;--muted:#8fa098;--mint:#8de0b8;--amber:#eab96a;--red:#f08272;--blue:#8ec0e6;
+  --mono:ui-monospace,"SFMono-Regular",Consolas,monospace;
+  --sans:Inter,ui-sans-serif,system-ui,-apple-system,"Segoe UI",sans-serif;
+  --radius:6px;
+}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--text);font:13.5px/1.5 var(--sans);background-image:radial-gradient(circle at 15% 0%,#162421 0%,transparent 45%)}
+main{width:min(1260px,calc(100% - 36px));margin:0 auto;padding:24px 0 56px}
+
+.topline{display:flex;align-items:center;justify-content:space-between;border-bottom:1px solid var(--line);padding-bottom:16px;gap:16px;flex-wrap:wrap}
+.brand{display:flex;gap:12px;align-items:center}
+.mark{width:32px;height:32px;border:1px solid var(--mint);border-radius:4px;display:grid;place-items:center;color:var(--mint);font:700 15px var(--mono);background:#12221e}
+.eyebrow{font:10.5px var(--mono);letter-spacing:.12em;text-transform:uppercase;color:var(--muted)}
+h1{font-size:21px;line-height:1.2;letter-spacing:-.03em;margin:2px 0 0;font-weight:650}
+.controls{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+.live{font:11px var(--mono);color:var(--mint);display:flex;align-items:center;gap:7px;padding:6px 10px;background:var(--panel);border:1px solid var(--line);border-radius:var(--radius)}
+.live:before{content:"";width:7px;height:7px;background:currentColor;border-radius:50%;box-shadow:0 0 10px currentColor}
+.live.err{color:var(--red)}
+button{font:11.5px var(--mono);color:var(--text);background:var(--panel2);border:1px solid var(--line);border-radius:var(--radius);padding:7px 12px;cursor:pointer;transition:border-color .15s,color .15s}
+button:hover{border-color:var(--mint);color:var(--mint)}
+button.active{border-color:var(--mint);color:var(--mint);background:#162924}
+button:focus-visible{outline:2px solid var(--mint);outline-offset:2px}
+
+.statusline{min-height:30px;color:var(--muted);font:11px var(--mono);display:flex;align-items:center;justify-content:space-between;gap:12px;padding:8px 0;flex-wrap:wrap}
+.statusline [role=alert]{color:var(--red)}
+
+/* Executive summary bar */
+.kpi-strip{display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:10px;margin:10px 0 24px}
+.kpi{background:var(--panel);border:1px solid var(--line);border-radius:var(--radius);padding:13px 15px;position:relative;overflow:hidden}
+.kpi:before{content:"";position:absolute;inset:0 auto 0 0;width:3px;background:var(--tone,var(--mint))}
+.kpi-label{font:10px var(--mono);text-transform:uppercase;letter-spacing:.08em;color:var(--muted)}
+.kpi-val{font:600 18px/1.25 var(--mono);margin:5px 0 3px;color:var(--text)}
+.kpi-sub{font:11px var(--mono);color:var(--muted)}
+
+.section-head{display:flex;justify-content:space-between;align-items:center;margin:28px 0 12px;gap:12px;flex-wrap:wrap}
+.section-head h2{font-size:15px;letter-spacing:-.01em;margin:0;font-weight:600}
+.section-meta{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.section-meta p{margin:0;color:var(--muted);font:11px var(--mono)}
+
+.group-label{font:10.5px var(--mono);text-transform:uppercase;letter-spacing:.1em;color:var(--muted);margin:16px 0 8px;display:flex;align-items:center;gap:8px}
+.group-label:after{content:"";flex:1;height:1px;background:var(--line)}
+.group-label.warn{color:var(--amber)}
+
+.service-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(240px,1fr));gap:9px}
+.service{background:var(--panel);border:1px solid var(--line);border-radius:var(--radius);padding:12px 14px;position:relative;display:flex;flex-direction:column;justify-content:space-between;gap:8px}
+.service:before{content:"";position:absolute;inset:0 auto 0 0;width:3px;background:var(--tone,var(--muted));border-radius:var(--radius) 0 0 var(--radius)}
+.service-top{display:flex;justify-content:space-between;gap:8px;align-items:flex-start}
+.service h3{font-size:13px;margin:0;font-weight:600;line-height:1.3}
+.badge{font:10px var(--mono);text-transform:uppercase;letter-spacing:.05em;color:var(--tone,var(--muted));border:1px solid color-mix(in srgb,var(--tone,var(--muted)) 45%,transparent);border-radius:4px;padding:2px 6px;white-space:nowrap}
+.detail{color:#b7c5bd;font-size:11.5px;line-height:1.4;overflow-wrap:anywhere}
+.service-meta{display:flex;justify-content:space-between;gap:10px;color:var(--muted);font:10px var(--mono)}
+
+/* Providers & RPC tables */
+.credits-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(270px,1fr));gap:10px;margin-bottom:12px}
+.credit{background:var(--panel);border:1px solid var(--line);border-radius:var(--radius);padding:14px 16px;min-width:0}
+.credit-head{display:flex;justify-content:space-between;gap:10px;align-items:flex-start}
+.credit h3{font-size:13.5px;margin:0 0 2px;font-weight:600}
+.credit-id{font:10.5px var(--mono);color:var(--muted);overflow-wrap:anywhere}
+.numbers{display:grid;grid-template-columns:repeat(3,1fr);gap:8px;margin:14px 0 12px}
+.metric{border-left:1px solid var(--line);padding-left:9px;min-width:0}
+.metric:first-child{border:0;padding-left:0}
+.metric b{display:block;font:600 15px var(--mono);overflow-wrap:anywhere}
+.metric span{font:9.5px var(--mono);text-transform:uppercase;color:var(--muted);letter-spacing:.07em}
+.credit-foot{border-top:1px solid var(--line);padding-top:8px;display:flex;justify-content:space-between;gap:10px;color:var(--muted);font:10px var(--mono)}
+
+.rpc-panels{display:grid;grid-template-columns:repeat(auto-fit,minmax(420px,1fr));gap:10px}
+.panel-box{background:var(--panel);border:1px solid var(--line);border-radius:var(--radius);padding:14px 16px;min-width:0;overflow-x:auto}
+.panel-head{display:flex;justify-content:space-between;align-items:baseline;margin-bottom:10px;gap:10px}
+.panel-head h3{font-size:13.5px;margin:0;font-weight:600}
+.panel-head span{font:11px var(--mono);color:var(--mint)}
+table.rpc-table{width:100%;border-collapse:collapse;font:11.5px/1.45 var(--mono)}
+table.rpc-table th{text-align:left;color:var(--muted);font-size:10px;text-transform:uppercase;letter-spacing:.06em;padding:6px 8px;border-bottom:1px solid var(--line)}
+table.rpc-table td{padding:7px 8px;border-bottom:1px solid color-mix(in srgb,var(--line) 55%,transparent);color:var(--text)}
+table.rpc-table tr:last-child td{border-bottom:0}
+table.rpc-table td.num,table.rpc-table th.num{text-align:right}
+.dot{display:inline-block;width:7px;height:7px;border-radius:50%;background:var(--tone,var(--muted));margin-right:6px;vertical-align:middle}
+
+/* FOMO API */
+.fomo-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(320px,1fr));gap:10px}
+.fomo-card{background:var(--panel);border:1px solid var(--line);border-radius:var(--radius);padding:14px 16px;position:relative;min-width:0}
+.fomo-card:before{content:"";position:absolute;inset:0 auto 0 0;width:3px;background:var(--tone,var(--muted));border-radius:var(--radius) 0 0 var(--radius)}
+.fomo-card-head{display:flex;justify-content:space-between;gap:10px;align-items:flex-start}
+.fomo-card h3{font-size:13.5px;margin:0}
+.fomo-meta{margin-top:8px;color:var(--muted);font:10.5px var(--mono);display:flex;justify-content:space-between;gap:10px;flex-wrap:wrap}
+.fomo-stats{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:8px;margin-top:12px}
+.fomo-stat{border-left:1px solid var(--line);padding-left:8px;min-width:0}
+.fomo-stat:first-child{border:0;padding-left:0}
+.fomo-stat b{display:block;font:600 13.5px var(--mono);overflow-wrap:anywhere}
+.fomo-stat span{font:9.5px var(--mono);text-transform:uppercase;color:var(--muted);letter-spacing:.05em}
+.fomo-card.stale{opacity:.65}
+
+/* Charts */
+.filter-pills{display:flex;gap:6px;flex-wrap:wrap}
+.pill-btn{font:11px var(--mono);padding:4px 10px;border-radius:999px;background:var(--panel);border:1px solid var(--line);color:var(--muted)}
+.pill-btn.active{background:#162924;border-color:var(--mint);color:var(--mint)}
+.charts{display:grid;grid-template-columns:repeat(auto-fit,minmax(340px,1fr));gap:10px}
+.chart{background:var(--panel);border:1px solid var(--line);border-radius:var(--radius);padding:14px 16px;min-width:0}
+.chart-head{display:flex;justify-content:space-between;align-items:flex-start;gap:10px}
+.chart h3{font-size:12.5px;margin:0;font-weight:600}
+.chart-val{font:600 12px var(--mono);color:var(--mint);white-space:nowrap}
+.chart-unit{font:10px var(--mono);color:var(--muted);display:block;margin-top:2px}
+.plot{height:142px;width:100%;display:block;margin-top:12px;overflow:visible}
+.gridline{stroke:#2b3836;stroke-width:1;stroke-dasharray:2 4}
+.axis-label{fill:#8fa098;font:9px var(--mono)}
+.series-line{fill:none;stroke:var(--mint);stroke-width:2}
+.series-area{fill:url(#chart-fill);opacity:.18}
+.point{fill:var(--mint);stroke:var(--panel);stroke-width:1.5}
+.fw-chart-card{background:var(--panel);border:1px solid var(--line);border-radius:var(--radius);padding:14px 16px}
+.fw-summary-row{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px;margin-bottom:10px}
+.fw-stat-card{background:var(--panel);border:1px solid var(--line);border-radius:var(--radius);padding:11px 14px;position:relative;overflow:hidden}
+.fw-stat-card:before{content:"";position:absolute;inset:0 auto 0 0;width:3px;background:var(--tone,var(--mint))}
+.fw-stat-label{font:10px var(--mono);text-transform:uppercase;letter-spacing:.06em;color:var(--muted)}
+.fw-stat-val{font:600 17px/1.25 var(--mono);margin:4px 0 2px;color:var(--text)}
+.fw-stat-sub{font:10.5px var(--mono);color:var(--muted)}
+.fw-legend{display:flex;gap:16px;flex-wrap:wrap;margin-top:6px;font:10.5px var(--mono)}
+.fw-legend-item{display:inline-flex;align-items:center;gap:6px;color:var(--muted)}
+.fw-legend-item b{color:var(--text)}
+.fw-swatch{width:10px;height:3px;border-radius:2px;display:inline-block}
+.fw-plot-wrap{position:relative;margin-top:12px}
+.fw-plot{height:180px;width:100%;display:block;overflow:visible;cursor:crosshair}
+.fw-tooltip{position:fixed;z-index:50;pointer-events:none;background:#0e1514f2;border:1px solid #354743;border-radius:8px;padding:8px 10px;font:11px/1.45 var(--mono);color:var(--text);box-shadow:0 8px 24px rgba(0,0,0,.45);display:none;min-width:210px}
+.fw-tooltip-title{font-weight:600;color:var(--mint);margin-bottom:4px;border-bottom:1px solid var(--line);padding-bottom:3px}
+.fw-tooltip-row{display:flex;justify-content:space-between;gap:12px}
+
+.empty{height:110px;display:grid;place-items:center;color:var(--muted);font:11px var(--mono);text-align:center;background:var(--panel);border:1px dashed var(--line);border-radius:var(--radius)}
+.footnote{margin-top:28px;border-top:1px solid var(--line);padding-top:12px;color:var(--muted);font:10.5px var(--mono);display:flex;justify-content:space-between;flex-wrap:wrap;gap:8px}
+
+@media(max-width:680px){
+  main{width:calc(100% - 24px);padding-top:16px}
+  .rpc-panels,.charts,.fw-summary-row{grid-template-columns:1fr}
+  .fomo-stats{grid-template-columns:repeat(2,1fr)}
+}
 </style>
 </head>
 <body><main>
-<header class="topline"><div class="brand"><div class="mark" aria-hidden="true"><span>∿</span></div><div><div class="eyebrow">Operations / telemetry</div><h1>System monitor</h1></div></div><div class="controls"><span class="live" id="live-state">Connecting</span><button id="refresh" type="button">Refresh now</button></div></header>
-<div class="statusline" aria-live="polite"><span id="load-state">Waiting for first collection…</span><span id="load-error" role="alert"></span><span id="notification-state">Discord alerts: checking…</span></div>
-<section aria-labelledby="services-title"><div class="section-head"><h2 id="services-title">Service health</h2><p id="service-count">No service data</p></div><div class="service-grid" id="services"><div class="empty-wrap"><div class="empty"><span>Loading service status…</span></div></div></div></section>
-<section aria-labelledby="credits-title"><div class="section-head"><h2 id="credits-title">Provider balances &amp; usage</h2><p>Units remain provider-specific</p></div><div class="credits-grid" id="credits"><div class="empty-wrap"><div class="empty"><span>Loading account data…</span></div></div></div></section>
-<section aria-labelledby="fomo-api-title"><div class="section-head"><h2 id="fomo-api-title">FOMO REST health · rolling 5 minutes</h2><p>Instances A / B · prod bridge requests and logical outcomes</p></div><div class="fomo-grid" id="fomo-api"><div class="empty-wrap"><div class="empty"><span>Waiting for FOMO API telemetry…</span></div></div></div></section>
-<section aria-labelledby="history-title"><div class="section-head"><h2 id="history-title">24-hour activity</h2><p>Independent scales per provider and unit</p></div><div class="charts" id="charts"><div class="empty-wrap"><div class="empty"><span>Loading history…</span></div></div></div></section>
-<footer class="footnote">Automatic refresh every 60 seconds · All timestamps shown in your browser’s local time.</footer>
+<header class="topline">
+  <div class="brand">
+    <div class="mark" aria-hidden="true">∿</div>
+    <div>
+      <div class="eyebrow">Operations / Telemetry · Instance A</div>
+      <h1>System monitor</h1>
+    </div>
+  </div>
+  <div class="controls">
+    <span class="live" id="live-state">Connecting</span>
+    <button id="refresh" type="button">Refresh now</button>
+  </div>
+</header>
+
+<div class="statusline" aria-live="polite">
+  <span id="load-state">Waiting for first collection…</span>
+  <span id="load-error" role="alert"></span>
+  <span id="notification-state">Alerts: checking…</span>
+</div>
+
+<section class="kpi-strip" id="kpi-strip" aria-label="System summary"></section>
+
+<section aria-labelledby="services-title">
+  <div class="section-head">
+    <h2 id="services-title">Service Health</h2>
+    <div class="section-meta">
+      <p id="service-count">Loading…</p>
+      <button id="toggle-retired-services" type="button">Show retired (0)</button>
+    </div>
+  </div>
+  <div id="services"><div class="empty">Loading service status…</div></div>
+</section>
+
+<section aria-labelledby="credits-title">
+  <div class="section-head">
+    <h2 id="credits-title">Provider Balances &amp; RPC Usage</h2>
+    <div class="section-meta">
+      <p id="credits-count">Active Instance A &amp; shared</p>
+      <button id="toggle-stale-credits" type="button">Show retired / stale (0)</button>
+    </div>
+  </div>
+  <div id="credits"><div class="empty">Loading account &amp; RPC data…</div></div>
+</section>
+
+<section aria-labelledby="fomo-api-title">
+  <div class="section-head">
+    <h2 id="fomo-api-title">FOMO REST Health · Rolling 5 Minutes</h2>
+    <div class="section-meta"><p>Instance A · prod bridge requests &amp; logical outcomes</p></div>
+  </div>
+  <div class="fomo-grid" id="fomo-api"><div class="empty">Waiting for FOMO API telemetry…</div></div>
+</section>
+
+<section aria-labelledby="solana-fw-title">
+  <div class="section-head">
+    <h2 id="solana-fw-title">Solana FW · Per-CA Execution</h2>
+    <div class="section-meta"><p id="solana-fw-meta">Duration (ms), Credits, Cache Hit Wallets</p></div>
+  </div>
+  <div id="solana-fw-chart"><div class="empty">Waiting for Solana FW CA telemetry…</div></div>
+</section>
+
+<section aria-labelledby="history-title">
+  <div class="section-head">
+    <h2 id="history-title">24-Hour Activity</h2>
+    <div class="filter-pills" id="chart-filters">
+      <button type="button" class="pill-btn active" data-filter="active">Active (non-zero)</button>
+      <button type="button" class="pill-btn" data-filter="all">All series</button>
+      <button type="button" class="pill-btn" data-filter="solana">Solana RPC</button>
+      <button type="button" class="pill-btn" data-filter="evm">EVM RPC</button>
+      <button type="button" class="pill-btn" data-filter="api">Nansen &amp; GMGN</button>
+    </div>
+  </div>
+  <div class="charts" id="charts"><div class="empty">Loading history…</div></div>
+</section>
+
+<footer class="footnote">
+  <span>Auto-refresh every 60s · Local browser timezone</span>
+  <span>Signal Scan Operations</span>
+</footer>
 </main>
+
 <script>
-(()=>{'use strict';
-const $=s=>document.querySelector(s),esc=v=>String(v).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
-const fmt=v=>v===null||v===undefined||!Number.isFinite(Number(v))?'Unknown':Number(v).toLocaleString(),balanceFmt=v=>v===null||v===undefined?'Not reported':fmt(v);
-const time=v=>{if(!v)return'Unknown';const d=new Date(v);return Number.isNaN(d.getTime())?'Unknown':d.toLocaleString()};
-const age=v=>{if(!v)return'Age unknown';const ms=Date.now()-new Date(v).getTime();if(!Number.isFinite(ms))return'Age unknown';if(ms<0)return'In the future';const m=Math.floor(ms/60000);return m<1?'just now':m<60?`${m}m ago`:`${Math.floor(m/60)}h ${m%60}m ago`};
-const tone=s=>({healthy:'var(--mint)',operational:'var(--mint)',ok:'var(--mint)',low:'var(--amber)',degraded:'var(--amber)',stale:'var(--amber)',down:'var(--red)',exhausted:'var(--red)',unknown:'var(--muted)'})[String(s||'unknown').toLowerCase()]||'var(--muted)';
-const label=v=>String(v||'unknown').replace(/[_-]+/g,' ');
-function services(items){$('#service-count').textContent=`${items.length} service${items.length===1?'':'s'} reported`;$('#services').innerHTML=items.length?items.map(s=>`<article class="service" style="--tone:${tone(s.status)}"><div class="service-top"><h3>${esc(s.name||s.id||'Unnamed service')}</h3><span class="badge">${esc(label(s.status))}</span></div><div class="service-meta"><span>${esc(s.scope||'Scope unknown')}</span><span>${s.latencyMs==null?'Latency unknown':`${esc(fmt(s.latencyMs))} ms`}</span></div>${s.detail?`<div class="detail">${esc(s.detail)}</div>`:''}<div class="service-meta"><span>Checked ${esc(time(s.checkedAt))}</span></div></article>`).join(''):'<div class="empty-wrap"><div class="empty"><span>No services returned.</span></div></div>'}
-function credits(items){$('#credits').innerHTML=items.length?items.map(c=>`<article class="credit"><div class="credit-head"><div><h3>${esc(c.provider||'Unknown provider')}</h3><div class="credit-id">${esc(c.label||c.key||'Account')} · ${esc(c.key||'key unknown')}</div></div><span class="badge" style="--tone:${tone(c.status)}">${esc(label(c.status))}</span></div><div class="numbers"><div class="metric"><b>${esc(fmt(c.used))}</b><span>Used · ${esc(c.unit||'unit unknown')}</span></div><div class="metric"><b>${esc(balanceFmt(c.remaining))}</b><span>Remaining</span></div><div class="metric"><b>${esc(balanceFmt(c.limit))}</b><span>Limit</span></div></div><div class="credit-foot"><span>Source: ${esc(c.source||'Unknown')}</span><span>${esc(age(c.updatedAt))}</span></div><div class="credit-foot"><span>Updated ${esc(time(c.updatedAt))}</span><span>${c.threshold==null?'Threshold unknown':`Threshold ${esc(fmt(c.threshold))}`}</span></div></article>`).join(''):'<div class="empty-wrap"><div class="empty"><span>No account data returned.</span></div></div>'}
-function fomoApi(items){const pct=(n,d)=>d?`${(100*n/d).toFixed(1)}%`:'—';$('#fomo-api').innerHTML=items.length?items.map(s=>{const known=s.upstreamApiStatus!=='unknown'||s.upstreamLiveDataStatus!=='unknown';const health=s.stale?'unknown':s.upstreamApiStatus==='down'||s.upstreamLiveDataStatus==='down'?'down':s.upstreamApiStatus==='degraded'||s.upstreamLiveDataStatus==='degraded'||s.failures>0?'degraded':known?'operational':'unknown';const eligibleOps=Math.max(0,s.operations-s.deferred);const title=`Instance ${s.instance} · ${s.endpoint}`;return `<article class="fomo-card${s.stale?' stale':''}" style="--tone:${tone(health)}"><div class="fomo-card-head"><h3>${esc(title)}</h3><span class="badge" style="--tone:${tone(health)}">${esc(label(health))}</span></div><div class="fomo-meta"><span>Upstream API ${esc(label(s.upstreamApiStatus))} · live data ${esc(label(s.upstreamLiveDataStatus))}</span><span>${s.stale?'stale':esc(age(s.sampledAtMs))}</span></div><div class="fomo-stats"><div class="fomo-stat"><b>${esc(pct(s.failures,eligibleOps))}</b><span>Logical failure</span></div><div class="fomo-stat"><b>${esc(pct(s.attemptFailures,s.attempts))}</b><span>Attempt failure</span></div><div class="fomo-stat"><b>${esc(fmt(s.deferred))}</b><span>Deferred</span></div><div class="fomo-stat"><b>${esc(fmt(s.attemptedOperations))} / ${esc(fmt(s.operations))}</b><span>Attempted / ops</span></div><div class="fomo-stat"><b>${esc(fmt(s.noData))} / ${esc(fmt(s.incomplete))}</b><span>No data / partial</span></div><div class="fomo-stat"><b>${esc(fmt(s.deferred))}</b><span>Backoff deferred</span></div></div></article>`}).join(''):'<div class="empty-wrap"><div class="empty"><span>No FOMO API telemetry samples yet.</span></div></div>'}
-function chartSvg(points,labelText){const W=520,H=156,L=48,R=8,T=6,B=24,w=W-L-R,h=H-T-B;const vals=points.map(p=>p.value),min=Math.min(0,...vals),max=Math.max(...vals),range=max-min||1;const xy=points.map((p,i)=>[L+(points.length<2?w/2:i*w/(points.length-1)),T+h-(p.value-min)/range*h]);const path=xy.map((p,i)=>`${i?'L':'M'}${p[0].toFixed(1)},${p[1].toFixed(1)}`).join(' ');const area=`${path} L${xy[xy.length-1][0]},${T+h} L${xy[0][0]},${T+h} Z`;const first=new Date(points[0].ts),last=new Date(points[points.length-1].ts);const ticks=[max,(max+min)/2,min];return `<svg class="plot" viewBox="0 0 ${W} ${H}" role="img" aria-label="${esc(labelText)} line chart, ${points.length} observations"><defs><linearGradient id="chart-fill" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#9de2c0"/><stop offset="1" stop-color="#9de2c0" stop-opacity="0"/></linearGradient></defs>${ticks.map((v,i)=>{const y=T+i*h/2;return `<line class="gridline" x1="${L}" x2="${W-R}" y1="${y}" y2="${y}"/><text class="axis-label" x="${L-7}" y="${y+3}" text-anchor="end">${esc(fmt(v))}</text>`}).join('')}<path class="series-area" d="${area}"/><path class="series-line" d="${path}"/>${xy.map((p,i)=>`<circle class="point" cx="${p[0]}" cy="${p[1]}" r="2.5"><title>${esc(time(points[i].ts))}: ${esc(fmt(points[i].value))}</title></circle>`).join('')}<text class="axis-label" x="${L}" y="${H-4}">${esc(first.toLocaleTimeString([], {hour:'2-digit',minute:'2-digit'}))}</text><text class="axis-label" x="${W-R}" y="${H-4}" text-anchor="end">${esc(last.toLocaleTimeString([], {hour:'2-digit',minute:'2-digit'}))}</text></svg>`}
-function charts(series){$('#charts').innerHTML=series.length?series.map(s=>{const valid=(Array.isArray(s.points)?s.points:[]).filter(p=>Number.isFinite(Number(p.ts))&&Number.isFinite(Number(p.value))).sort((a,b)=>a.ts-b.ts);const title=`${s.provider||'Unknown provider'} · ${s.label||s.key||'Series'}`;return `<article class="chart"><div class="chart-head"><h3>${esc(title)}</h3><span class="chart-unit">${esc(s.unit||'unit unknown')} · independent scale</span></div>${valid.length?chartSvg(valid,`${title}, ${s.unit||'unit unknown'}`):'<div class="empty-wrap"><div class="empty"><span>No history points in the last 24 hours.</span></div></div>'}</article>`}).join(''):'<div class="empty-wrap"><div class="empty"><span>No provider history returned.</span></div></div>'}
-function notificationStatus(n){const configured=n?.discordConfigured===true,last=n?.lastDeliveryAt,error=n?.lastError;$('#notification-state').textContent=`Discord alerts ${configured?'configured':'not configured'}${error?' · last send failed':last?` · last delivery ${age(last)}`:configured?' · no delivery yet':''}`}
-let busy=false;async function refresh(){if(busy)return;busy=true;$('#refresh').disabled=true;$('#live-state').textContent='Updating';$('#load-error').textContent='';try{const historyPromise=fetch('/api/history?hours=24',{headers:{Accept:'application/json'}}).then(async r=>{if(!r.ok)throw new Error(`History request failed (${r.status})`);return{data:await r.json(),error:null}}).catch(error=>({data:null,error}));const sr=await fetch('/api/snapshot',{headers:{Accept:'application/json'}});if(!sr.ok)throw new Error(`Snapshot request failed (${sr.status})`);const snapshot=await sr.json();services(Array.isArray(snapshot.services)?snapshot.services:[]);credits(Array.isArray(snapshot.credits)?snapshot.credits:[]);fomoApi(Array.isArray(snapshot.fomoApi)?snapshot.fomoApi:[]);notificationStatus(snapshot.notifications);$('#load-state').textContent=`Snapshot collected ${time(snapshot.generatedAt)} · ${age(snapshot.generatedAt)} · refreshed ${new Date().toLocaleTimeString()}`;$('#live-state').textContent='Live';const history=await historyPromise;if(history.error)throw history.error;charts(Array.isArray(history.data.series)?history.data.series:[])}catch(e){$('#load-error').textContent=e instanceof Error?e.message:'Could not load monitor data';$('#load-state').textContent='Refresh failed; showing last successful data where available.';$('#live-state').textContent='Unavailable'}finally{busy=false;$('#refresh').disabled=false}}
-$('#refresh').addEventListener('click',refresh);refresh();setInterval(refresh,60000);
+(() => {
+  'use strict';
+  const $ = s => document.querySelector(s);
+  const esc = v => String(v).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+  const fmt = v => v === null || v === undefined || !Number.isFinite(Number(v)) ? '—' : Number(v).toLocaleString();
+  const time = v => { if (!v) return 'Unknown'; const d = new Date(v); return Number.isNaN(d.getTime()) ? 'Unknown' : d.toLocaleTimeString([], {hour:'2-digit',minute:'2-digit',second:'2-digit'}); };
+  const fullTime = v => { if (!v) return 'Unknown'; const d = new Date(v); return Number.isNaN(d.getTime()) ? 'Unknown' : d.toLocaleString(); };
+  const age = v => {
+    if (!v) return '—';
+    const ms = Date.now() - new Date(v).getTime();
+    if (!Number.isFinite(ms)) return '—';
+    if (ms < 0) return 'now';
+    const m = Math.floor(ms / 60000);
+    return m < 1 ? 'just now' : m < 60 ? `${m}m ago` : `${Math.floor(m / 60)}h ${m % 60}m ago`;
+  };
+  const tone = s => ({
+    healthy:'var(--mint)', operational:'var(--mint)', ok:'var(--mint)',
+    low:'var(--amber)', degraded:'var(--amber)', stale:'var(--amber)', budget_exhausted:'var(--amber)',
+    down:'var(--red)', exhausted:'var(--red)', unknown:'var(--muted)'
+  })[String(s || 'unknown').toLowerCase()] || 'var(--muted)';
+  const label = v => String(v || 'unknown').replace(/[_-]+/g, ' ');
+  const isRetiredService = s => /-b$/i.test(s.id || '') || /\bInstance B\b/i.test(s.name || '') || (s.id === 'nansen-fw-a' && (state.snapshot?.solanaFw?.walletAgeTotal ?? 0) > 0);
+  const isRetiredCredit = c => /\bAPI-B\b/i.test(c.label || '') || (c.provider === 'FOMO' && c.status === 'stale');
+
+  let state = { snapshot: null, history: null, showRetiredServices: false, showStaleCredits: false, chartFilter: 'active' };
+
+  const fomoStateLabels = {
+    down: 'Down', budget_exhausted: 'Local quota exhausted', degraded: 'Degraded',
+    operational: 'Operational', unknown: 'Unknown', no_requests: 'No requests', stale: 'Stale', no_data: 'No data',
+  };
+  const fomoPriority = ['down', 'budget_exhausted', 'degraded', 'operational', 'unknown', 'no_requests', 'stale', 'no_data'];
+
+  function fomoState(s) {
+    if (s.stale) return 'stale';
+    const api = s.upstreamApiStatus, live = s.upstreamLiveDataStatus;
+    if (api === 'down' || live === 'down') return 'down';
+    if (api === 'budget_exhausted' || live === 'budget_exhausted') return 'budget_exhausted';
+    if (api === 'degraded' || live === 'degraded' || s.failures > 0 || s.attemptFailures > 0) return 'degraded';
+    if (s.attempts === 0) return 'no_requests';
+    return api === 'operational' || live === 'operational' ? 'operational' : 'unknown';
+  }
+
+  function renderKpis(snap) {
+    const allSvc = (snap.services || []).filter(s => !isRetiredService(s));
+    const healthy = allSvc.filter(s => s.status === 'healthy').length;
+    const degraded = allSvc.filter(s => s.status === 'degraded').length;
+    const down = allSvc.filter(s => s.status === 'down').length;
+    const svcTone = down > 0 ? 'var(--red)' : degraded > 0 ? 'var(--amber)' : 'var(--mint)';
+
+    const credits = (snap.credits || []).filter(c => !isRetiredCredit(c));
+    const nansenBal = credits.find(c => c.provider === 'Nansen' && c.remaining != null);
+    const gmgn = credits.find(c => c.provider === 'GMGN');
+    const solTotal = credits.filter(c => c.provider === 'Solana RPC').reduce((sum, c) => sum + (Number(c.used) || 0), 0);
+
+    let fomoHealth = 'no_data', fomoOps = 0, fomoAttempts = 0, fomoFail = 0;
+    for (const sample of snap.fomoApi || []) {
+      const health = fomoState(sample);
+      if (fomoPriority.indexOf(health) < fomoPriority.indexOf(fomoHealth)) fomoHealth = health;
+      if (sample.stale) continue;
+      fomoOps += Number(sample.operations) || 0;
+      fomoAttempts += Number(sample.attempts) || 0;
+      fomoFail += Number(sample.failures) || 0;
+    }
+
+    const fw = snap.solanaFw || {};
+    const fwRuns = Array.isArray(fw.recentRuns) ? fw.recentRuns : [];
+    const lastFw = fwRuns.length ? fwRuns[fwRuns.length - 1] : null;
+    const fwSub = lastFw
+      ? `${fmt(fw.walletAgeEstablished)} est · last ${fmt(lastFw.durMs)}ms / ${fmt(lastFw.credits)} cr`
+      : `${fmt(fw.walletAgeEstablished || 0)} established`;
+
+    $('#kpi-strip').innerHTML = `
+      <div class="kpi" style="--tone:${svcTone}">
+        <div class="kpi-label">Active Services</div>
+        <div class="kpi-val">${healthy} / ${allSvc.length} Healthy</div>
+        <div class="kpi-sub">${degraded} degraded · ${down} down</div>
+      </div>
+      <div class="kpi" style="--tone:var(--mint)">
+        <div class="kpi-label">Nansen &amp; GMGN</div>
+        <div class="kpi-val">${nansenBal ? fmt(nansenBal.remaining) + ' cr' : '—'}</div>
+        <div class="kpi-sub">GMGN used: ${gmgn ? fmt(gmgn.used) + ' req' : '—'}</div>
+      </div>
+      <div class="kpi" style="--tone:var(--blue)">
+        <div class="kpi-label">Solana RPC Pool (6 keys)</div>
+        <div class="kpi-val">${fmt(solTotal)} req</div>
+        <div class="kpi-sub">Cumulative across active keys</div>
+      </div>
+      <div class="kpi" style="--tone:var(--amber)">
+        <div class="kpi-label">Wallet Age DB</div>
+        <div class="kpi-val">${fw.walletAgeTotal ? fmt(fw.walletAgeTotal) : '—'}</div>
+        <div class="kpi-sub">${fwSub}</div>
+      </div>
+      <div class="kpi" style="--tone:${tone(fomoHealth)}">
+        <div class="kpi-label">FOMO REST (5m)</div>
+        <div class="kpi-val">${fomoStateLabels[fomoHealth]}</div>
+        <div class="kpi-sub">${fomoHealth === 'stale' || fomoHealth === 'no_data' ? 'No fresh samples' : `${fomoOps} ops · ${fomoFail} failed · ${fomoAttempts} attempts`}</div>
+      </div>
+    `;
+  }
+
+  function renderServices(items) {
+    const retired = items.filter(isRetiredService);
+    const visible = state.showRetiredServices ? items : items.filter(s => !isRetiredService(s));
+    const btn = $('#toggle-retired-services');
+    btn.textContent = state.showRetiredServices ? `Hide retired (${retired.length})` : `Show retired (${retired.length})`;
+    btn.style.display = retired.length ? '' : 'none';
+
+    const healthyCount = visible.filter(s => s.status === 'healthy').length;
+    $('#service-count').textContent = `${healthyCount}/${visible.length} healthy`;
+
+    if (!visible.length) { $('#services').innerHTML = '<div class="empty">No services returned.</div>'; return; }
+
+    const issues = visible.filter(s => s.status !== 'healthy');
+    const coreScopes = new Set(['Ingress', 'Gateway', 'API', 'Web', 'Monitor', 'Telemetry']);
+    const core = visible.filter(s => s.status === 'healthy' && coreScopes.has(s.scope));
+    const dataWatch = visible.filter(s => s.status === 'healthy' && !coreScopes.has(s.scope));
+
+    const card = s => `
+      <article class="service" style="--tone:${tone(s.status)}">
+        <div class="service-top">
+          <h3>${esc(s.name || s.id)}</h3>
+          <span class="badge">${esc(label(s.status))}</span>
+        </div>
+        ${s.detail ? `<div class="detail">${esc(s.detail)}</div>` : ''}
+        <div class="service-meta">
+          <span>${esc(s.scope || '—')}</span>
+          <span>${s.latencyMs == null ? age(s.checkedAt) : `${fmt(s.latencyMs)} ms · ${age(s.checkedAt)}`}</span>
+        </div>
+      </article>`;
+
+    let html = '';
+    if (issues.length) {
+      html += `<div class="group-label warn">Needs Attention (${issues.length})</div><div class="service-grid">${issues.map(card).join('')}</div>`;
+    }
+    if (core.length) {
+      html += `<div class="group-label">Core Infrastructure (${core.length})</div><div class="service-grid">${core.map(card).join('')}</div>`;
+    }
+    if (dataWatch.length) {
+      html += `<div class="group-label">Watchers, Browsers &amp; Data (${dataWatch.length})</div><div class="service-grid">${dataWatch.map(card).join('')}</div>`;
+    }
+    $('#services').innerHTML = html;
+  }
+
+  function renderCredits(items) {
+    const retired = items.filter(isRetiredCredit);
+    const active = items.filter(c => !isRetiredCredit(c));
+    const btn = $('#toggle-stale-credits');
+    btn.textContent = state.showStaleCredits ? `Hide retired / stale (${retired.length})` : `Show retired / stale (${retired.length})`;
+    btn.style.display = retired.length ? '' : 'none';
+
+    const list = state.showStaleCredits ? items : active;
+    $('#credits-count').textContent = `${active.length} active · ${retired.length} retired/stale hidden`;
+
+    if (!list.length) { $('#credits').innerHTML = '<div class="empty">No account data returned.</div>'; return; }
+
+    const keyCards = list.filter(c => c.provider === 'Nansen' || c.provider === 'GMGN' || c.provider === 'FOMO' || c.provider === 'Helius');
+    const solRpcs = list.filter(c => c.provider === 'Solana RPC');
+    const evmRpcs = list.filter(c => String(c.provider || '').startsWith('EVM RPC'));
+
+    const cardHtml = keyCards.map(c => `
+      <article class="credit">
+        <div class="credit-head">
+          <div>
+            <h3>${esc(c.provider)}</h3>
+            <div class="credit-id">${esc(c.label || c.key)}</div>
+          </div>
+          <span class="badge" style="--tone:${tone(c.status)}">${esc(label(c.status))}</span>
+        </div>
+        <div class="numbers">
+          <div class="metric"><b>${esc(fmt(c.used))}</b><span>Used (${esc(c.unit || '—')})</span></div>
+          <div class="metric"><b>${esc(fmt(c.remaining))}</b><span>Remaining</span></div>
+          <div class="metric"><b>${esc(fmt(c.limit))}</b><span>Limit</span></div>
+        </div>
+        <div class="credit-foot">
+          <span>${esc(c.source || 'Unknown')}</span>
+          <span title="${esc(fullTime(c.updatedAt))}">${esc(age(c.updatedAt))}</span>
+        </div>
+      </article>`).join('');
+
+    const rpcTable = (title, rows) => {
+      if (!rows.length) return '';
+      const total = rows.reduce((s, r) => s + (Number(r.used) || 0), 0);
+      return `
+        <div class="panel-box">
+          <div class="panel-head">
+            <h3>${esc(title)} (${rows.length})</h3>
+            <span>Total: ${fmt(total)} req</span>
+          </div>
+          <table class="rpc-table">
+            <thead><tr><th>Endpoint</th><th>Status</th><th class="num">Used</th><th class="num">Updated</th></tr></thead>
+            <tbody>
+              ${rows.map(r => `<tr>
+                <td>${esc(r.label || r.key)}</td>
+                <td><span class="dot" style="--tone:${tone(r.status)}"></span>${esc(label(r.status))}</td>
+                <td class="num">${esc(fmt(r.used))}</td>
+                <td class="num" title="${esc(fullTime(r.updatedAt))}">${esc(age(r.updatedAt))}</td>
+              </tr>`).join('')}
+            </tbody>
+          </table>
+        </div>`;
+    };
+
+    $('#credits').innerHTML = `
+      ${cardHtml ? `<div class="credits-grid">${cardHtml}</div>` : ''}
+      <div class="rpc-panels">
+        ${rpcTable('Solana RPC Pool', solRpcs)}
+        ${rpcTable('EVM RPC Endpoints', evmRpcs)}
+      </div>`;
+  }
+
+  function renderFomoApi(items) {
+    const pct = (n, d) => d ? `${(100 * n / d).toFixed(1)}%` : '—';
+    $('#fomo-api').innerHTML = items.length ? items.map(s => {
+      const health = fomoState(s);
+      const eligibleOps = Math.max(0, s.operations - s.deferred);
+      return `<article class="fomo-card${s.stale ? ' stale' : ''}" style="--tone:${tone(health)}">
+        <div class="fomo-card-head">
+          <h3>Instance ${esc(s.instance)} · ${esc(s.endpoint)}</h3>
+          <span class="badge" style="--tone:${tone(health)}">${fomoStateLabels[health]}</span>
+        </div>
+        <div class="fomo-meta">
+          <span>${s.stale ? 'No fresh health sample' : `API: ${esc(fomoStateLabels[s.upstreamApiStatus] || 'Unknown')} · Live: ${esc(fomoStateLabels[s.upstreamLiveDataStatus] || 'Unknown')}`}</span>
+          <span>${s.stale ? 'stale' : esc(age(s.sampledAtMs))}</span>
+        </div>
+        <div class="fomo-stats">
+          <div class="fomo-stat"><b>${esc(pct(s.failures, eligibleOps))}</b><span>Logical fail</span></div>
+          <div class="fomo-stat"><b>${esc(pct(s.attemptFailures, s.attempts))}</b><span>Attempt fail</span></div>
+          <div class="fomo-stat"><b>${esc(fmt(s.attemptedOperations))} / ${esc(fmt(s.operations))}</b><span>Attempt / Ops</span></div>
+          <div class="fomo-stat"><b>${esc(fmt(s.noData))} / ${esc(fmt(s.incomplete))} / ${esc(fmt(s.deferred))}</b><span>NoData / Part / Def</span></div>
+        </div>
+      </article>`;
+    }).join('') : '<div class="empty">No FOMO API telemetry samples yet.</div>';
+  }
+
+  function chartSvg(points, labelText) {
+    const W = 520, H = 142, L = 48, R = 8, T = 6, B = 22, w = W - L - R, h = H - T - B;
+    const vals = points.map(p => p.value), min = Math.min(0, ...vals), max = Math.max(...vals), range = max - min || 1;
+    const xy = points.map((p, i) => [L + (points.length < 2 ? w / 2 : i * w / (points.length - 1)), T + h - (p.value - min) / range * h]);
+    const path = xy.map((p, i) => `${i ? 'L' : 'M'}${p[0].toFixed(1)},${p[1].toFixed(1)}`).join(' ');
+    const area = `${path} L${xy[xy.length - 1][0]},${T + h} L${xy[0][0]},${T + h} Z`;
+    const first = new Date(points[0].ts), last = new Date(points[points.length - 1].ts);
+    const ticks = [max, (max + min) / 2, min];
+    return `<svg class="plot" viewBox="0 0 ${W} ${H}" role="img" aria-label="${esc(labelText)}">
+      <defs><linearGradient id="chart-fill" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#8de0b8"/><stop offset="1" stop-color="#8de0b8" stop-opacity="0"/></linearGradient></defs>
+      ${ticks.map((v, i) => {
+        const y = T + i * h / 2;
+        return `<line class="gridline" x1="${L}" x2="${W - R}" y1="${y}" y2="${y}"/><text class="axis-label" x="${L - 7}" y="${y + 3}" text-anchor="end">${esc(fmt(Math.round(v)))}</text>`;
+      }).join('')}
+      <path class="series-area" d="${area}"/><path class="series-line" d="${path}"/>
+      ${xy.filter((_, i) => i === xy.length - 1 || i % Math.max(1, Math.floor(xy.length / 40)) === 0).map((p, idx, arr) => `<circle class="point" cx="${p[0]}" cy="${p[1]}" r="${idx === arr.length - 1 ? 3 : 2}"><title>${esc(fullTime(points[Math.min(points.length - 1, idx * Math.max(1, Math.floor(xy.length / 40)))].ts))}</title></circle>`).join('')}
+      <text class="axis-label" x="${L}" y="${H - 4}">${esc(first.toLocaleTimeString([], {hour:'2-digit',minute:'2-digit'}))}</text>
+      <text class="axis-label" x="${W - R}" y="${H - 4}" text-anchor="end">${esc(last.toLocaleTimeString([], {hour:'2-digit',minute:'2-digit'}))}</text>
+    </svg>`;
+  }
+
+  function renderCharts(series) {
+    const f = state.chartFilter;
+    const prepared = series.map(s => {
+      const valid = (Array.isArray(s.points) ? s.points : [])
+        .filter(p => Number.isFinite(Number(p.ts)) && Number.isFinite(Number(p.value)))
+        .sort((a, b) => a.ts - b.ts);
+      const maxVal = valid.length ? Math.max(...valid.map(p => p.value)) : 0;
+      const lastVal = valid.length ? valid[valid.length - 1].value : null;
+      const firstVal = valid.length ? valid[0].value : null;
+      const delta = (lastVal !== null && firstVal !== null) ? lastVal - firstVal : null;
+      return { ...s, valid, maxVal, lastVal, delta };
+    }).filter(s => {
+      if (f === 'active') return s.maxVal > 0;
+      if (f === 'solana') return s.provider === 'Solana RPC';
+      if (f === 'evm') return String(s.provider || '').startsWith('EVM RPC');
+      if (f === 'api') return s.provider === 'Nansen' || s.provider === 'GMGN' || s.provider === 'Helius';
+      return true;
+    });
+
+    $('#charts').innerHTML = prepared.length ? prepared.map(s => {
+      const title = `${s.provider || 'Unknown'} · ${s.label || s.key}`;
+      const deltaStr = s.delta !== null && s.delta >= 0 ? ` (+${fmt(s.delta)} / 24h)` : '';
+      return `<article class="chart">
+        <div class="chart-head">
+          <div><h3>${esc(title)}</h3><span class="chart-unit">${esc(s.unit || '—')}${esc(deltaStr)}</span></div>
+          <span class="chart-val">${esc(fmt(s.lastVal))}</span>
+        </div>
+        ${s.valid.length ? chartSvg(s.valid, title) : '<div class="empty">No history points in last 24h.</div>'}
+      </article>`;
+    }).join('') : '<div class="empty">No matching series for this filter.</div>';
+  }
+
+  function renderSolanaFw(fw) {
+    const buckets = Array.isArray(fw?.buckets30m) && fw.buckets30m.length
+      ? fw.buckets30m
+      : [];
+    const totalCas = buckets.reduce((s, b) => s + (b.caCount || 0), 0);
+    $('#solana-fw-meta').textContent = buckets.length
+      ? `${buckets.length} × 30m buckets (${fmt(totalCas)} CAs / 24h) · DB: ${fmt(fw.walletAgeTotal)} wallets`
+      : '30m intervals · Duration (ms), Credits, Cache Hit Wallets';
+    if (!buckets.length) {
+      $('#solana-fw-chart').innerHTML = '<div class="empty">No Solana FW 30m buckets recorded yet.</div>';
+      return;
+    }
+    const avg = key => Math.round(buckets.reduce((s, r) => s + (Number(r[key]) || 0), 0) / buckets.length);
+    const maxOf = key => Math.max(1, ...buckets.map(r => Number(r[key]) || 0));
+    const last = buckets[buckets.length - 1];
+    const seriesDefs = [
+      { key: 'avgDurMs', label: 'Avg Duration / CA', unit: 'ms', color: '#7aa2ff', max: maxOf('avgDurMs'), avg: avg('avgDurMs'), last: last.avgDurMs },
+      { key: 'avgCredits', label: 'Avg Credits / CA', unit: 'cr', color: '#f2b950', max: maxOf('avgCredits'), avg: avg('avgCredits'), last: last.avgCredits },
+      { key: 'avgCacheHits', label: 'Avg Cache Hit Wallets', unit: 'wallets', color: '#34d399', max: maxOf('avgCacheHits'), avg: avg('avgCacheHits'), last: last.avgCacheHits },
+    ];
+    const W = 980, H = 180, L = 42, R = 14, T = 10, B = 24, w = W - L - R, h = H - T - B;
+    const xAt = i => L + (buckets.length < 2 ? w / 2 : i * w / (buckets.length - 1));
+    const yAt = (v, max) => T + h - (Math.max(0, Number(v) || 0) / max) * h;
+    const lines = seriesDefs.map(s => {
+      const pts = buckets.map((r, i) => [xAt(i), yAt(r[s.key], s.max)]);
+      const d = pts.map((p, i) => `${i ? 'L' : 'M'}${p[0].toFixed(1)},${p[1].toFixed(1)}`).join(' ');
+      const circles = pts.map((p, i) => `<circle cx="${p[0].toFixed(1)}" cy="${p[1].toFixed(1)}" r="${i === pts.length - 1 ? 3.5 : 2.5}" fill="${s.color}" stroke="var(--panel)" stroke-width="1"/>`).join('');
+      return `<path d="${d}" fill="none" stroke="${s.color}" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>${circles}`;
+    }).join('');
+    const hm = ts => new Date(ts).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+    const firstTs = buckets[0].ts, lastTs = buckets[buckets.length - 1].ts;
+    $('#solana-fw-chart').innerHTML = `
+      <div class="fw-summary-row">
+        ${seriesDefs.map(s => `
+          <div class="fw-stat-card" style="--tone:${s.color}">
+            <div class="fw-stat-label">${esc(s.label)}</div>
+            <div class="fw-stat-val">${esc(fmt(s.last))} ${esc(s.unit)}</div>
+            <div class="fw-stat-sub">24h avg ${esc(fmt(s.avg))} · max ${esc(fmt(s.max))}</div>
+          </div>
+        `).join('')}
+      </div>
+      <div class="fw-chart-card">
+        <div class="chart-head">
+          <div>
+            <h3>Solana FW Per-CA Telemetry · 30m Captures (Normalized 0–100% of Series Max)</h3>
+            <div class="fw-legend">
+              ${seriesDefs.map(s => `<span class="fw-legend-item"><span class="fw-swatch" style="background:${s.color}"></span>${esc(s.label)}</span>`).join('')}
+            </div>
+          </div>
+          <span class="chart-val">${esc(hm(lastTs))} · ${fmt(last.caCount)} CAs</span>
+        </div>
+        <div class="fw-plot-wrap">
+          <svg class="fw-plot" id="fw-svg" viewBox="0 0 ${W} ${H}" role="img" aria-label="Solana FW 30m duration, credits, and cache hit wallets">
+            ${[100, 50, 0].map((pct, i) => {
+              const y = T + i * h / 2;
+              return `<line class="gridline" x1="${L}" x2="${W - R}" y1="${y}" y2="${y}"/><text class="axis-label" x="${L - 6}" y="${y + 3}" text-anchor="end">${pct}%</text>`;
+            }).join('')}
+            ${lines}
+            <line id="fw-crosshair" x1="0" x2="0" y1="${T}" y2="${T + h}" stroke="#8fa098" stroke-width="1" stroke-dasharray="3 3" style="display:none"/>
+            <g id="fw-hover-dots" style="display:none"></g>
+            <text class="axis-label" x="${L}" y="${H - 4}">${esc(hm(firstTs))}</text>
+            <text class="axis-label" x="${W - R}" y="${H - 4}" text-anchor="end">${esc(hm(lastTs))}</text>
+          </svg>
+          <div class="fw-tooltip" id="fw-tooltip"></div>
+        </div>
+      </div>`;
+
+    const svg = $('#fw-svg');
+    const tip = $('#fw-tooltip');
+    const crosshair = $('#fw-crosshair');
+    const hoverDots = $('#fw-hover-dots');
+    svg.addEventListener('mousemove', ev => {
+      const rect = svg.getBoundingClientRect();
+      if (!rect.width) return;
+      const svgX = ((ev.clientX - rect.left) / rect.width) * W;
+      let idx = 0;
+      let bestDist = Infinity;
+      for (let i = 0; i < buckets.length; i++) {
+        const d = Math.abs(xAt(i) - svgX);
+        if (d < bestDist) { bestDist = d; idx = i; }
+      }
+      const b = buckets[idx];
+      const cx = xAt(idx);
+      crosshair.setAttribute('x1', cx.toFixed(1));
+      crosshair.setAttribute('x2', cx.toFixed(1));
+      crosshair.style.display = '';
+      hoverDots.innerHTML = seriesDefs.map(s => {
+        const cy = yAt(b[s.key], s.max);
+        return `<circle cx="${cx.toFixed(1)}" cy="${cy.toFixed(1)}" r="5" fill="${s.color}" stroke="#0b1110" stroke-width="2"/>`;
+      }).join('');
+      hoverDots.style.display = '';
+      const hitRate = b.avgChecked > 0 ? ` (${Math.round(100 * b.avgCacheHits / b.avgChecked)}%)` : '';
+      tip.innerHTML = `
+        <div class="fw-tooltip-title">${esc(hm(b.ts))} – ${esc(hm(b.ts + 1_800_000))}</div>
+        <div class="fw-tooltip-row"><span>CAs scanned</span><b>${fmt(b.caCount)}</b></div>
+        <div class="fw-tooltip-row"><span style="color:#7aa2ff">Avg duration</span><b>${fmt(b.avgDurMs)} ms</b></div>
+        <div class="fw-tooltip-row"><span style="color:#f2b950">Avg credits / CA</span><b>${fmt(b.avgCredits)} cr (Σ ${fmt(b.totalCredits)})</b></div>
+        <div class="fw-tooltip-row"><span style="color:#34d399">Avg cache hits</span><b>${fmt(b.avgCacheHits)} / ${fmt(b.avgChecked)}${esc(hitRate)}</b></div>
+      `;
+      tip.style.display = 'block';
+      const pad = 14;
+      const left = Math.min(window.innerWidth - tip.offsetWidth - 12, ev.clientX + pad);
+      const top = Math.max(12, ev.clientY - tip.offsetHeight - 10);
+      tip.style.left = `${left}px`;
+      tip.style.top = `${top}px`;
+    });
+    svg.addEventListener('mouseleave', () => {
+      crosshair.style.display = 'none';
+      hoverDots.style.display = 'none';
+      tip.style.display = 'none';
+    });
+  }
+
+  function renderAll() {
+    if (state.snapshot) {
+      renderKpis(state.snapshot);
+      renderServices(Array.isArray(state.snapshot.services) ? state.snapshot.services : []);
+      renderCredits(Array.isArray(state.snapshot.credits) ? state.snapshot.credits : []);
+      renderFomoApi(Array.isArray(state.snapshot.fomoApi) ? state.snapshot.fomoApi : []);
+      renderSolanaFw(state.snapshot.solanaFw);
+    }
+    if (state.history) {
+      renderCharts(Array.isArray(state.history.series) ? state.history.series : []);
+    }
+  }
+
+  function notificationStatus(n) {
+    const configured = n?.discordConfigured === true, last = n?.lastDeliveryAt, error = n?.lastError;
+    $('#notification-state').textContent = `Discord alerts ${configured ? 'configured' : 'off'}${error ? ' · last send failed' : last ? ` · last ${age(last)}` : ''}`;
+  }
+
+  let busy = false;
+  async function refresh() {
+    if (busy) return;
+    busy = true;
+    $('#refresh').disabled = true;
+    $('#live-state').textContent = 'Updating';
+    $('#live-state').classList.remove('err');
+    $('#load-error').textContent = '';
+    try {
+      const historyPromise = fetch('/api/history?hours=24', {headers:{Accept:'application/json'}})
+        .then(async r => { if (!r.ok) throw new Error(`History failed (${r.status})`); return {data:await r.json(), error:null}; })
+        .catch(error => ({data:null, error}));
+      const sr = await fetch('/api/snapshot', {headers:{Accept:'application/json'}});
+      if (!sr.ok) throw new Error(`Snapshot failed (${sr.status})`);
+      state.snapshot = await sr.json();
+      notificationStatus(state.snapshot.notifications);
+      $('#load-state').textContent = `Collected ${time(state.snapshot.generatedAt)} (${age(state.snapshot.generatedAt)})`;
+      $('#live-state').textContent = 'Live';
+      renderAll();
+
+      const history = await historyPromise;
+      if (history.error) throw history.error;
+      state.history = history.data;
+      renderAll();
+    } catch (e) {
+      $('#load-error').textContent = e instanceof Error ? e.message : 'Load failed';
+      $('#live-state').textContent = 'Unavailable';
+      $('#live-state').classList.add('err');
+    } finally {
+      busy = false;
+      $('#refresh').disabled = false;
+    }
+  }
+
+  $('#toggle-retired-services').addEventListener('click', () => { state.showRetiredServices = !state.showRetiredServices; renderAll(); });
+  $('#toggle-stale-credits').addEventListener('click', () => { state.showStaleCredits = !state.showStaleCredits; renderAll(); });
+  $('#chart-filters').addEventListener('click', e => {
+    const btn = e.target.closest('[data-filter]');
+    if (!btn) return;
+    state.chartFilter = btn.dataset.filter;
+    document.querySelectorAll('#chart-filters .pill-btn').forEach(b => b.classList.toggle('active', b === btn));
+    renderAll();
+  });
+  $('#refresh').addEventListener('click', refresh);
+  refresh();
+  setInterval(refresh, 60000);
 })();
 </script>
 </body></html>

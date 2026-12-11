@@ -91,10 +91,9 @@ export function upsertTokenInfo(info: TokenInfo, opts: UpsertTokenOptions = {}):
        ON CONFLICT(ca, chain) DO UPDATE SET
          price = COALESCE(excluded.price, token_state.price),
          price_updated_at = COALESCE(excluded.price_updated_at, token_state.price_updated_at),
-         volume24h = excluded.volume24h,
-         buy_vol24h = excluded.buy_vol24h,
-         sell_vol24h = excluded.sell_vol24h,
-         -- vol_1h: optional in TokenInfo (a failed 1h door omits it) — COALESCE keeps the last value
+         volume24h = COALESCE(excluded.volume24h, token_state.volume24h),
+         buy_vol24h = COALESCE(excluded.buy_vol24h, token_state.buy_vol24h),
+         sell_vol24h = COALESCE(excluded.sell_vol24h, token_state.sell_vol24h),
          vol_1h = COALESCE(excluded.vol_1h, token_state.vol_1h),
          market_cap = excluded.market_cap,
          liquidity = excluded.liquidity,
@@ -113,8 +112,9 @@ export function upsertTokenInfo(info: TokenInfo, opts: UpsertTokenOptions = {}):
          bal_trough_30d = COALESCE(excluded.bal_trough_30d, token_state.bal_trough_30d),
          -- deployed_at is write-once (deploy time never changes)
          deployed_at = COALESCE(excluded.deployed_at, token_state.deployed_at),
-         -- genesis_bal: mock synthesizes it here; Nansen omits (holders slot writes it)
-         genesis_bal = COALESCE(excluded.genesis_bal, token_state.genesis_bal),
+         -- First accepted Sol LF wins, even if a later mock/market update carries a different LF.
+         genesis_bal = CASE WHEN token_state.chain = 'sol' AND token_state.genesis_bal IS NOT NULL
+           THEN token_state.genesis_bal ELSE COALESCE(excluded.genesis_bal, token_state.genesis_bal) END,
          -- symbol: refreshed every sweep pre-launch; omitted paths keep the last value
          symbol = COALESCE(excluded.symbol, token_state.symbol),
          fetched_at = excluded.fetched_at`,
@@ -125,9 +125,9 @@ export function upsertTokenInfo(info: TokenInfo, opts: UpsertTokenOptions = {}):
       price: usablePrice(info.price) ? info.price : null,
       priceUpdatedAt: usablePrice(info.price) ? fetchedAt : null,
       holders: info.holders,
-      volume24h: info.volume24h,
-      buyVol24h: info.buyVol24h,
-      sellVol24h: info.sellVol24h,
+      volume24h: info.volume24h ?? null,
+      buyVol24h: info.buyVol24h ?? null,
+      sellVol24h: info.sellVol24h ?? null,
       volume1h: info.volume1h ?? null,
       marketCap: info.marketCap ?? null,
       liquidity: info.liquidity,
@@ -257,7 +257,10 @@ export function updateTokenMetrics(ca: string, chain: Chain, patch: MetricPatch,
   if (patch.marketCap !== undefined) recordMarketCapSnapshot(ca, chain, sampledAt);
 }
 
-/** Fill a missing icon atomically; a concurrent valid provider write always wins. */
+/**
+ * Fill a missing icon atomically, or upgrade a Cloudflare-blocked gmgn.ai URL
+ * to a direct-fetchable CDN URL; an existing direct-fetchable icon always wins.
+ */
 export function updateTokenIconIfMissing(
   ca: string,
   chain: Chain,
@@ -271,7 +274,9 @@ export function updateTokenIconIfMissing(
        ON CONFLICT(ca, chain) DO UPDATE SET
          icon_url = excluded.icon_url,
          fetched_at = excluded.fetched_at
-       WHERE token_state.icon_url IS NULL OR trim(token_state.icon_url) = ''`,
+       WHERE token_state.icon_url IS NULL
+          OR trim(token_state.icon_url) = ''
+          OR (token_state.icon_url LIKE 'https://gmgn.ai/%' AND excluded.icon_url NOT LIKE 'https://gmgn.ai/%')`,
     )
     .run(canonical, chain, iconUrl, sampledAt);
   return result.changes > 0;
@@ -328,11 +333,11 @@ export function fillTokenMetrics(ca: string, chain: Chain, patch: MetricPatch): 
  * clears the current quote when GMGN cannot provide one rather than displaying a
  * previous provider's stale value as current. Price/supply are independent writes.
  */
-export function recomputeMarketCap(ca: string, chain: Chain): void {
+export function recomputeMarketCap(ca: string, chain: Chain, sampledAt = Date.now()): void {
   const result = getDb()
     .prepare('UPDATE token_state SET market_cap = price * supply WHERE ca = ? AND chain = ? AND price IS NOT NULL AND supply IS NOT NULL')
     .run(ca, chain);
-  if (result.changes > 0) recordMarketCapSnapshot(ca, chain);
+  if (result.changes > 0) recordMarketCapSnapshot(ca, chain, sampledAt);
 }
 
 /** Mark the current quote unavailable without deleting measured history. */
@@ -369,7 +374,7 @@ export function updateTokenAnalytics(
       `UPDATE token_state SET
          t100_pct = ?,
          t100_multiple = ?,
-         genesis_bal = ?,
+         genesis_bal = CASE WHEN chain = 'sol' AND genesis_bal IS NOT NULL THEN genesis_bal ELSE ? END,
          anchor_at = ?,
          bal_peak_24h = ?, bal_trough_24h = ?,
          bal_peak_7d = ?, bal_trough_7d = ?,
@@ -411,11 +416,14 @@ export function updateTokenAnalytics(
       const next = [...history, point];
       db.prepare('UPDATE token_state SET t100_history_json = ? WHERE ca = ? AND chain = ?')
         .run(JSON.stringify(next), ca, chain);
-      const status = evidence && recordT100Evidence(db, ca, chain, evidence);
-      if (status === undefined || status === 'eligible') {
-        appendAlertMetricObservation(db, ca, chain, 't100', analytics.t100Multiple, observationAt);
+      const prior = history.at(-1);
+      const assessment = evidence && recordT100Evidence(db, ca, chain, evidence, prior !== undefined);
+      if (assessment?.status !== 'baseline') {
+        appendAlertMetricObservation(db, ca, chain, 't100', analytics.t100Multiple, observationAt, undefined, undefined, {
+          t100Previous: prior?.value, t100HistoryWarning: assessment?.warning,
+        });
       }
-      return status;
+      return assessment?.status;
     }
   })();
 }
@@ -462,15 +470,15 @@ export function replaceWalletBalances(walletId: string, chain: Chain, rows: Wall
   const run = db.transaction((wid: string, current: WalletTokenHolding[]) => {
     // Chain-scoped on BOTH sides: a sol sweep must never delete (or overwrite)
     // the same wallet's base/bsc rows — chain is part of the PK since T3.
-    const del = db.prepare('DELETE FROM wallet_token_state WHERE wallet_id = ? AND ca = ? AND chain = ?');
+    const del = db.prepare('DELETE FROM wallet_token_state WHERE wallet_id = ? AND ca = ? AND chain = ? RETURNING token_amount');
     const ins = db.prepare(
       'INSERT INTO wallet_token_state (wallet_id, ca, balance_usd, token_amount, chain) VALUES (?, ?, ?, ?, ?)',
     );
     const priceCache = new Map<string, number | null>();
     for (const r of current) {
-      del.run(wid, r.ca, chain);
+      const previous = del.get(wid, r.ca, chain) as { token_amount: number } | undefined;
       if (r.amount <= 0) {
-        recordZeroHolding('wallet', wid, r.ca, chain);
+        recordZeroHolding('wallet', wid, r.ca, chain, undefined, (previous?.token_amount ?? 0) > 0);
         continue;
       }
       clearZeroHolding('wallet', wid, r.ca, chain);
@@ -502,12 +510,13 @@ export function insertTrades(
   // The WHERE keeps a no-op conflict at 0 changes, so `inserted` still means
   // "newly inserted" for callers that assert idempotency.
   const ins = db.prepare(
-    `INSERT INTO wallet_trades (wallet_id, ca, ts, side, amount_usd, price, valuation_source, price_at, tx, source, chain)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `INSERT INTO wallet_trades (wallet_id, ca, ts, side, amount_usd, price, token_amount, valuation_source, price_at, tx, source, chain)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
      ON CONFLICT(wallet_id, ca, chain, tx, side)
      DO UPDATE SET source = 'watch',
        amount_usd = COALESCE(wallet_trades.amount_usd, excluded.amount_usd),
        price = COALESCE(wallet_trades.price, excluded.price),
+       token_amount = COALESCE(wallet_trades.token_amount, excluded.token_amount),
        valuation_source = COALESCE(wallet_trades.valuation_source, excluded.valuation_source),
        price_at = COALESCE(wallet_trades.price_at, excluded.price_at)
        WHERE wallet_trades.source = 'nansen' AND excluded.source = 'watch'`,
@@ -522,6 +531,7 @@ export function insertTrades(
         a.side,
         a.amountUsd,
         a.price,
+        a.tokenAmount ?? null,
         a.valuationSource ?? null,
         a.priceAt ?? null,
         a.tx,

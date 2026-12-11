@@ -32,7 +32,7 @@ export type FomoApiOutcome =
   | 'upstream_down'
   | 'unconfigured'
   | 'deferred';
-export type FomoHealthStatus = 'operational' | 'degraded' | 'down' | 'unknown';
+export type FomoHealthStatus = 'operational' | 'degraded' | 'down' | 'budget_exhausted' | 'unknown';
 
 export interface FomoApiResult<T> {
   outcome: FomoApiOutcome;
@@ -309,6 +309,7 @@ interface TelemetryBucket {
 type CachedHealth = FomoApiUsageSnapshot['upstream'] & {
   base: string;
   checkedAtMs: number;
+  budgetExhausted: boolean;
 };
 
 const telemetryBuckets: Record<FomoApiEndpoint, Array<TelemetryBucket | null>> = {
@@ -431,8 +432,8 @@ export function getFomoApiUsageSnapshot(now = Date.now()): FomoApiUsageSnapshot 
     windowMs: TELEMETRY_WINDOW_MS,
     upstream: healthIsFresh && cachedHealth !== null
       ? {
-        apiStatus: cachedHealth.apiStatus,
-        liveDataStatus: cachedHealth.liveDataStatus,
+        apiStatus: cachedHealth.budgetExhausted ? 'budget_exhausted' : cachedHealth.apiStatus,
+        liveDataStatus: cachedHealth.budgetExhausted ? 'budget_exhausted' : cachedHealth.liveDataStatus,
         checkedAtMs: cachedHealth.checkedAtMs,
       }
       : { apiStatus: 'unknown', liveDataStatus: 'unknown', checkedAtMs: null },
@@ -457,6 +458,7 @@ async function fomoUpstreamHealth(): Promise<FomoApiUsageSnapshot['upstream']> {
   }
   if (healthInFlight?.base === base) return healthInFlight.promise;
   const promise = (async (): Promise<FomoApiUsageSnapshot['upstream']> => {
+    let budgetExhausted = false;
     let state: FomoApiUsageSnapshot['upstream'] = {
       apiStatus: 'unknown',
       liveDataStatus: 'unknown',
@@ -466,10 +468,13 @@ async function fomoUpstreamHealth(): Promise<FomoApiUsageSnapshot['upstream']> {
       const response = await fetch(new URL(`${base}/health`), {
         signal: AbortSignal.timeout(STATUS_TIMEOUT_MS),
       });
-      // The bridge answers 503 when the token is expired, with the same JSON
-      // `{ok:false}` shape as a 200 healthy response. Parse either.
+      // This keyless response distinguishes a local budget block from an expired token.
       const payload: unknown = await response.json();
       if (isRecord(payload)) {
+        budgetExhausted = response.status === 503 && payload.ok === false &&
+          isRecord(payload.guard) && payload.guard.state === 'budget_exhausted' &&
+          typeof payload.tokenExpiresInSeconds === 'number' && Number.isFinite(payload.tokenExpiresInSeconds) &&
+          payload.tokenExpiresInSeconds > 0;
         const status = payload.ok === true ? 'operational' : 'down';
         state = {
           apiStatus: status,
@@ -480,7 +485,8 @@ async function fomoUpstreamHealth(): Promise<FomoApiUsageSnapshot['upstream']> {
     } catch {
       // A failed keyless health probe must not prevent the alert-triggered read.
     }
-    cachedHealth = { ...state, checkedAtMs: state.checkedAtMs ?? Date.now(), base };
+    // The request gate still sees 'down'; only the telemetry projection exposes the reason.
+    cachedHealth = { ...state, checkedAtMs: state.checkedAtMs ?? Date.now(), base, budgetExhausted };
     return state;
   })();
   healthInFlight = { base, promise };

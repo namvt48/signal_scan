@@ -2,7 +2,10 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { buildSignalPage, buildTargetSignalPage } from '../src/signal-page.js';
 import { createDashboardSnapshots, DashboardSnapshot, signalKey } from '../src/dashboard-snapshot.js';
-import type { TokenSignal } from '../src/signals.js';
+import { assembleSignals, type TokenSignal } from '../src/signals.js';
+import { config } from '../src/config.js';
+import { insertTrackedCa, open, saveMetricPollResponse } from '../src/db.js';
+import { cacheGmgnFw, readDashboardSolanaFw, readGmgnFw } from '../src/gmgn-fw.js';
 import type { Tier } from '../src/shared/tier.js';
 
 /** Minimal DTO: only the fields buildSignalPage reads are meaningful. */
@@ -180,4 +183,102 @@ test('a read after invalidation does not reuse an in-flight pre-save snapshot', 
 
   assert.equal((await nextRead).view('dashboard').rows[0]?.ca, 'ca-after');
   assert.equal((await previousRead).view('dashboard').rows[0]?.ca, 'ca-after');
+});
+
+test('subscription hints use only the cached default dashboard and a missing displayed FW, not a missing native sample', async () => {
+  const missing = signal('missing', 'B', 0, 0, 0);
+  const zero = { ...signal('zero', null, 1, 0, 0), gmgnFw: { pct: 0, updatedAt: 1, current: false, history: [{ t: 1, value: 0 }] } };
+  const hidden = signal('hidden', null, 0, 0, 0);
+  const evm = { ...signal('evm', 'A', 0, 0, 0), chain: 'eth' as const };
+  let now = 0, builds = 0;
+  const snapshots = createDashboardSnapshots(() => '', () => { builds++; return [hidden, zero, missing, evm]; }, false, () => now);
+  await snapshots.get(true);
+  assert.deepEqual([...snapshots.missingDashboardSolFw()], [], 'no debug fallback or synchronous default rebuild');
+  await snapshots.get(false);
+  assert.deepEqual([...snapshots.missingDashboardSolFw()], [missing.ca]);
+  now += 120_000;
+  assert.deepEqual([...snapshots.missingDashboardSolFw()], [], 'a failed/stalled rebuild cannot renew priority forever');
+  assert.equal(builds, 2);
+});
+
+test('dashboard retains per-reading supply coverage without relabelling exact zeros or legacy partials', t => {
+  const mode = config.solanaFwMode;
+  t.after(() => { config.solanaFwMode = mode; });
+  config.solanaFwMode = 'prefer';
+  open(':memory:');
+  const ca = 'dashboard-fw-coverage';
+  insertTrackedCa({ address: ca, chain: 'sol', note: '' });
+  const now = Date.now();
+  const older = { t: now - 3, value: 2 };
+  const exact = { t: now - 2, value: 0 };
+  const estimated = { t: now - 1, value: 0, supplyGapPct: 2 };
+  const current = { t: now, value: 0 };
+  cacheGmgnFw(ca, 'sol', older.t, older.value);
+  const row = () => buildSignalPage(assembleSignals(now, true), { ...options, allFactors: true }).rows[0]?.gmgnFw;
+  const sample = { history: [exact], estimatedHistory: [estimated], unresolvedSupplyPct: 0 };
+  saveMetricPollResponse(ca, 'sol', 'solanaFw', estimated.t, now, sample);
+  assert.equal(readGmgnFw(sample, estimated.t, now), undefined, 'legacy exact-only reader cannot publish the estimate');
+  assert.deepEqual(row(), { pct: 0, updatedAt: estimated.t, current: true, supplyGapPct: 2, history: [older, exact, estimated] });
+  const excess = { ...estimated, supplyGapPct: -2 };
+  saveMetricPollResponse(ca, 'sol', 'solanaFw', excess.t, now, { ...sample, estimatedHistory: [excess] });
+  assert.deepEqual(row(), { pct: 0, updatedAt: excess.t, current: true, supplyGapPct: -2, history: [older, exact, excess] });
+  for (const gap of [0, -2.001, 2.001, null, '1']) {
+    saveMetricPollResponse(ca, 'sol', 'solanaFw', estimated.t, now, { ...sample, estimatedHistory: [{ ...estimated, supplyGapPct: gap }] });
+    assert.deepEqual(row()?.history, [older]);
+  }
+  saveMetricPollResponse(ca, 'sol', 'solanaFw', estimated.t, now, { ...sample, history: [null] });
+  assert.deepEqual(row()?.history, [older], 'a malformed retained point must not break the dashboard');
+  saveMetricPollResponse(ca, 'sol', 'solanaFw', estimated.t, now, { ...sample, unresolvedSupplyPct: 0.001 });
+  assert.deepEqual(row()?.history, [older]);
+  const recovered = { ...sample, history: [exact, current] };
+  saveMetricPollResponse(ca, 'sol', 'solanaFw', now, now, recovered);
+  assert.deepEqual(row(), { pct: 0, updatedAt: now, current: true, history: [older, exact, estimated, current] });
+  assert.deepEqual(readGmgnFw(recovered, now, now)?.history, [exact, current]);
+});
+
+test('private Solana reader accepts only a matched, denominator-adjusted bounded age interval', () => {
+  const t = 12, value = 20, unresolvedSupplyPct = 0.01;
+  for (const supplyGapPct of [undefined, -2, 2]) {
+    const ageUpperPct = value + unresolvedSupplyPct / (1 - (supplyGapPct ?? 0) / 100);
+    const fields = { ageUpperPct, unresolvedSupplyPct, ...(supplyGapPct === undefined ? {} : { supplyGapPct }) };
+    const point = { t, value, ...fields };
+    const payload = { history: [], estimatedHistory: [point], pct: value, ...fields };
+    assert.deepEqual(readDashboardSolanaFw(payload, t, t), { pct: value, updatedAt: t, current: true, history: [point], ...fields });
+    assert.equal(readGmgnFw(payload, t, t), undefined);
+    for (const mismatch of [{ pct: undefined }, { pct: value + 1 }, { ageUpperPct: undefined }, { ageUpperPct: value },
+      { unresolvedSupplyPct: undefined }, { unresolvedSupplyPct: 0.005 }, { supplyGapPct: 1 }]) {
+      assert.equal(readDashboardSolanaFw({ ...payload, ...mismatch }, t, t), undefined);
+    }
+    for (const invalid of [{ unresolvedSupplyPct: 0 }, { unresolvedSupplyPct: 0.010000001 }, { unresolvedSupplyPct: '0.01' },
+      { unresolvedSupplyPct: null }, { unresolvedSupplyPct: undefined }, { ageUpperPct: undefined }, { ageUpperPct: NaN },
+      { ageUpperPct: 101 }, { ageUpperPct: value - 1 }, { ageUpperPct: value + 0.009 }]) {
+      const malformed = { ...payload, ...invalid, estimatedHistory: [{ ...point, ...invalid }] };
+      assert.equal(readDashboardSolanaFw(malformed, t, t), undefined);
+    }
+    const exact = { t: t + 1, value: 0 };
+    const recovered = { history: [exact], estimatedHistory: [point], unresolvedSupplyPct: 0 };
+    assert.deepEqual(readDashboardSolanaFw(recovered, exact.t, exact.t)?.history, [point, exact]);
+    assert.deepEqual(readGmgnFw(recovered, exact.t, exact.t)?.history, [exact]);
+    for (const read of [readDashboardSolanaFw, readGmgnFw]) {
+      assert.equal(read({ ...recovered, history: [point, exact] }, exact.t, exact.t), undefined, 'estimated point in exact history');
+      assert.equal(read({ ...recovered, history: [{ t, value }, exact] }, exact.t, exact.t), undefined, 'overlapping timestamps');
+    }
+  }
+});
+
+test('assigned 30D is a point inside the real interval, never exact history or permission to ignore other unknown ages', () => {
+  const t = 123, exact = { t: t + 1, value: 0 };
+  const fields = { ageLowerPct: 20, ageUpperPct: 20.505, supplyGapPct: 2, assumed30dSupplyPct: 0.49, unresolvedSupplyPct: 0.4949 };
+  for (const value of [20, 20.5]) {
+    const point = { t, value, ...fields };
+    const payload = { history: [], estimatedHistory: [point], pct: value, ...fields };
+    assert.deepEqual(readDashboardSolanaFw(payload, t, t)?.history, [point]);
+    assert.equal(readGmgnFw(payload, t, t), undefined);
+    assert.deepEqual(readGmgnFw({ history: [exact], estimatedHistory: [point] }, exact.t, exact.t)?.history, [exact]);
+    for (const invalid of [{ ageLowerPct: undefined }, { assumed30dSupplyPct: null }, { ageLowerPct: 20.1 },
+      { ageUpperPct: 20.5 }, { assumed30dSupplyPct: 0.48 }, { assumed30dSupplyPct: 0.5 }]) {
+      assert.equal(readDashboardSolanaFw({ ...payload, ...invalid, estimatedHistory: [{ ...point, ...invalid }] }, t, t), undefined);
+    }
+    assert.equal(readDashboardSolanaFw({ ...payload, ageLowerPct: 19 }, t, t), undefined);
+  }
 });

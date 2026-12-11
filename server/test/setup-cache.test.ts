@@ -167,22 +167,24 @@ test('put leaves no *.tmp behind — success path and blocked-target failure pat
   assert.deepEqual(getSetupCacheEntry('t2', 'sol'), e2);
 });
 
-test('prune retains recent setup data regardless of membership and expires older entries on disk', () => {
+test('prune keeps an active overdue CA and fresh untracked data, expiring only stale inactive entries', () => {
   const file = tmpFile();
   loadSetupCache(file);
   const now = Date.now();
   const boundary = now - PRUNE_MAX_AGE;
   putSetupCacheEntry(sampleEntry('temporarilyUntracked', now));
   putSetupCacheEntry(sampleEntry('dropAncient', boundary - 1));
+  putSetupCacheEntry(sampleEntry('activeOverdue', boundary - 1));
   putSetupCacheEntry(sampleEntry('keepBoundary', boundary));
   const freshSeriesAt = now - config.pollFlowsMs + 1;
   putSetupCacheEntry({ ...sampleEntry('freshSeries', boundary - 1), series_at: freshSeriesAt });
 
-  const tracked = new Set([cacheKey('dropAncient', 'sol'), cacheKey('freshSeries', 'sol')]);
+  const tracked = new Set([cacheKey('activeOverdue', 'sol'), cacheKey('freshSeries', 'sol')]);
   assert.equal(pruneSetupCache(now, tracked), 1);
 
   const persisted = loadSetupCache(file);
-  assert.equal(persisted.size, 3);
+  assert.equal(persisted.size, 4);
+  assert.equal(getSetupCacheEntry('activeOverdue', 'sol')?.series_at, boundary - 1);
   assert.ok(getSetupCacheEntry('temporarilyUntracked', 'sol'));
   assert.equal(getSetupCacheEntry('dropAncient', 'sol'), undefined);
   assert.ok(getSetupCacheEntry('keepBoundary', 'sol'));
@@ -258,7 +260,7 @@ test('legacy cache merge unions A/B keys and keeps the newest series plus retry 
   const destination = tmpFile();
   const sourceA = tmpFile();
   const sourceB = tmpFile();
-  const current = sampleEntry('shared', 1_000);
+  const current = { ...sampleEntry('shared', 1_000), genesis_bal: 0 };
   const fromA = sampleEntry('a-only', 2_000);
   const sharedA = { ...sampleEntry('shared', 3_000), t100_multiple: 3 };
   const fromB = sampleEntry('b-only', 4_000);
@@ -279,10 +281,11 @@ test('legacy cache merge unions A/B keys and keeps the newest series plus retry 
     retries: { 'sol:shared:series': { misses: 3, nextAt: 15_000 } },
   }));
 
-  assert.equal(mergeSetupCacheFiles([sourceA, sourceB], destination), 3);
+  assert.equal(mergeSetupCacheFiles([sourceA, sourceB], destination).size, 3);
   const merged = loadSetupCache(destination);
   assert.deepEqual([...merged.keys()].sort(), ['sol:a-only', 'sol:b-only', 'sol:shared']);
   assert.equal(merged.get('sol:shared')?.t100_multiple, 5);
+  assert.equal(merged.get('sol:shared')?.genesis_bal, 0, 'the newest chart must not replace the first Sol LF');
   assert.equal(merged.get('sol:shared')?.taken_at, 5_000);
   assert.deepEqual(getSetupRetry('shared', 'sol', 'series'), { misses: 2, nextAt: 20_000 });
 });

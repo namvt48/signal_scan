@@ -1,5 +1,6 @@
 import type { Chain } from './shared/chain.js';
 import type { Tier } from './shared/tier.js';
+import type { T100HistoryWarning } from './alert-feed.js';
 
 export interface HistoryPoint { t: number; value: number }
 export interface T100HistoryPoint extends HistoryPoint {
@@ -13,6 +14,32 @@ export interface PublicTokenDescription {
   summary: string;
   details: string;
   updated_at?: number;
+}
+/** Accepted Sol LF worker public_result. Amounts are decimal token-unit strings,
+ * never rounded via JS Number; a verified subtotal is not a full-coverage claim. */
+export interface SolLfDetails {
+  chain: 'sol';
+  mint: string;
+  rule: string;
+  status: 'verified_subtotal';
+  phase: string;
+  reason: string | null;
+  retryAt: number | null;
+  counts: Record<string, number>;
+  cutoffExclusiveUTCSeconds: number;
+  cutoffPolicy?: 'age_aware_v1';
+  cutoffAsOfUTCSeconds?: number;
+  cutoffResolution?: 'first_full_hour' | 'deploy_day_close' | null;
+  origin: Record<string, unknown>;
+  totalUnits: string;
+  poolUnits: string | null;
+  mayhemUnits: string | null;
+  coverage: string;
+  pending: string[];
+  evidence: Record<string, unknown> & {
+    mayhemEligibleUnits: string | null;
+    proofs: Record<string, unknown>[];
+  };
 }
 export interface PublicToken {
   id: string;
@@ -48,6 +75,7 @@ export interface PublicToken {
     freshUpdatedAt: number | null;
     t100: { pct: number; multiple: number | null } | null;
     lf: number | null;
+    lfDetails?: SolLfDetails;
     /** Displayed-member holding as a percentage of token supply; null if amount/supply is unknown. */
     trackedHolding: number | null;
     /** Net USD from displayed members over the trailing 24h; null if any included flow is unresolved. */
@@ -79,6 +107,7 @@ export interface PublicAlert {
   snapshot: {
     capturedAt: number; symbol: string | null; marketCap: number | null; marketCapAt: number | null;
     freshPct: number | null; t100Multiple: number | null; lf: number | null; trackedHoldingPct: number | null;
+    t100HistoryWarning?: T100HistoryWarning;
     iconUrl: string | null; xHandle: string | null;
   };
 }
@@ -102,6 +131,8 @@ export interface PublicTokenDetail {
   rawFresh: number | null;
   freshCurrent: boolean;
   freshUpdatedAt: number | null;
+  lf: number | null;
+  lfDetails?: SolLfDetails;
   top100SupplyPct: number | null;
   medianHolderAmount: number | null;
   medianHolderUsd: number | null;

@@ -57,17 +57,17 @@ function withFomo(enabled: boolean, check: () => void): void {
   try { check(); } finally { config.showFomo = previous; }
 }
 
-test('same-CA wallet tags yield to the FOMO handle, not display names or substrings', () => {
+test('same-CA tracked wallet tags hide the matching FOMO handle, keeping all tracked wallets', () => {
   withFomo(true, () => {
     const signal = assembleSignals(NOW, true).find((row) => row.ca === CA && row.chain === 'sol');
     assert.ok(signal);
-    assert.deepEqual(signal.trackedWallets.map((wallet) => wallet.name), keptNames);
-    assert.deepEqual(signal.fomoUsers.map((user) => user.handle), ['@alice']);
-    assert.equal(signal.trackedInflow, keptNames.length * 10 + 100 - 20);
-    assert.equal(signal.trackedHolding, (keptNames.length * 1000 + 500) / 1e9 * 100);
-    assert.equal(totalBalanceUsd(signal.trackedWallets, signal.fomoUsers), keptNames.length + 0.5);
-    assert.equal(signal.trackedActivityAt, NOW - 4000, 'hidden wallets do not determine displayed-native activity');
-    assert.equal(signal.trackedInflowEstimated, undefined, 'hidden estimated trades do not label the displayed total');
+    assert.deepEqual(signal.trackedWallets.map((wallet) => wallet.name), wallets.map((wallet) => wallet.name));
+    assert.deepEqual(signal.fomoUsers, []);
+    assert.equal(signal.trackedInflow, wallets.length * 10);
+    assert.equal(signal.trackedHolding, (wallets.length * 1000) / 1e9 * 100);
+    assert.equal(totalBalanceUsd(signal.trackedWallets, signal.fomoUsers), wallets.length);
+    assert.equal(signal.trackedActivityAt, NOW - 1000);
+    assert.equal(signal.trackedInflowEstimated, true);
   });
 });
 
@@ -136,11 +136,11 @@ test('explicit native-name mapping prefers only a same-CA, same-chain FOMO membe
     const signals = assembleSignals(NOW, true);
     const signal = signals.find((row) => row.ca === ca && row.chain === 'sol');
     assert.ok(signal);
-    assert.deepEqual(signal.trackedWallets.map((wallet) => wallet.name), [lookalike]);
-    assert.deepEqual(signal.fomoUsers.map((member) => member.handle), ['@FRANKDEGODS']);
-    assert.equal(signal.trackedInflow, 120);
-    assert.equal(signal.trackedHolding, 2500 / 1e9 * 100);
-    assert.equal(totalBalanceUsd(signal.trackedWallets, signal.fomoUsers), 2.5);
+    assert.deepEqual(signal.trackedWallets.map((wallet) => wallet.name), [name, lookalike]);
+    assert.deepEqual(signal.fomoUsers, []);
+    assert.equal(signal.trackedInflow, 30);
+    assert.equal(signal.trackedHolding, 3000 / 1e9 * 100);
+    assert.equal(totalBalanceUsd(signal.trackedWallets, signal.fomoUsers), 3);
     assert.deepEqual(signals.find((row) => row.ca === otherCa)?.trackedWallets.map((wallet) => wallet.name), [name]);
     assert.deepEqual(signals.find((row) => row.ca === ca && row.chain === 'base')?.trackedWallets.map((wallet) => wallet.name), [name]);
     assert.deepEqual(trackedWalletStats(ca, 'sol', NOW).map((wallet) => wallet.name), [name, lookalike]);
@@ -195,9 +195,8 @@ test('all maintained native names resolve to their configured FOMO handles', () 
   withFomo(true, () => {
     const signal = assembleSignals(NOW, true).find((row) => row.ca === ca && row.chain === 'sol');
     assert.ok(signal);
-    assert.deepEqual(signal.trackedWallets, []);
-    assert.deepEqual(new Set(signal.fomoUsers.map((user) => user.handle.toLowerCase())),
-      new Set(mappings.map(([, handle]) => handle.toLowerCase())));
+    assert.deepEqual(signal.fomoUsers, []);
+    assert.deepEqual(signal.trackedWallets.map((wallet) => wallet.name), mappings.map(([name]) => name));
     assert.equal(signal.trackedInflow, mappings.length * 10);
   });
 });

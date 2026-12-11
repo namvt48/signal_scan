@@ -89,7 +89,9 @@ export function buildSpecs(
     },
     'solana-rpc': {
       minIntervalMs: resolveNum('RL_SOLANA_RPC_MININTERVALMS', 600),
-      gate: { statuses: [429] },
+      // Only paginated FW holder reads set a path. Keep their lane paced even with several RPC keys.
+      pathWindow: { max: 1, windowMs: 1_100 },
+      gate: { statuses: [429], header: 'retry-after' },
       retry: {
         retries: Math.min(5, Math.max(1, Math.floor(resolveNum('RL_SOLANA_RPC_RETRIES', 3)))),
         backoff: 'exp',

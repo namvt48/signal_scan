@@ -11,10 +11,12 @@ import { CA_INFLOW_WINDOW_MS, config } from './config.js';
 import { limiters } from './ratelimit/index.js';
 import { providerRequestCache } from './providers/request-cache.js';
 import { snapshotRpcUsage } from './providers/rpc-usage.js';
+import { snapshotRpcKeys } from './providers/rpc-key-inventory.js';
 import { HeliusUsagePoller } from './providers/helius-usage.js';
 import { getFomoApiUsageSnapshot } from './fomo-api.js';
 import { runAlitaFollowSync } from './fomo-follow-sync.js';
 import { solanaRpcEndpoints } from './providers/solana.js';
+import { lookupLiveFallbackPrice } from './trade-valuation.js';
 import {
   acknowledgeAlertMetricObservations,
   appendAlertMetricObservation,
@@ -36,12 +38,14 @@ import {
   importWallets,
   insertFomoTrade,
   insertFomoUser,
+  addManualFomoWalletLink,
   insertTrackedCa,
   insertEvmWalletGroup,
   isChain,
   isPassTier,
   getTokenState,
   listFomoUsers,
+  getFomoWalletLinks,
   searchTrackedCas,
   listTrackedCas,
   listWallets,
@@ -50,6 +54,7 @@ import {
   setTier,
   setTrackedCaEntryUsd,
   setTrackedCaNote,
+  setTrackedCaVisionNote,
   updateFomoUser,
   updateEvmWalletGroupById,
   type FomoUserInput,
@@ -89,7 +94,9 @@ import {
   THRESHOLD_KEYS,
   type NansenThresholds,
 } from './settings.js';
-import { insertTrades } from './ingest.js';
+import { insertTrades, recomputeMarketCap, updateTokenMetrics } from './ingest.js';
+import type { MetricPatch } from './providers/provider.js';
+import { HttpError } from './ratelimit/types.js';
 import { enqueueWalletDiscovery, enqueueWalletDiscoveriesForWallets } from './wallet-holdings-discovery.js';
 import { enqueueAllFomoDiscoveries, enqueueFomoDiscovery } from './fomo-balance-discovery.js';
 import { getSetupFreshnessStats, kickCAs, kickFomoHoldings, kickFomoPositions, kickWalletRow } from './poller.js';
@@ -229,6 +236,17 @@ function parseWalletPatch(body: unknown): ParseResult<Partial<WalletBody>> {
   if (b.source !== undefined) patch.source = strField(b, 'source');
   if (b.clan !== undefined) patch.clan = strField(b, 'clan');
   return patch;
+}
+
+function parseFomoWalletLink(body: unknown): ParseResult<{ chain: Chain; address: string }> {
+  if (typeof body !== 'object' || body === null || Array.isArray(body)) return { error: 'body must be a JSON object' };
+  const b = body as Record<string, unknown>;
+  if (!isChain(b.chain)) return { error: `invalid chain (expected one of ${CHAINS.join(', ')})` };
+  const address = strField(b, 'address');
+  if (b.chain === 'sol' ? !isSolanaAddress(address) : !EVM_ADDRESS.test(address)) {
+    return { error: b.chain === 'sol' ? 'invalid sol address (base58, 32 bytes)' : 'invalid EVM address (expected 0x + 40 hex characters)' };
+  }
+  return { chain: b.chain, address };
 }
 
 /** POST /api/fomo-users body → db input. Accepts the camelCase DTO keys
@@ -718,7 +736,16 @@ function enqueueTrackedCa(input: {
   return { kind: 'inserted', row };
 }
 
-export function createApp(providerName: string, authDeps?: AuthDeps, warmDashboard = false): Express {
+export type GmgnTokenRefresh = (ca: string, chain: Chain) => Promise<MetricPatch>;
+
+export function createApp(
+  providerName: string,
+  authDeps?: AuthDeps,
+  warmDashboard = false,
+  gmgnRefresh?: GmgnTokenRefresh,
+): Express & {
+  missingDashboardSolFw: () => ReadonlySet<string>;
+} {
   const app = express();
   app.use(express.json({ limit: '2mb' }));
   const signalResponseCache = createSignalResponseCache<TokenSignal[]>();
@@ -796,7 +823,7 @@ export function createApp(providerName: string, authDeps?: AuthDeps, warmDashboa
       if (res.statusCode >= 200 && res.statusCode < 300) {
         if (req.method === 'POST' && req.path === '/api/signals/page') return;
         signalResponseCache.invalidate();
-        if (!warmDashboard || req.path === '/api/settings' || req.path === '/api/tier' || req.path.endsWith('/note')) {
+        if (!warmDashboard || req.path === '/api/settings' || req.path === '/api/tier' || req.path.endsWith('/note') || req.path.endsWith('/vision-note')) {
           dashboard.invalidate();
         }
       }
@@ -865,9 +892,11 @@ export function createApp(providerName: string, authDeps?: AuthDeps, warmDashboa
       res.status(401).json({ error: 'unauthorized' });
       return;
     }
+    const solanaEndpoints = solanaRpcEndpoints();
     res.json({
       rpcUsage: snapshotRpcUsage(),
-      heliusUsage: heliusUsagePoller.snapshot(solanaRpcEndpoints(), config.heliusProjectIds),
+      rpcKeys: snapshotRpcKeys(solanaEndpoints),
+      heliusUsage: heliusUsagePoller.snapshot(solanaEndpoints, config.heliusProjectIds),
       fomoApiUsage: getFomoApiUsageSnapshot(),
     });
   });
@@ -923,6 +952,72 @@ export function createApp(providerName: string, authDeps?: AuthDeps, warmDashboa
       return;
     }
     res.status(204).end();
+  });
+
+  app.post('/api/monitor/alerts/refresh-gmgn', async (req, res) => {
+    const body: unknown = req.body;
+    const rawChain = typeof body === 'object' && body !== null && !Array.isArray(body)
+      ? Reflect.get(body, 'chain')
+      : undefined;
+    const rawCa = typeof body === 'object' && body !== null && !Array.isArray(body)
+      ? Reflect.get(body, 'ca')
+      : undefined;
+    if (typeof rawChain !== 'string' || !isChain(rawChain) ||
+        typeof rawCa !== 'string' || rawCa.trim().length < 1 || rawCa.trim().length > 128) {
+      res.status(400).json({ error: 'valid chain and ca are required' });
+      return;
+    }
+    if (!gmgnRefresh) {
+      res.status(503).json({ error: 'gmgn_unavailable' });
+      return;
+    }
+    const chain = rawChain;
+    const targetCa = canonicalCa(rawCa.trim(), chain);
+    try {
+      const patch = await gmgnRefresh(targetCa, chain);
+      const sampledAt = Date.now();
+      const price = typeof patch.price === 'number' && Number.isFinite(patch.price) && patch.price > 0
+        ? patch.price
+        : undefined;
+      updateTokenMetrics(targetCa, chain, {
+        ...(price !== undefined ? { price } : {}),
+        ...(patch.symbol !== undefined ? { symbol: patch.symbol } : {}),
+        ...(patch.liquidity !== undefined ? { liquidity: patch.liquidity } : {}),
+        ...(patch.holders !== undefined ? { holders: patch.holders } : {}),
+        ...(patch.supply !== undefined ? { supply: patch.supply } : {}),
+        ...(patch.xHandle !== undefined ? { xHandle: patch.xHandle } : {}),
+        ...(patch.deployedAt !== undefined ? { deployedAt: patch.deployedAt } : {}),
+        ...(patch.iconUrl !== undefined ? { iconUrl: patch.iconUrl } : {}),
+        ...(patch.volume24h !== undefined ? { volume24h: patch.volume24h } : {}),
+        ...(patch.buyVol24h !== undefined ? { buyVol24h: patch.buyVol24h } : {}),
+        ...(patch.sellVol24h !== undefined ? { sellVol24h: patch.sellVol24h } : {}),
+        ...(patch.volume1h !== undefined ? { volume1h: patch.volume1h } : {}),
+      }, sampledAt);
+      if (price !== undefined || patch.supply !== undefined) {
+        recomputeMarketCap(targetCa, chain, sampledAt);
+      }
+      const state = getTokenState(targetCa, chain);
+      const marketCap = patch.marketCap !== undefined
+        ? patch.marketCap
+        : (typeof state?.market_cap === 'number' && Number.isFinite(state.market_cap) && state.market_cap > 0
+          ? state.market_cap
+          : undefined);
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({
+        refreshedAt: sampledAt,
+        ...(patch.symbol !== undefined ? { symbol: patch.symbol } : {}),
+        ...(marketCap !== undefined ? { marketCap } : {}),
+        ...(patch.holders !== undefined ? { holders: patch.holders } : {}),
+        ...(patch.xHandle !== undefined ? { xHandle: patch.xHandle } : {}),
+        ...(patch.iconUrl !== undefined ? { iconUrl: patch.iconUrl } : {}),
+      });
+    } catch (error) {
+      log.warn('[api] monitor gmgn alert refresh failed', { chain, ca: targetCa, error });
+      const status = error instanceof HttpError && (error.status === 429 || error.status === 503)
+        ? error.status
+        : 502;
+      res.status(status).json({ error: 'gmgn_refresh_failed' });
+    }
   });
 
 
@@ -1242,6 +1337,72 @@ export function createApp(providerName: string, authDeps?: AuthDeps, warmDashboa
     res.status(204).end();
   });
 
+  app.post('/api/monitor/alerts/refresh-gmgn', async (req, res) => {
+    const body: unknown = req.body;
+    const rawChain = typeof body === 'object' && body !== null && !Array.isArray(body)
+      ? Reflect.get(body, 'chain')
+      : undefined;
+    const rawCa = typeof body === 'object' && body !== null && !Array.isArray(body)
+      ? Reflect.get(body, 'ca')
+      : undefined;
+    if (typeof rawChain !== 'string' || !isChain(rawChain) ||
+        typeof rawCa !== 'string' || rawCa.trim().length < 1 || rawCa.trim().length > 128) {
+      res.status(400).json({ error: 'valid chain and ca are required' });
+      return;
+    }
+    if (!gmgnRefresh) {
+      res.status(503).json({ error: 'gmgn_unavailable' });
+      return;
+    }
+    const chain = rawChain;
+    const targetCa = canonicalCa(rawCa.trim(), chain);
+    try {
+      const patch = await gmgnRefresh(targetCa, chain);
+      const sampledAt = Date.now();
+      const price = typeof patch.price === 'number' && Number.isFinite(patch.price) && patch.price > 0
+        ? patch.price
+        : undefined;
+      updateTokenMetrics(targetCa, chain, {
+        ...(price !== undefined ? { price } : {}),
+        ...(patch.symbol !== undefined ? { symbol: patch.symbol } : {}),
+        ...(patch.liquidity !== undefined ? { liquidity: patch.liquidity } : {}),
+        ...(patch.holders !== undefined ? { holders: patch.holders } : {}),
+        ...(patch.supply !== undefined ? { supply: patch.supply } : {}),
+        ...(patch.xHandle !== undefined ? { xHandle: patch.xHandle } : {}),
+        ...(patch.deployedAt !== undefined ? { deployedAt: patch.deployedAt } : {}),
+        ...(patch.iconUrl !== undefined ? { iconUrl: patch.iconUrl } : {}),
+        ...(patch.volume24h !== undefined ? { volume24h: patch.volume24h } : {}),
+        ...(patch.buyVol24h !== undefined ? { buyVol24h: patch.buyVol24h } : {}),
+        ...(patch.sellVol24h !== undefined ? { sellVol24h: patch.sellVol24h } : {}),
+        ...(patch.volume1h !== undefined ? { volume1h: patch.volume1h } : {}),
+      }, sampledAt);
+      if (price !== undefined || patch.supply !== undefined) {
+        recomputeMarketCap(targetCa, chain, sampledAt);
+      }
+      const state = getTokenState(targetCa, chain);
+      const marketCap = patch.marketCap !== undefined
+        ? patch.marketCap
+        : (typeof state?.market_cap === 'number' && Number.isFinite(state.market_cap) && state.market_cap > 0
+          ? state.market_cap
+          : undefined);
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({
+        refreshedAt: sampledAt,
+        ...(patch.symbol !== undefined ? { symbol: patch.symbol } : {}),
+        ...(marketCap !== undefined ? { marketCap } : {}),
+        ...(patch.holders !== undefined ? { holders: patch.holders } : {}),
+        ...(patch.xHandle !== undefined ? { xHandle: patch.xHandle } : {}),
+        ...(patch.iconUrl !== undefined ? { iconUrl: patch.iconUrl } : {}),
+      });
+    } catch (error) {
+      log.warn('[api] monitor gmgn alert refresh failed', { chain, ca: targetCa, error });
+      const status = error instanceof HttpError && (error.status === 429 || error.status === 503)
+        ? error.status
+        : 502;
+      res.status(status).json({ error: 'gmgn_refresh_failed' });
+    }
+  });
+
 
   app.post('/api/wallets/import', (req, res) => {
     const rows = parseImportRows(req.body);
@@ -1280,6 +1441,33 @@ export function createApp(providerName: string, authDeps?: AuthDeps, warmDashboa
     res.status(201).json(toFomoUser(user));
   });
 
+  app.get('/api/fomo-users/:id/wallets', (req, res) => {
+    const wallets = getFomoWalletLinks(req.params.id);
+    if (!wallets) {
+      res.status(404).json({ error: 'not found' });
+      return;
+    }
+    res.json(wallets);
+  });
+
+  app.post('/api/fomo-users/:id/wallets', (req, res) => {
+    const wallet = parseFomoWalletLink(req.body);
+    if (isParseError(wallet)) {
+      res.status(400).json({ error: wallet.error });
+      return;
+    }
+    const wallets = addManualFomoWalletLink(req.params.id, wallet);
+    if (wallets === 'conflict') {
+      res.status(409).json({ error: 'wallet already belongs to another FOMO user' });
+      return;
+    }
+    if (!wallets) {
+      res.status(404).json({ error: 'not found' });
+      return;
+    }
+    res.json(wallets);
+  });
+
   app.patch('/api/fomo-users/:id', (req, res) => {
     const parsed = parseFomoUserPatch(req.body);
     if (isParseError(parsed)) {
@@ -1307,6 +1495,72 @@ export function createApp(providerName: string, authDeps?: AuthDeps, warmDashboa
     // FK cascade cleans fomo_trades.
     deleteFomoUser(req.params.id);
     res.status(204).end();
+  });
+
+  app.post('/api/monitor/alerts/refresh-gmgn', async (req, res) => {
+    const body: unknown = req.body;
+    const rawChain = typeof body === 'object' && body !== null && !Array.isArray(body)
+      ? Reflect.get(body, 'chain')
+      : undefined;
+    const rawCa = typeof body === 'object' && body !== null && !Array.isArray(body)
+      ? Reflect.get(body, 'ca')
+      : undefined;
+    if (typeof rawChain !== 'string' || !isChain(rawChain) ||
+        typeof rawCa !== 'string' || rawCa.trim().length < 1 || rawCa.trim().length > 128) {
+      res.status(400).json({ error: 'valid chain and ca are required' });
+      return;
+    }
+    if (!gmgnRefresh) {
+      res.status(503).json({ error: 'gmgn_unavailable' });
+      return;
+    }
+    const chain = rawChain;
+    const targetCa = canonicalCa(rawCa.trim(), chain);
+    try {
+      const patch = await gmgnRefresh(targetCa, chain);
+      const sampledAt = Date.now();
+      const price = typeof patch.price === 'number' && Number.isFinite(patch.price) && patch.price > 0
+        ? patch.price
+        : undefined;
+      updateTokenMetrics(targetCa, chain, {
+        ...(price !== undefined ? { price } : {}),
+        ...(patch.symbol !== undefined ? { symbol: patch.symbol } : {}),
+        ...(patch.liquidity !== undefined ? { liquidity: patch.liquidity } : {}),
+        ...(patch.holders !== undefined ? { holders: patch.holders } : {}),
+        ...(patch.supply !== undefined ? { supply: patch.supply } : {}),
+        ...(patch.xHandle !== undefined ? { xHandle: patch.xHandle } : {}),
+        ...(patch.deployedAt !== undefined ? { deployedAt: patch.deployedAt } : {}),
+        ...(patch.iconUrl !== undefined ? { iconUrl: patch.iconUrl } : {}),
+        ...(patch.volume24h !== undefined ? { volume24h: patch.volume24h } : {}),
+        ...(patch.buyVol24h !== undefined ? { buyVol24h: patch.buyVol24h } : {}),
+        ...(patch.sellVol24h !== undefined ? { sellVol24h: patch.sellVol24h } : {}),
+        ...(patch.volume1h !== undefined ? { volume1h: patch.volume1h } : {}),
+      }, sampledAt);
+      if (price !== undefined || patch.supply !== undefined) {
+        recomputeMarketCap(targetCa, chain, sampledAt);
+      }
+      const state = getTokenState(targetCa, chain);
+      const marketCap = patch.marketCap !== undefined
+        ? patch.marketCap
+        : (typeof state?.market_cap === 'number' && Number.isFinite(state.market_cap) && state.market_cap > 0
+          ? state.market_cap
+          : undefined);
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({
+        refreshedAt: sampledAt,
+        ...(patch.symbol !== undefined ? { symbol: patch.symbol } : {}),
+        ...(marketCap !== undefined ? { marketCap } : {}),
+        ...(patch.holders !== undefined ? { holders: patch.holders } : {}),
+        ...(patch.xHandle !== undefined ? { xHandle: patch.xHandle } : {}),
+        ...(patch.iconUrl !== undefined ? { iconUrl: patch.iconUrl } : {}),
+      });
+    } catch (error) {
+      log.warn('[api] monitor gmgn alert refresh failed', { chain, ca: targetCa, error });
+      const status = error instanceof HttpError && (error.status === 429 || error.status === 503)
+        ? error.status
+        : 502;
+      res.status(status).json({ error: 'gmgn_refresh_failed' });
+    }
   });
 
   app.post('/api/fomo-users/import', (req, res) => {
@@ -1384,6 +1638,72 @@ export function createApp(providerName: string, authDeps?: AuthDeps, warmDashboa
     res.status(204).end();
   });
 
+  app.post('/api/monitor/alerts/refresh-gmgn', async (req, res) => {
+    const body: unknown = req.body;
+    const rawChain = typeof body === 'object' && body !== null && !Array.isArray(body)
+      ? Reflect.get(body, 'chain')
+      : undefined;
+    const rawCa = typeof body === 'object' && body !== null && !Array.isArray(body)
+      ? Reflect.get(body, 'ca')
+      : undefined;
+    if (typeof rawChain !== 'string' || !isChain(rawChain) ||
+        typeof rawCa !== 'string' || rawCa.trim().length < 1 || rawCa.trim().length > 128) {
+      res.status(400).json({ error: 'valid chain and ca are required' });
+      return;
+    }
+    if (!gmgnRefresh) {
+      res.status(503).json({ error: 'gmgn_unavailable' });
+      return;
+    }
+    const chain = rawChain;
+    const targetCa = canonicalCa(rawCa.trim(), chain);
+    try {
+      const patch = await gmgnRefresh(targetCa, chain);
+      const sampledAt = Date.now();
+      const price = typeof patch.price === 'number' && Number.isFinite(patch.price) && patch.price > 0
+        ? patch.price
+        : undefined;
+      updateTokenMetrics(targetCa, chain, {
+        ...(price !== undefined ? { price } : {}),
+        ...(patch.symbol !== undefined ? { symbol: patch.symbol } : {}),
+        ...(patch.liquidity !== undefined ? { liquidity: patch.liquidity } : {}),
+        ...(patch.holders !== undefined ? { holders: patch.holders } : {}),
+        ...(patch.supply !== undefined ? { supply: patch.supply } : {}),
+        ...(patch.xHandle !== undefined ? { xHandle: patch.xHandle } : {}),
+        ...(patch.deployedAt !== undefined ? { deployedAt: patch.deployedAt } : {}),
+        ...(patch.iconUrl !== undefined ? { iconUrl: patch.iconUrl } : {}),
+        ...(patch.volume24h !== undefined ? { volume24h: patch.volume24h } : {}),
+        ...(patch.buyVol24h !== undefined ? { buyVol24h: patch.buyVol24h } : {}),
+        ...(patch.sellVol24h !== undefined ? { sellVol24h: patch.sellVol24h } : {}),
+        ...(patch.volume1h !== undefined ? { volume1h: patch.volume1h } : {}),
+      }, sampledAt);
+      if (price !== undefined || patch.supply !== undefined) {
+        recomputeMarketCap(targetCa, chain, sampledAt);
+      }
+      const state = getTokenState(targetCa, chain);
+      const marketCap = patch.marketCap !== undefined
+        ? patch.marketCap
+        : (typeof state?.market_cap === 'number' && Number.isFinite(state.market_cap) && state.market_cap > 0
+          ? state.market_cap
+          : undefined);
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({
+        refreshedAt: sampledAt,
+        ...(patch.symbol !== undefined ? { symbol: patch.symbol } : {}),
+        ...(marketCap !== undefined ? { marketCap } : {}),
+        ...(patch.holders !== undefined ? { holders: patch.holders } : {}),
+        ...(patch.xHandle !== undefined ? { xHandle: patch.xHandle } : {}),
+        ...(patch.iconUrl !== undefined ? { iconUrl: patch.iconUrl } : {}),
+      });
+    } catch (error) {
+      log.warn('[api] monitor gmgn alert refresh failed', { chain, ca: targetCa, error });
+      const status = error instanceof HttpError && (error.status === 429 || error.status === 503)
+        ? error.status
+        : 502;
+      res.status(status).json({ error: 'gmgn_refresh_failed' });
+    }
+  });
+
   app.put('/api/tokens/:chain/:ca/description', (req, res) => {
     const { chain, ca } = req.params;
     if (!isChain(chain) || ca.length < 1 || ca.length > 128) {
@@ -1433,6 +1753,30 @@ export function createApp(providerName: string, authDeps?: AuthDeps, warmDashboa
     res.json({ ca: row.address, chain: row.chain, note: row.user_note });
   });
 
+  // User vision note updates are admin-only and chain-scoped; unknown tracked CA → 404.
+  app.put('/api/tokens/:chain/:ca/vision-note', (req, res) => {
+    if (!isChain(req.params.chain)) {
+      res.status(400).json({ error: 'invalid chain' });
+      return;
+    }
+    const body = req.body as unknown;
+    if (typeof body !== 'object' || body === null || Array.isArray(body)) {
+      res.status(400).json({ error: 'body must be a JSON object' });
+      return;
+    }
+    const b = body as Record<string, unknown>;
+    if (Object.keys(b).some((key) => key !== 'note') || typeof b.note !== 'string' || b.note.length > 1_300_000) {
+      res.status(400).json({ error: 'note must be a string up to 1300000 characters' });
+      return;
+    }
+    const row = setTrackedCaVisionNote(req.params.ca, req.params.chain, b.note);
+    if (!row) {
+      res.status(404).json({ error: 'tracked CA not found' });
+      return;
+    }
+    res.json({ ca: row.address, chain: row.chain, visionNote: row.vision_note });
+  });
+
   // User-set tier for a tracked CA (dashboard Tier column). Absent/null tier clears it.
   app.put('/api/tier', (req, res) => {
     const parsed = parseTierBody(req.body);
@@ -1459,7 +1803,7 @@ export function createApp(providerName: string, authDeps?: AuthDeps, warmDashboa
 
   // Native watchers use one idempotent trade ingest; a newly inserted BUY also
   // handles CA admission. Manual CA additions use the separate admin-only route.
-  app.post('/api/wallet-watch/trades', (req, res) => {
+  app.post('/api/wallet-watch/trades', async (req, res) => {
     const parsed = parseWatchTradeBody(req.body);
     if (isParseError(parsed)) {
       res.status(400).json({ error: parsed.error });
@@ -1481,6 +1825,24 @@ export function createApp(providerName: string, authDeps?: AuthDeps, warmDashboa
       return;
     }
     const valuation = resolveWalletTradeValue(parsed);
+    if (
+      valuation.amountUsd === null &&
+      valuation.price === null &&
+      parsed.tokenAmount &&
+      parsed.tokenAmount > 0 &&
+      parsed.provenance !== 'historical'
+    ) {
+      const live = await lookupLiveFallbackPrice(parsed.ca, wallet.chain, parsed.ts);
+      if (live) {
+        const value = parsed.tokenAmount * live.price;
+        if (Number.isFinite(value) && value > 0) {
+          valuation.price = live.price;
+          valuation.amountUsd = value;
+          valuation.valuationSource = 'cache';
+          valuation.priceAt = live.at;
+        }
+      }
+    }
     const inserted =
       parsed.side === 'transfer'
         ? 0
@@ -1495,6 +1857,7 @@ export function createApp(providerName: string, authDeps?: AuthDeps, warmDashboa
                 chain: wallet.chain,
                 amountUsd: valuation.amountUsd,
                 price: valuation.price,
+                tokenAmount: parsed.tokenAmount ?? null,
                 valuationSource: valuation.valuationSource,
                 priceAt: valuation.priceAt,
               },
@@ -1687,5 +2050,5 @@ export function createApp(providerName: string, authDeps?: AuthDeps, warmDashboa
     res.status(500).json({ error: message });
   });
 
-  return app;
+  return Object.assign(app, { missingDashboardSolFw: dashboard.missingDashboardSolFw });
 }

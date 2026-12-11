@@ -132,7 +132,7 @@ test('setupSweep prune preserves a fresh cache entry written by a mid-sweep add'
   const written = getSetupCacheEntry(NEW, CHAIN);
   assert.ok(written, 'early pass must have cached the mid-add CA (precondition)');
   assert.equal(written.t100_multiple, 1.5, 'cached entry carries the real derived columns');
-  assert.equal(getTokenState(NEW, CHAIN)?.genesis_bal, 120, 'early pass filled the row too');
+  assert.equal(getTokenState(NEW, CHAIN)?.t100_multiple, 1.5, 'early pass filled the row too');
 
   await sweep; // closing prune runs here
 

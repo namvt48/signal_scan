@@ -1,4 +1,4 @@
-// One series job per token, shared by first-add, chart fallback and sweeps.
+// One job per token and paid field, shared by first-add, chart fallback and sweeps.
 // Service speed is governed by the gateway, never by the refresh TTL.
 import { log } from './log.js';
 import type { Chain } from './shared/chain.js';
@@ -28,14 +28,16 @@ export function enqueueSetup(
   chain: Chain,
   priority: number,
   run: (signal: AbortSignal) => Promise<void>,
-  options: { timeoutMs?: number } = {},
+  options: { timeoutMs?: number; field?: 'series' | 'lf'; due?: boolean } = {},
 ): Promise<void> {
-  const key = `${chain}:${ca}`;
+  const key = `${chain}:${ca}:${options.field ?? 'series'}`;
   const existing = inFlight.get(key);
   if (existing) {
     log.debug('[setup-queue] job joined', { jobId: existing.jobId, ca, chain });
     return existing.promise;
   }
+  // Join an existing lease above even if it has made this field not due.
+  if (options.due === false) return Promise.resolve();
   const jobId = nextJobId++;
   const enqueuedAt = Date.now();
   let job!: Job;

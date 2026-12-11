@@ -2,7 +2,10 @@ import { allTokenStates, getDb, getAlertMetricObservations, getFomoApiBalanceSna
 import { buildTokenDetail } from './detail.js';
 import { balanceSeries } from './crawl.js';
 import { assemblePublicSignals, fomoUserStats, type TokenSignal } from './signals.js';
+import { config } from './config.js';
 import { GMGN_FW_CACHE_KIND, isGmgnFwCurrent, readCachedGmgnFw } from './gmgn-fw.js';
+import { SOLANA_FW_CACHE_KIND } from './solana-fw.js';
+import { EVM_FW_CACHE_KIND, getPreferredEvmFw, isPreferredEvmFwCurrent } from './evm-fw-policy.js';
 import { allTokenDescriptions, getTokenDescription, type TokenDescription } from './token-description.js';
 import type { AlertOrigin } from './alert-feed.js';
 import type { Chain } from './shared/chain.js';
@@ -72,36 +75,62 @@ function stateKey(signal: Pick<TokenSignal, 'ca' | 'chain'>): string {
   return `${signal.chain}:${signal.ca}`;
 }
 
+type FreshReading = HistoryPoint & { source?: typeof EVM_FW_CACHE_KIND };
+
+export function isPublicFreshCurrent(fw: FreshReading, chain: Chain, now: number): boolean {
+  return fw.source === EVM_FW_CACHE_KIND ? isPreferredEvmFwCurrent(chain, fw.t, now) : isGmgnFwCurrent(fw.t, now);
+}
+
+function exportFwSeries(signal: TokenSignal, now: number): TokenSignal['gmgnFw'] {
+  const fw = signal.gmgnFw;
+  // Dashboard signals may include native estimates; the public contract has no estimate marker.
+  if (fw?.supplyGapPct !== undefined || fw?.ageUpperPct !== undefined) return readCachedGmgnFw(getMetricPollCache(signal.ca, signal.chain, GMGN_FW_CACHE_KIND), now);
+  if (fw?.source !== EVM_FW_CACHE_KIND || isPreferredEvmFwCurrent(signal.chain, fw.updatedAt, now)) return fw;
+  if (signal.publicGmgnFwFallback !== undefined) return signal.publicGmgnFwFallback ?? undefined;
+  // A caller can supply dashboard signals instead of the full-history public projection.
+  return readCachedGmgnFw(getMetricPollCache(signal.ca, signal.chain, GMGN_FW_CACHE_KIND), now);
+}
+
 function latestFresh(
   gmgn: TokenSignal['gmgnFw'],
   nansenPct: number | null | undefined,
   nansenAt: number | null | undefined,
   now: number,
-): HistoryPoint | undefined {
+): FreshReading | undefined {
   const nansenValid = nansenPct != null && nansenPct >= 0 && nansenPct <= 100
     && nansenAt != null && Number.isSafeInteger(nansenAt) && nansenAt > 0 && nansenAt <= now;
   // Exact timestamp ties use the same precedence as the merged history.
   if (gmgn && Number.isSafeInteger(gmgn.updatedAt) && gmgn.updatedAt > 0 && gmgn.updatedAt <= now
-    && (!nansenValid || gmgn.updatedAt >= nansenAt)) {
-    return { t: gmgn.updatedAt, value: gmgn.pct };
+    && (gmgn.source === EVM_FW_CACHE_KIND || !nansenValid || gmgn.updatedAt >= nansenAt)) {
+    return { t: gmgn.updatedAt, value: gmgn.pct, ...(gmgn.source ? { source: gmgn.source } : {}) };
   }
   return nansenValid ? { t: nansenAt, value: nansenPct } : undefined;
 }
 
-function mergeFreshHistory(state: PublicExportState | undefined, signal: TokenSignal, latest: HistoryPoint | undefined, now: number): HistoryPoint[] {
+function mergeFreshHistory(state: PublicExportState | undefined, series: TokenSignal['gmgnFw'], latest: FreshReading | undefined, now: number): HistoryPoint[] {
   const merged = new Map<number, HistoryPoint>();
+  const cutoff = series?.source === EVM_FW_CACHE_KIND ? series.updatedAt : now;
   for (const point of points(state?.fresh_history_json ?? undefined)) {
-    if (point.t <= now && point.value >= 0 && point.value <= 100) merged.set(point.t, point);
+    if (point.t <= cutoff && point.value >= 0 && point.value <= 100) merged.set(point.t, point);
   }
-  for (const point of signal.gmgnFw?.history ?? []) {
+  for (const point of series?.history ?? []) {
+    if (point?.supplyGapPct !== undefined || point?.ageUpperPct !== undefined) continue;
     if (Number.isSafeInteger(point?.t) && point.t > 0 && point.t <= now
-      && Number.isFinite(point.value) && point.value >= 0 && point.value <= 100) merged.set(point.t, point);
+      && Number.isFinite(point.value) && point.value >= 0 && point.value <= 100) merged.set(point.t, { t: point.t, value: point.value });
   }
-  if (latest) merged.set(latest.t, latest);
+  if (latest) merged.set(latest.t, { t: latest.t, value: latest.value });
   return [...merged.values()].sort((a, b) => a.t - b.t);
 }
 
-export function readPublicFresh(state: TokenStateRow, now: number): HistoryPoint | undefined {
+export function readPublicFresh(state: TokenStateRow, now: number): FreshReading | undefined {
+  const evm = getPreferredEvmFw(state.ca, state.chain, now);
+  if (evm) return { t: evm.updatedAt, value: evm.pct, source: evm.source };
+  if (state.chain === 'sol' && config.solanaFwMode === 'prefer') {
+    const solana = readCachedGmgnFw(getMetricPollCache(state.ca, state.chain, SOLANA_FW_CACHE_KIND), now);
+    if (solana && solana.updatedAt <= now && now - solana.updatedAt < config.solanaFwIntervalMs) {
+      return { t: solana.updatedAt, value: solana.pct };
+    }
+  }
   const gmgn = readCachedGmgnFw(getMetricPollCache(state.ca, state.chain, GMGN_FW_CACHE_KIND), now);
   let nansenAt = state.fresh_updated_at;
   if (nansenAt == null && state.nansen_fresh_pct != null) {
@@ -118,14 +147,14 @@ export function readPublicFresh(state: TokenStateRow, now: number): HistoryPoint
   return latestFresh(gmgn, state.nansen_fresh_pct, nansenAt, now);
 }
 
-function signalFresh(signal: TokenSignal, state: PublicExportState | undefined, now: number): HistoryPoint | undefined {
+function signalFresh(signal: TokenSignal, state: PublicExportState | undefined, series: TokenSignal['gmgnFw'], now: number): FreshReading | undefined {
   const legacy = signal.publicLegacyNansenFresh;
-  return latestFresh(signal.gmgnFw, state?.nansen_fresh_pct,
+  return latestFresh(series, state?.nansen_fresh_pct,
     state?.fresh_updated_at ?? (legacy?.value === state?.nansen_fresh_pct ? legacy?.t : undefined), now);
 }
 
-function freshFields(fw: HistoryPoint | undefined, now: number): Pick<PublicToken['metrics'], 'fresh' | 'rawFresh' | 'freshCurrent' | 'freshUpdatedAt'> {
-  const freshCurrent = fw !== undefined && isGmgnFwCurrent(fw.t, now);
+function freshFields(fw: FreshReading | undefined, chain: Chain, now: number): Pick<PublicToken['metrics'], 'fresh' | 'rawFresh' | 'freshCurrent' | 'freshUpdatedAt'> {
+  const freshCurrent = fw !== undefined && isPublicFreshCurrent(fw, chain, now);
   return {
     fresh: freshCurrent ? fw.value : null, rawFresh: fw?.value ?? null,
     freshCurrent, freshUpdatedAt: fw?.t ?? null,
@@ -141,7 +170,8 @@ function toPublicToken(
 ): PublicToken {
   const state = states.get(stateKey(signal));
   const freshness = signal.dataUpdatedAt;
-  const fw = signalFresh(signal, state, now);
+  const series = exportFwSeries(signal, now);
+  const fw = signalFresh(signal, state, series, now);
   const desc = descriptions ? descriptions.get(stateKey(signal)) : getTokenDescription(signal.ca, signal.chain);
   return {
     id: signal.id, ca: signal.ca, chain: signal.chain, symbol: signal.symbol ?? null, tier: signal.tier,
@@ -165,9 +195,10 @@ function toPublicToken(
     },
     metrics: {
       score: signal.nansen.score, pass: { ...signal.nansen.pass },
-      ...freshFields(fw, now),
+      ...freshFields(fw, signal.chain, now),
       t100: signal.nansen.t100 ? { pct: signal.nansen.t100.pct, multiple: signal.nansen.t100.multiple ?? null } : null,
       lf: signal.nansen.lf ?? null,
+      ...(signal.nansen.lfDetails ? { lfDetails: signal.nansen.lfDetails } : {}),
       trackedHolding: state?.supply != null && state.supply > 0 ? signal.trackedHolding : null,
       trackedInflow: signal.trackedInflow,
       ...(signal.trackedInflowEstimated ? { trackedInflowEstimated: true } : {}),
@@ -182,7 +213,7 @@ function toPublicToken(
       : null,
     history: {
       marketCap: points(state?.market_cap_history_json ?? undefined), holders: points(state?.holders_history_json ?? undefined),
-      fresh: mergeFreshHistory(state, signal, fw, now), t100: t100Points(state?.t100_history_json ?? undefined),
+      fresh: mergeFreshHistory(state, series, fw, now), t100: t100Points(state?.t100_history_json ?? undefined),
     },
   };
 }
@@ -206,8 +237,8 @@ function completeSignals(
 function isCompleteSignal(signal: TokenSignal, state: TokenStateRow | undefined, now: number): boolean {
   if (!state?.symbol?.trim() || state.supply == null || state.price == null || state.price > 5
     || state.t100_multiple == null || state.genesis_bal == null) return false;
-  const fw = signalFresh(signal, state, now);
-  return fw !== undefined && isGmgnFwCurrent(fw.t, now);
+  const fw = signalFresh(signal, state, exportFwSeries(signal, now), now);
+  return fw !== undefined && isPublicFreshCurrent(fw, signal.chain, now);
 }
 
 export function exportToken(chain: Chain, ca: string, now = Date.now(), signals?: readonly TokenSignal[]): PublicToken | undefined {
@@ -270,10 +301,9 @@ export function exportTrackedTokenSnapshots(now = Date.now(), signals?: readonly
   const states = allTokenStates();
   const descriptions = allTokenDescriptions();
   const complete = completeSignals(selected, states, now);
-  return {
-    tokens: complete.map((signal) => toPublicToken(signal, states, now, descriptions)),
-    fomoTokens: complete.map((signal) => toPublicFomoToken(signal, states, now, descriptions)),
-  };
+  const tokens = complete.map((signal) => toPublicToken(signal, states, now, descriptions));
+  const fomoTokens = complete.map((signal, index) => ({ ...tokens[index]!, fomoUsers: signal.fomoUsers }));
+  return { tokens, fomoTokens };
 }
 
 export function exportFomoToken(chain: Chain, ca: string, now = Date.now(), signals?: readonly TokenSignal[]): PublicFomoToken | undefined {
@@ -295,6 +325,8 @@ export function exportTokenDetail(chain: Chain, ca: string, metrics: PublicToken
   return {
     ca: detail.ca, chain: detail.chain, price: detail.price, supply: detail.supply, holders: detail.holders,
     fresh, rawFresh, freshCurrent, freshUpdatedAt,
+    lf: metrics.lf,
+    ...(metrics.lfDetails ? { lfDetails: metrics.lfDetails } : {}),
     top100SupplyPct: detail.top100SupplyPct ?? null,
     medianHolderAmount: detail.medianHolderAmount ?? null,
     medianHolderUsd: detail.medianHolderUsd ?? null,
@@ -482,6 +514,7 @@ export function exportAlerts(
         capturedAt: item.snapshot.capturedAt, symbol: item.snapshot.symbol, marketCap: item.snapshot.marketCap,
         marketCapAt: item.snapshot.marketCapAt, freshPct: item.snapshot.freshPct,
         t100Multiple: item.snapshot.t100Multiple, lf: item.snapshot.lf,
+        ...(item.snapshot.t100HistoryWarning ? { t100HistoryWarning: item.snapshot.t100HistoryWarning } : {}),
         trackedHoldingPct: item.snapshot.trackedHoldingPct ?? null,
         iconUrl: iconPath(item.chain, item.ca),
         xHandle: state?.x_handle != null && state.x_handle !== '' ? state.x_handle : null,

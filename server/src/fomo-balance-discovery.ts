@@ -2,6 +2,8 @@ import {
   findFomoUserByHandle,
   getDb,
   getFomoApiRequestState,
+  listFomoApiRequestStates,
+  listFomoLatestTradeTimestamps,
   listFomoUsers,
   saveFomoApiRequestState,
   syncFomoApiBalancesSnapshot,
@@ -16,6 +18,19 @@ import { FOMO_BALANCE_FAILURES_BEFORE_QUARANTINE, saveFomoBalanceOutcome } from 
 
 const BATCH_SIZE = 4;
 const QUEUED = 'discovery_queued';
+const HOT_TRADE_WINDOW_MS = 24 * 60 * 60_000;
+const WARM_TRADE_WINDOW_MS = 7 * 24 * 60 * 60_000;
+const ACTIVE_BALANCE_REFRESH_MS = 60 * 60_000;
+const WARM_BALANCE_REFRESH_MS = 6 * 60 * 60_000;
+const COLD_BALANCE_REFRESH_MS = 12 * 60 * 60_000;
+
+function adaptiveBalanceRefreshMs(lastTradeAt: number | undefined, now: number): number {
+  if (lastTradeAt === undefined) return COLD_BALANCE_REFRESH_MS;
+  const idleMs = Math.max(0, now - lastTradeAt);
+  if (idleMs <= HOT_TRADE_WINDOW_MS) return ACTIVE_BALANCE_REFRESH_MS;
+  if (idleMs <= WARM_TRADE_WINDOW_MS) return WARM_BALANCE_REFRESH_MS;
+  return COLD_BALANCE_REFRESH_MS;
+}
 
 type RunSerialized = (userId: string, run: () => Promise<void>) => Promise<void>;
 let runSerialized: RunSerialized = async (_userId, run) => run();
@@ -61,17 +76,17 @@ function identityStillMatches(user: FomoUserRow): boolean {
 }
 
 
-async function discover(user: FomoUserRow): Promise<void> {
+async function discover(user: FomoUserRow, lastTradeAt?: number): Promise<string> {
   const current = findFomoUserByHandle(user.handle);
   if (current === undefined || current.id !== user.id || current.user_id !== user.user_id) {
     saveFomoBalanceOutcome(user.id, 'identity_changed', null, Date.now());
-    return;
+    return 'identity_changed';
   }
   const result = await fetchFomoBalances(user.user_id ?? user.handle);
   const fetchedAt = Date.now();
   if (!identityStillMatches(user)) {
     saveFomoBalanceOutcome(user.id, 'identity_changed', null, fetchedAt);
-    return;
+    return 'identity_changed';
   }
   if (result.outcome === 'success' && result.value !== null) {
     const rows: FomoPositionInput[] = result.value.map((p) => ({
@@ -91,13 +106,15 @@ async function discover(user: FomoUserRow): Promise<void> {
     await reconcileFomoBalancePositions(user.id, result.value, fetchedAt);
     if (!identityStillMatches(user)) {
       saveFomoBalanceOutcome(user.id, 'identity_changed', null, Date.now());
-      return;
+      return 'identity_changed';
     }
     syncFomoApiBalancesSnapshot(user.id, rows, fetchedAt, result.complete, getFomoSupportedChains());
-    saveFomoBalanceOutcome(user.id, result.complete ? 'success' : 'incomplete', null, fetchedAt);
-    return;
+    const refreshMs = adaptiveBalanceRefreshMs(lastTradeAt, fetchedAt);
+    saveFomoBalanceOutcome(user.id, result.complete ? 'success' : 'incomplete', null, fetchedAt, refreshMs);
+    return result.complete ? 'success' : 'incomplete';
   }
   saveFomoBalanceOutcome(user.id, result.outcome, result.retryAfterMs, fetchedAt);
+  return result.outcome;
 }
 
 /** One bounded fair pass; API failures and partial pages retain durable retry state. */
@@ -109,17 +126,26 @@ export async function fomoDiscoverySweep(): Promise<void> {
     const candidates = new Map<string, FomoUserRow>();
     for (const user of listFomoUsers()) candidates.set(user.id, user);
     for (const [id, user] of requested) candidates.set(id, user);
+    const states = listFomoApiRequestStates('balances');
+    const latestTrades = listFomoLatestTradeTimestamps();
     const eligible = [...candidates.values()]
       .filter((user) => {
-        const state = getFomoApiRequestState(user.id, 'balances');
-        return (requested.has(user.id) || state === undefined || state.last_outcome === QUEUED || state.next_eligible_at <= now)
-          && (state === undefined || state.next_eligible_at <= now);
+        const state = states.get(user.id);
+        const lastTrade = latestTrades.get(user.id);
+        const tradedSinceSuccess = state?.last_outcome === 'success'
+          && lastTrade !== undefined
+          && lastTrade > state.last_attempt_at
+          && (now - state.last_attempt_at) >= ACTIVE_BALANCE_REFRESH_MS;
+        return tradedSinceSuccess
+          || ((requested.has(user.id) || state === undefined || state.last_outcome === QUEUED || state.next_eligible_at <= now)
+            && (state === undefined || state.next_eligible_at <= now));
       })
-      .sort((a, b) => (getFomoApiRequestState(a.id, 'balances')?.last_attempt_at ?? 0)
-        - (getFomoApiRequestState(b.id, 'balances')?.last_attempt_at ?? 0) || a.id.localeCompare(b.id))
+      .sort((a, b) => (states.get(a.id)?.last_attempt_at ?? 0)
+        - (states.get(b.id)?.last_attempt_at ?? 0) || a.id.localeCompare(b.id))
       .slice(0, BATCH_SIZE);
-    await Promise.all(eligible.map(async (user) => {
+    for (const user of eligible) {
       requested.delete(user.id);
+      let stopBatch = false;
       await runSerialized(user.id, async () => {
         try {
           if (!identityStillMatches(user)) {
@@ -132,7 +158,10 @@ export async function fomoDiscoverySweep(): Promise<void> {
             next_eligible_at: Date.now(), consecutive_failures: before?.consecutive_failures ?? 0,
             last_outcome: 'discovery_running',
           });
-          await discover(user);
+          const discoverOutcome = await discover(user, latestTrades.get(user.id));
+          if (discoverOutcome === 'guard_blocked' || discoverOutcome === 'upstream_down' || discoverOutcome === 'rate_limited') {
+            stopBatch = true;
+          }
           const queued = requested.get(user.id);
           const outcome = getFomoApiRequestState(user.id, 'balances');
           if (queued !== undefined && identityStillMatches(queued)) {
@@ -152,7 +181,8 @@ export async function fomoDiscoverySweep(): Promise<void> {
           saveFomoBalanceOutcome(user.id, 'network_error', null, Date.now());
         }
       });
-    }));
+      if (stopBatch) break;
+    }
   } finally {
     running = false;
   }

@@ -32,7 +32,7 @@ import { gatewayClientFromEnv, GatewayClient, GW_GMGN_TOKEN_INFO_PATH } from '..
 import type { Chain } from '../shared/chain.js';
 import { validatedIconUrl } from './dexscreener.js';
 import type { AssetInfo } from './solana.js';
-import type { MetricKind, MetricPatch } from './provider.js';
+import { reportedVolume, type MetricKind, type MetricPatch } from './provider.js';
 
 export const GMGN_TOKEN_INFO_URL = 'https://openapi.gmgn.ai/v1/token/info';
 
@@ -84,8 +84,7 @@ export interface GmgnTokenInfoResponse {
  * Pure: a token/info response → MetricPatch. Only keys with real data are set —
  * a zero/absent reading is OMITTED so updateTokenMetrics' `excluded` write cannot
  * clobber a good last value with a meaningless 0 (unindexed mints answer code 0
- * with empty fields). Volumes are always emitted: on a valid row 0 is a reading,
- * not a gap.
+ * with empty fields). Explicit zero volume is a reading; an omitted window is not.
  */
 export function parseTokenInfo(json: GmgnTokenInfoResponse): MetricPatch {
   if ((json.code ?? 0) !== 0) {
@@ -118,10 +117,10 @@ export function parseTokenInfo(json: GmgnTokenInfoResponse): MetricPatch {
     ...(holders > 0 && Number.isFinite(fresh) && fresh >= 0 && fresh <= 1
       ? { gmgnFreshPct: Number((fresh * 100).toPrecision(15)) } // Keep decimal range boundaries stable after conversion.
       : {}),
-    volume24h: num(p.volume_24h),
-    buyVol24h: num(p.buy_volume_24h),
-    sellVol24h: num(p.sell_volume_24h),
-    volume1h: num(p.volume_1h),
+    volume24h: reportedVolume(p.volume_24h),
+    buyVol24h: reportedVolume(p.buy_volume_24h),
+    sellVol24h: reportedVolume(p.sell_volume_24h),
+    volume1h: reportedVolume(p.volume_1h),
     ...(created > 0 ? { deployedAt: created * 1000 } : {}),
     ...(sym !== '' ? { symbol: sym } : {}),
     ...(xHandle !== '' ? { xHandle } : {}),
@@ -179,6 +178,11 @@ export class GmgnMarketProvider implements GmgnProvider, GmgnIconProvider {
       ...(p.supply !== undefined ? { supply: p.supply } : {}),
       ...(p.price !== undefined ? { price: p.price } : {}),
     };
+  }
+
+  /** Critical-priority token/info refresh for live Telegram alerts. */
+  refreshTokenInfo(ca: string, chain: Chain): Promise<MetricPatch> {
+    return this.fetchTokenInfo(ca, chain, 0);
   }
 
   private fetchTokenInfo(ca: string, chain: Chain, priority: Priority): Promise<MetricPatch> {

@@ -21,7 +21,7 @@ const { kickToken, kickNansen, refreshSeries, setPollerDeps } = await import('..
 // Load after the environment setup above; log/config are captured at import time.
 const { enqueueSetup } = await import('../src/setup-queue.js');
 
-const CHAIN: Chain = 'sol';
+const CHAIN: Chain = 'base'; // Nansen exchange LF is an EVM-only path.
 const DAY = 86_400_000;
 const nextTurn = (): Promise<void> => new Promise((resolve) => setImmediate(resolve));
 
@@ -92,7 +92,7 @@ function seed(ca: string, deployedAt: number): void {
 
 const ingest = await import('../src/ingest.js');
 
-test('concurrent refreshSeries callers share one T100 and one LF request', async () => {
+test('a T100-only refresh in flight also serves full and T100-only joiners without swallowing LF', async () => {
   open(':memory:');
   loadSetupCache(cacheFile());
   const ca = 'CA-COORD-CONCURRENT';
@@ -120,12 +120,15 @@ test('concurrent refreshSeries callers share one T100 and one LF request', async
   };
   setPollerDeps(provider(deployedAt), null, flows);
 
-  const first = refreshSeries(ca, CHAIN);
+  const first = refreshSeries(ca, CHAIN, 't100');
   await requestStarted;
   const concurrent = refreshSeries(ca, CHAIN);
+  let chartReady = false;
+  const chart = refreshSeries(ca, CHAIN, 't100').then(() => { chartReady = true; });
   await nextTurn();
+  assert.equal(chartReady, false, 'chart fallback waits for the in-flight T100 despite its reserved gate');
   release();
-  await Promise.all([first, concurrent]);
+  await Promise.all([first, concurrent, chart]);
 
   assert.equal(t100Calls, 1, 'same-key refreshes must share the in-flight T100 request');
   assert.equal(lfCalls, 1, 'same-key refreshes must share the in-flight LF request');

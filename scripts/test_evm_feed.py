@@ -10,6 +10,7 @@ import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from io import BytesIO
 from typing import Any
 from urllib.error import HTTPError
@@ -43,6 +44,7 @@ def raw_log(frm, to, value, ca=TOKEN, tx=TX, block=990, idx=0):
         ],
         "data": "0x%064x" % value,
         "blockNumber": hex(block),
+        "blockHash": f"0x{block:064x}",
         "transactionHash": tx,
         "logIndex": hex(idx),
     }
@@ -144,8 +146,10 @@ class FakeEvm:
             if params[1]:
                 self.block_calls.append(number)
                 result = self.blocks.get(number, {"transactions": []})
+                if isinstance(result, dict):
+                    result = {"number": hex(number), "hash": f"0x{number:064x}", **result}
             else:
-                result = {"timestamp": hex(self.block_time)}
+                result = {"number": hex(number), "hash": f"0x{number:064x}", "timestamp": hex(self.block_time)}
         elif method == "eth_call":  # decimals()
             result = hex(self.decimals)
         else:
@@ -161,6 +165,8 @@ def _isolate(monkeypatch, tmp_path):
     feed._block_ts.clear()
     
     feed._trace_defer_logged.clear()
+    feed._progress_due.clear()
+    feed._retry_log_due.clear()
     feed.rpc_health_reset()
     monkeypatch.setattr(st_mod, "STATE_PATH", str(tmp_path / "evm_state.json"))
     monkeypatch.setattr(st_mod, "HEARTBEAT", str(tmp_path / "hb_evm"))
@@ -706,18 +712,18 @@ def test_disabled_logs_chain_uses_full_block_without_getlogs(monkeypatch, trades
     feed.backfill("bsc", [WALLET], st, {"conf": 1, "span": 4})
     assert fake.getlogs_calls == []
     assert fake.block_calls == [10]
-    assert st["evm"]["bsc"]["last_block"] == 10
+    assert st["evm"]["bsc"]["last_block"] == 1  # disabled is not scanned
     assert st["evm"]["bsc"]["last_tx_block"] == 10
 
 
-def test_disabled_tx_scan_chain_advances_without_block_calls(monkeypatch):
+def test_disabled_tx_scan_chain_preserves_its_last_real_cursor(monkeypatch):
     fake = FakeEvm(latest=10)
     use_fake(monkeypatch, fake)
     monkeypatch.setenv("EVM_TX_SCAN_DISABLED_CHAINS", "robinhood")
     st = {"evm": {"robinhood": {"last_block": 9, "last_tx_block": 5}}}
     feed.backfill("robinhood", [WALLET], st, {"conf": 1, "span": 4})
     assert fake.block_calls == []
-    assert st["evm"]["robinhood"]["last_tx_block"] == 10
+    assert st["evm"]["robinhood"]["last_tx_block"] == 5
 
 
 def test_poll_feed_bounds_backfill_for_each_chain(monkeypatch, trades):
@@ -1704,12 +1710,14 @@ def test_main_once_migrates_journal_and_stops_delivery_worker(monkeypatch, tmp_p
     emain.main()
     assert feed._journal is None
     assert fake.getlogs_calls
-    assert fake.block_calls == [9, 10, 11, 12]
+    assert fake.block_calls == [991, 992, 993, 9]  # three recent, one historical
     assert feed._journal is None
     store = Journal(str(tmp_path / "evm_watch_journal.sqlite3"))
     try:
-        assert store.state("base")["last_block"] == 993
-        assert store.state("base")["last_tx_block"] == 12
+        persisted = store.state("base")
+        assert persisted["last_block"] == 510
+        assert persisted["last_tx_block"] == 9
+        assert persisted["live_log_block"] == persisted["live_tx_block"] == 993
         assert "secret" not in (tmp_path / "evm_watch_journal.sqlite3").read_bytes().decode(
             "latin1", errors="ignore"
         )
@@ -1828,3 +1836,271 @@ def test_wss_handshake_failures_use_increasing_backoff(monkeypatch):
         asyncio.run(feed._ws_chain_loop("base", [WALLET], {}, {}, {}, None))
 
     assert backoffs == [2, 4]
+
+
+@contextmanager
+def journal_session(path):
+    store = Journal(str(path))
+    feed.configure_journal(store)
+    try:
+        yield store
+    finally:
+        feed.configure_journal(None)
+        store.close()
+
+
+def test_million_block_gap_services_live_and_archive_without_materializing(monkeypatch, tmp_path, capsys):
+    head = 10_696_211
+    old = "0x" + "cd" * 32
+    tx = {"hash": TX, "from": WALLET, "to": UNISWAP}
+    fake = FakeEvm(
+        latest=head + 7, block_time=int(time.time()) - 1,
+        logs=[raw_log(WALLET, POOL, 1, tx=old, block=11), raw_log(WALLET, POOL, 1, block=head)],
+        receipts={old: swap_receipt(), TX: swap_receipt()},
+        blocks={11: {"transactions": [{**tx, "hash": old}]}, head: {"transactions": [tx]}},
+    )
+    use_fake(monkeypatch, fake)
+    monkeypatch.setattr(feed.cl, "chunk_ranges", lambda *args: pytest.fail("materialized historical ranges"))
+    opts = {"conf": 8, "span": 4, "max_chunks": 2, "max_tx_blocks": 3}
+    with journal_session(tmp_path / "deep.sqlite") as store:
+        state = store.load_state({"evm": {"base": {"last_block": 10, "last_tx_block": 10}}})
+        assert not feed.backfill("base", [WALLET], state, opts)
+        assert {(a, b) for _, a, b in fake.getlogs_calls} == {(11, 14), (head - 3, head)}
+        assert fake.block_calls == [head - 1, head, 11]
+        cursor = store.state("base")
+        assert (cursor["last_block"], cursor["last_tx_block"]) == (14, 11)
+        assert (cursor["live_log_block"], cursor["live_tx_block"]) == (head, head)
+        rows = [item["payload"] for item in store.due(now=0)]
+        assert {(r["tx"], r["provenance"]) for r in rows} == {(old, "historical"), (TX, "cursor")}
+        assert len(rows) == 2 and sorted(fake.receipt_calls) == sorted((old, TX))
+        assert all(r["ts"] == fake.block_time * 1000 for r in rows)
+        assert not feed.backfill("base", [WALLET], state, opts)
+    output = capsys.readouterr().out
+    reports = [json.loads(line) for line in output.splitlines() if '"event":"evm_watcher_progress"' in line]
+    assert len(reports) == 1 and reports[0]["outcome"] == "backlog"
+    report = reports[0]
+    assert report["confirmed_head"] == head and report["duration_ms"] >= 0
+    for key, contiguous in (("logs", 14), ("tx", 11)):
+        lane = report["lanes"][key]
+        assert lane["backlog_blocks"] == head - contiguous and lane["live_backlog_blocks"] == 0
+        assert lane["mode"] == "separate" and lane["outcome"] == {"recent": "scanned", "contiguous": "scanned"}
+    assert all(secret not in output for secret in (TX, old, WALLET, "https://"))
+
+
+def test_restart_resumes_first_failed_live_work_not_a_new_head_anchor(monkeypatch, tmp_path):
+    clock = [100.0]
+    monkeypatch.setattr(feed.time, "time", lambda: clock[0])
+    fake = FakeEvm(latest=100, blocks={99: {"transactions": None}})
+    use_fake(monkeypatch, fake)
+    ranges = []
+    broken = True
+
+    def logs(chain, start, stop, wallets):
+        ranges.append((start, stop))
+        if start == 97 and broken:
+            raise RuntimeError("interrupted before the first recent log range")
+        return []
+
+    monkeypatch.setattr(feed, "_range_logs", logs)
+    opts = {"conf": 1, "span": 4, "max_chunks": 2, "max_tx_blocks": 4}
+    path = tmp_path / "restart.sqlite"
+    with journal_session(path) as store:
+        state = store.load_state({"evm": {"base": {"last_block": 0, "last_tx_block": 0}}})
+        assert not feed.backfill("base", [WALLET], state, opts)
+        saved = store.state("base")
+        assert saved["live_log_from"] == 97 and "live_log_block" not in saved
+        assert (saved["live_tx_from"], saved["live_tx_block"]) == (98, 98)
+        assert (saved["last_block"], saved["last_tx_block"]) == (4, 1)
+    broken = False
+    clock[0] += 2  # wait out the persisted transient retry deadline
+    fake.latest = 200
+    fake.blocks.clear()
+    ranges.clear()
+    fake.block_calls.clear()
+    with journal_session(path) as store:
+        assert not feed.backfill("base", [WALLET], store.load_state({}), opts)
+        assert ranges == [(97, 100), (5, 8)]
+        assert fake.block_calls == [99, 100, 101, 2]
+        saved = store.state("base")
+        assert (saved["live_log_block"], saved["live_tx_block"]) == (100, 101)
+        assert (saved["last_block"], saved["last_tx_block"]) == (8, 2)
+
+
+def test_one_unit_budget_alternates_after_restart_and_joins_without_duplicate(monkeypatch, tmp_path):
+    fake = FakeEvm(latest=34, logs=[raw_log(WALLET, POOL, 1, block=34)], receipts={TX: swap_receipt()},
+                   block_time=int(time.time()) - 1)
+    use_fake(monkeypatch, fake)
+    path = tmp_path / "fair.sqlite"
+    opts = {"conf": 1, "span": 1, "max_chunks": 1, "max_tx_blocks": 1}
+    with journal_session(path) as store:
+        state = store.load_state({"evm": {"base": {"last_block": 0, "last_tx_block": 0}}})
+        feed.backfill("base", [WALLET], state, opts)
+        assert fake.block_calls == [34]
+        item, = store.due(now=0)
+        store.ack(item["id"])
+    with journal_session(path) as store:
+        state = store.load_state({})
+        fake.latest += 1
+        feed.backfill("base", [WALLET], state, opts)
+        assert fake.block_calls[-1] == 1 and store.state("base")["live_tx_block"] == 34
+        fake.latest += 1
+        feed.backfill("base", [WALLET], state, opts)
+        assert fake.block_calls[-1] == 35 and store.state("base")["last_tx_block"] == 1
+        for _ in range(40):
+            if feed.backfill("base", [WALLET], state, opts):
+                break
+        assert store.state("base")["last_block"] == store.state("base")["last_tx_block"] == fake.latest
+        expected = set(range(1, fake.latest + 1))
+        assert set(fake.block_calls) == {start for _, start, _ in fake.getlogs_calls} == expected
+        assert store.stats() == {"pending": 0, "blocked": 0, "delivered": 1}
+        assert fake.receipt_calls == [TX]
+
+
+def test_archive_backoff_never_blocks_confirmed_live_lanes(monkeypatch, tmp_path, capsys):
+    clock = [100.0]
+    monkeypatch.setattr(feed.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(feed.time, "time", lambda: clock[0])
+    fake = FakeEvm(latest=100)
+    use_fake(monkeypatch, fake)
+    archive_attempts = []
+
+    def limited_archive(chain, start, stop, wallets):
+        if start < 50:
+            archive_attempts.append((start, stop))
+            if len(archive_attempts) == 1:
+                raise feed.RpcFeedError("secret upstream body", "local_budget", 120)
+        return []
+
+    monkeypatch.setattr(feed, "_range_logs", limited_archive)
+    opts = {"conf": 1, "span": 4, "max_chunks": 2, "max_tx_blocks": 3}
+    path = tmp_path / "quota.sqlite"
+    with journal_session(path) as store:
+        state = store.load_state({"evm": {"base": {"last_block": 0, "last_tx_block": 0}}})
+        assert not feed.backfill("base", [WALLET], state, opts)
+        assert store.state("base")["live_log_block"] == store.state("base")["live_tx_block"] == 100
+        assert store.state("base")["last_block"] == 0
+    with journal_session(path) as store:
+        state = store.load_state({})
+        for elapsed, height in ((60, 101), (119, 102)):
+            clock[0] = 100.0 + elapsed
+            fake.latest = height
+            assert not feed.backfill("base", [WALLET], state, opts)
+            cur = store.state("base")
+            assert cur["live_log_block"] == cur["live_tx_block"] == height
+            assert cur["last_block"] == 0 and archive_attempts == [(1, 4)]
+        assert cur["last_tx_block"] == 3
+        clock[0] += 1
+        feed.backfill("base", [WALLET], state, opts)
+        assert store.state("base")["last_block"] == 4
+        assert archive_attempts == [(1, 4), (1, 4)]
+    output = capsys.readouterr().out
+    assert "backoff_local_budget" in output and '"outcome":"partial"' in output
+    assert "secret upstream body" not in output
+
+
+def test_disabled_lane_reports_no_freshness(monkeypatch, capsys):
+    monkeypatch.setenv("EVM_TX_SCAN_DISABLED_CHAINS", "robinhood")
+    use_fake(monkeypatch, FakeEvm(latest=123))
+    state = {"evm": {"robinhood": {"last_tx_block": 10, "last_block": 121}}}
+    feed.backfill("robinhood", [WALLET], state, {"conf": 2, "span": 1})
+    report, = [json.loads(line) for line in capsys.readouterr().out.splitlines() if '"event":"evm_watcher_progress"' in line]
+    lane = report["lanes"]["tx"]
+    assert lane == {"mode": "disabled", "cursor": 10, "backlog_blocks": None, "live_from": None,
+                    "live_cursor": None, "live_backlog_blocks": None, "outcome": "disabled"}
+    assert report["lanes"]["logs"]["live_cursor"] == report["confirmed_head"] == 122
+
+
+def test_poll_rate_limit_does_not_hold_another_chains_cursor(monkeypatch):
+    healthy_scanned = threading.Event()
+    use_fake(monkeypatch, FakeEvm(latest=11))
+
+    def block_number(chain):
+        if chain == "base":
+            assert healthy_scanned.wait(timeout=2), "ETH was blocked behind Base"
+            raise feed.RpcFeedError("quota", "quota", 60)
+        return 11
+
+    original = feed._commit_scan
+
+    def mark(*args, **kwargs):
+        original(*args, **kwargs)
+        if args[0] == "eth":
+            healthy_scanned.set()
+
+    monkeypatch.setattr(feed, "block_number", block_number)
+    monkeypatch.setattr(feed, "_commit_scan", mark)
+    state = {"evm": {chain: {"last_block": 10, "last_tx_block": 10} for chain in ("base", "eth")}}
+    with pytest.raises(RuntimeError, match="poll failed for base: quota"):
+        feed.run_poll_feed({"base": [WALLET], "eth": [WALLET]}, state, {"conf": 1, "span": 1, "once": True})
+    assert state["evm"]["eth"]["last_tx_block"] == 11 and state["evm"]["base"]["last_block"] == 10
+
+
+def test_http_scan_continues_while_websocket_has_no_ready_endpoint(monkeypatch):
+    use_fake(monkeypatch, FakeEvm(latest=11))
+    monkeypatch.setitem(sys.modules, "websockets", object())
+    monkeypatch.setattr(feed, "wss_urls", lambda chain: ["wss://test.invalid"])
+    waiting = threading.Event()
+
+    def cooling(urls, method):
+        if waiting.is_set():
+            raise asyncio.CancelledError()  # bound this test even if reconciling regresses
+        waiting.set()
+        return []
+
+    monkeypatch.setattr(feed.rpc, "ready_urls", cooling)
+    monkeypatch.setattr(feed.rpc, "_next_retry", lambda *args: 1)
+    # HTTP uses its own transport readiness; no websocket client or network required.
+    monkeypatch.setattr(feed, "block_number", lambda chain: 11)
+    monkeypatch.setattr(feed, "_range_logs", lambda *args: [])
+    monkeypatch.setattr(feed, "evm_rpc", lambda *args: {"transactions": []})
+    state = {"evm": {"base": {"last_block": 10, "last_tx_block": 10}}}
+    scan = feed.backfill
+
+    def finish_tick(*args):
+        assert waiting.wait(timeout=1)
+        scan(*args)
+        raise asyncio.CancelledError()
+
+    monkeypatch.setattr(feed, "backfill", finish_tick)
+    with pytest.raises(asyncio.CancelledError):
+        feed.run_ws_feed({"base": [WALLET]}, state, {"conf": 1, "span": 1})
+    assert state["evm"]["base"]["last_block"] == state["evm"]["base"]["last_tx_block"] == 11
+
+
+def test_missing_header_keeps_durable_candidate_then_stale_tip_is_history(monkeypatch, tmp_path):
+    fake = FakeEvm(latest=40, logs=[raw_log(WALLET, POOL, 1, block=40)], receipts={TX: swap_receipt()})
+    use_fake(monkeypatch, fake)
+    rpc_call = feed.evm_rpc
+    missing = True
+
+    def header(chain, method, params):
+        if method == "eth_getBlockByNumber" and params[1] is False and missing:
+            return {}
+        return rpc_call(chain, method, params)
+
+    monkeypatch.setattr(feed, "evm_rpc", header)
+    with journal_session(tmp_path / "age.sqlite") as store:
+        state = store.load_state({})
+        feed.backfill("base", [WALLET], state, {"conf": 1, "span": 1})
+        assert store.stats()["pending"] == 0
+        queued, = store.pending_candidates("base", now=time.time() + 61)
+        assert queued["attempts"] == 1 and not store.seen("base", TX, queued["blockHash"])
+        missing = False
+        store.defer_candidate("base", TX, 40, queued["blockHash"], 0, increment_attempts=False)
+        feed.backfill("base", [WALLET], state, {"conf": 1, "span": 1})
+        item, = store.due(now=0)
+        assert item["payload"]["provenance"] == "historical" and item["payload"]["ts"] == BLOCK_TIME * 1000
+        assert store.seen("base", TX, queued["blockHash"])
+
+
+def test_due_retries_cannot_be_starved_by_unconfirmed_or_continuous_recent_work(monkeypatch, tmp_path):
+    processed = []
+    with journal_session(tmp_path / "receipts.sqlite") as store:
+        for height in (1, 7, 8, 9, 10, 99):
+            store.enqueue_candidate("base", f"candidate-{height}", height, "hash")
+        monkeypatch.setattr(feed, "process_tx", lambda chain, item, *a, **kw: processed.append(item["block"]))
+        feed._drain_candidates_locked("base", {WALLET}, 10, limit=1)
+        store.enqueue_candidate("base", "new-tip", 11, "hash")
+        feed._drain_candidates_locked("base", {WALLET}, 11, limit=1)
+        assert processed == [10, 1]
+        assert sorted(item["block"] for item in store.pending_candidates("base")) == [7, 8, 9, 11, 99]

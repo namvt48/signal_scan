@@ -263,6 +263,8 @@ The `history` arrays contain every snapshot currently retained for that CA; they
 
 `metrics.fresh` is the gated Fresh-wallet percentage the dashboard emits (`null` when the factor is hidden); `metrics.rawFresh` is the ungated measurement. `metrics.trackedInflow` is net USD over the trailing 24h (may be negative); `metrics.trackedInflowEstimated: true` marks a total containing historical OHLCV estimates, shown with `≈` on the dashboard. `metrics.trackedActivityAt` is the newest tracked buy/sell timestamp (`0` when none). `balanceRange` is `null` until balance snapshots exist, and each window is `null` independently. `iconUrl` is relative to the API origin; the dashboard serves `/api/token-avatar/...` publicly.
 
+For Solana, `metrics.lf` is the stored token amount, including zero and values outside the configured band; `metrics.pass.lf` reports the band test separately. When the on-chain worker supplied it, `metrics.lfDetails` includes the exact decimal `totalUnits`, `poolUnits`, `mayhemUnits`, exclusive cutoff (UTC epoch seconds), coverage and supporting evidence. Legacy values have no fabricated evidence. Missing LF is `null`; reading a token does not trigger collection.
+
 ### Token detail and balance chart
 
 ```text

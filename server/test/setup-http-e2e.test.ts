@@ -42,7 +42,7 @@ const { NANSEN_HOURLY_STATS_URL } = await import('../src/providers/nansen.js');
 const { createTestAuth } = await import('./auth-testkit.js');
 let adminAuthorization = '';
 
-const CHAIN: Chain = 'sol';
+const CHAIN: Chain = 'base'; // Nansen exchange LF is an EVM-only path.
 const CA1 = 'CA-HTTP-1';
 const CA2 = 'CA-HTTP-2';
 const CA3 = 'CA-HTTP-3';
@@ -215,8 +215,7 @@ test('POST /api/tracked-cas fills setup through the real route without waiting f
   await awaitRows([CA1]); // kickToken created the row (sync point)
   await earlySetupIdle(); // the early pass chained on kickToken has finished
 
-  // Ordering proof: refreshSeries no-ops without the row, so filled columns
-  // mean the pass ran AFTER the row existed — reached VIA the HTTP route.
+  // LF proves the HTTP-triggered pass saw the deployment time from token info.
   assertFilled(CA1);
   assert.ok(getSetupCacheEntry(CA1, CHAIN), 'the pass persisted a file-cache entry');
   assert.equal(exchangeFetches, 1, 'one LF fetch for the added CA');

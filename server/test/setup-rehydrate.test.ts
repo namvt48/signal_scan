@@ -133,7 +133,7 @@ function sampleEntry(now: number, deployedAt: number): SetupCacheEntry {
   };
 }
 
-test('fill-on-add: ONE setup pass fills the derived columns AND writes the file cache', async () => {
+test('Sol fill-on-add: ONE setup pass fills the T100 chart without calling the LF provider', async () => {
   const file = tempCacheFile();
   open(':memory:');
   loadSetupCache(file);
@@ -150,18 +150,18 @@ test('fill-on-add: ONE setup pass fills the derived columns AND writes the file 
   assert.ok(st, 'the seeded row must exist');
   assert.equal(st.t100_multiple, 1.5);
   assert.ok(Math.abs((st.t100_pct ?? 0) - 100 / 3) < 1e-9, `t100_pct=${st.t100_pct}`);
-  assert.equal(st.genesis_bal, 120, 'LF = the exchange chart leftmost');
+  assert.equal(st.genesis_bal, null, 'Sol LF does not come from the Nansen exchange chart');
   assert.equal(st.anchor_at, deployedAt);
-  assert.equal(flowsCalls, 2, 'one T100 primary + one exchange tgm/flows call');
+  assert.equal(flowsCalls, 1, 'T100 only');
   assert.equal(doorFetches, 0, 'the browser door is off the T100/LF path');
   const e = getSetupCacheEntry(CA, CHAIN);
   assert.ok(e, 'the pass must persist a file-cache entry');
   assert.equal(e.series.length, 3);
-  assert.equal(e.exchange.length, 2);
+  assert.deepEqual(e.exchange, []);
   assert.equal(e.window, '1W', 'a 2-day-old token needs a single 7-day chunk');
   assert.equal(e.series_from, deployedAt, 'the deploy-anchored window start');
   assert.equal(e.t100_multiple, 1.5);
-  assert.equal(e.genesis_bal, 120);
+  assert.equal(e.genesis_bal, undefined);
   assert.ok(getNansenSeries(CA, CHAIN, 'week').length >= 3, 'chart rows replayed into nansen_series');
   const raw = JSON.parse(readFileSync(file, 'utf8')) as { entries: unknown[] };
   assert.equal(raw.entries.length, 1, 'the entry reached disk');

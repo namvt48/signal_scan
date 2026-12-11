@@ -24,7 +24,7 @@ const { loadSetupCache, getSetupCacheEntry, putSetupCacheEntry, getSetupRetry, r
 const { DoorPool, setPoolForTest } = await import('../src/crawl.js');
 const { setPollerDeps, setupSweep } = await import('../src/poller.js');
 
-const CHAIN: Chain = 'sol';
+const CHAIN: Chain = 'base'; // Nansen exchange LF is an EVM-only path.
 const DONE = 'CA-RETRY-DONE';
 const TODO = 'CA-RETRY-TODO';
 const EMPTY = 'CA-RETRY-EMPTY';
@@ -235,6 +235,7 @@ test('a one-point chart does not complete T100 freshness and retries for a drawd
     assert.equal(seriesCalls, 1);
     assert.equal(getTokenState(ca, CHAIN)?.t100_multiple, null);
     assert.equal(getSetupCacheEntry(ca, CHAIN)?.series.length, 1, 'retain the partial chart points');
+    assert.equal(getSetupCacheEntry(ca, CHAIN)?.series_at, undefined, 'an incomplete chart has no T100 success time');
     const retry = getSetupRetry(ca, CHAIN, 'series');
     assert.equal(retry?.misses, 1);
     assert.equal(retry?.nextAt, now + 60_000, 'partial data uses the bounded retry floor');
@@ -248,6 +249,52 @@ test('a one-point chart does not complete T100 freshness and retries for a drawd
   } finally {
     Date.now = realNow;
   }
+});
+
+test('provider error and incomplete drawdown keep an old observation due across cache loss', async (t) => {
+  const ca = 'CA-T100-RETRY-OLD-VALUE';
+  open(':memory:');
+  const dir = mkdtempSync(join(tmpdir(), 't100-retry-old-'));
+  loadSetupCache(join(dir, 'initial.json'));
+  const start = Date.now();
+  let now = start;
+  t.mock.method(Date, 'now', () => now);
+  insertTrackedCa({ address: ca, chain: CHAIN, note: '' });
+  upsertTokenInfo(info(ca, start));
+  const oldAt = start - 2 * DAY;
+  updateTokenAnalytics(ca, CHAIN, { t100Multiple: 1.056 }, oldAt);
+  const calls = new Map<string, number>();
+  const provider = countingProvider(start, calls);
+  let attempts = 0;
+  setPollerDeps(provider, null, { tokenFlows: async (req) => {
+    if (req.label === 'exchange') return flowRows([[2, 120], [1, 130]], start);
+    attempts++;
+    if (attempts === 1) throw new Error('provider unavailable');
+    if (attempts === 2) return flowRows([[2, 900], [2, 900], [1, 0]], start);
+    if (attempts === 3) return flowRows([[2, 100], [1, Number.MIN_VALUE]], start); // finite rows, non-finite ratio
+    return flowRows([[2, 900], [1, 600]], start);
+  } });
+  const original = getTokenState(ca, CHAIN)!.t100_history_json;
+  for (let miss = 1; miss <= 3; miss++) {
+    await setupSweep(provider);
+    assert.equal(attempts, miss);
+    const gate = getMetricPollCache(ca, CHAIN, 't100')!;
+    assert.equal(gate.failure_count, miss);
+    assert.equal(gate.response_at, null, 'an old multiple cannot turn partial/missing data into a success');
+    assert.equal(getTokenState(ca, CHAIN)?.t100_history_json, original);
+    assert.equal(getTokenState(ca, CHAIN)?.genesis_bal, 120, 'LF can succeed while T100 fails');
+    assert.equal(getTokenState(ca, CHAIN)?.nansen_fresh_pct, 30, 'Fresh can succeed while T100 fails');
+    loadSetupCache(join(dir, `lost-${miss}.json`));
+    now = gate.next_allowed_at - 1;
+    await setupSweep(provider);
+    assert.equal(attempts, miss, 'durable retry stops repeated reads when the cache is missing');
+    now = gate.next_allowed_at;
+  }
+  await setupSweep(provider);
+  assert.equal(attempts, 4);
+  assert.equal(getMetricPollCache(ca, CHAIN, 't100')?.failure_count, 0);
+  assert.deepEqual(JSON.parse(getTokenState(ca, CHAIN)!.t100_history_json!).map((p: { t: number }) => p.t), [oldAt, now]);
+  assert.equal(getTokenState(ca, CHAIN)?.t100_multiple, 1.5);
 });
 
 test('missing T100 retries stay isolated by chain for the same CA', async () => {

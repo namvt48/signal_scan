@@ -14,15 +14,18 @@ interface Props {
 
 export function FreshWalletChart({ ca, symbol, fw, marketCapHistory = [] }: Props) {
   const allFactors = useAllFactors();
-  const staleLabel = fw?.current ? undefined : fw ? 'Stale' : 'Time unknown';
   return <div className="flex flex-col items-center">
     <MetricHistoryChart
       ca={ca}
       symbol={symbol}
       label="Fresh wallets"
       value={fw?.pct}
+      freshEstimate={fw}
+      showSupplyCoverage={allFactors}
       unit="percent"
       history={fw?.history ?? []}
+      // The dashboard already downsamples to real observations. Never average away their coverage.
+      maxPoints={Math.max(3, fw?.history.length ?? 0)}
       secondaryHistory={marketCapHistory}
       secondaryColor="#8b929a"
       secondaryDasharray="1 6"
@@ -34,10 +37,10 @@ export function FreshWalletChart({ ca, symbol, fw, marketCapHistory = [] }: Prop
       popupWidthScale={0.85}
       pointDetailClassName="text-lg"
       updatedAt={fw?.updatedAt}
-      showRefreshStatus={allFactors}
+      showRefreshStatus={allFactors || fw?.current === false}
       emptyMessage="No successful fresh-wallet history is available yet."
-      ariaLabel={fw ? `Fresh wallet metric${fw.current ? '' : ' stale'}` : 'Fresh wallet metric unavailable'}
+      ariaLabel={fw ? 'Fresh wallet metric' : 'Fresh wallet metric unavailable'}
     />
-    {allFactors && staleLabel && <span className="text-[9px] font-medium text-muted">{staleLabel}</span>}
+    {!fw && allFactors && <span className="text-[9px] font-medium text-muted">Time unknown</span>}
   </div>;
 }

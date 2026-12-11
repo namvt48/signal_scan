@@ -10,6 +10,7 @@ from contextlib import contextmanager
 
 
 CHAINS = ("base", "bsc", "robinhood", "eth")
+CURSOR_FIELDS = ("last_block", "last_tx_block", "live_log_block", "live_tx_block")
 
 
 class DeepReorgError(RuntimeError):
@@ -23,7 +24,7 @@ class Journal:
         self._db.row_factory = sqlite3.Row
         with self._lock:
             self._db.execute("PRAGMA journal_mode=WAL")
-            self._db.execute("PRAGMA synchronous=FULL")
+            self._db.execute("PRAGMA synchronous=NORMAL")
             self._db.execute("PRAGMA busy_timeout=30000")
             self._schema()
             self._migrate_trade_provenance()
@@ -62,6 +63,7 @@ class Journal:
           trace_wallets TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'pending',
           attempts INTEGER NOT NULL DEFAULT 0, next_at REAL NOT NULL DEFAULT 0,
           reason TEXT NOT NULL DEFAULT '',
+          provenance TEXT NOT NULL DEFAULT 'cursor',
           UNIQUE(chain,tx,block_hash));
         """)
         columns = {
@@ -71,6 +73,7 @@ class Journal:
             ("attempts", "INTEGER NOT NULL DEFAULT 0"),
             ("next_at", "REAL NOT NULL DEFAULT 0"),
             ("reason", "TEXT NOT NULL DEFAULT ''"),
+            ("provenance", "TEXT NOT NULL DEFAULT 'cursor'"),
         ):
             if name not in columns:
                 self._db.execute(f"ALTER TABLE candidates ADD COLUMN {name} {definition}")
@@ -163,12 +166,11 @@ class Journal:
                 ).fetchone()
                 existing = json.loads(row[0]) if row else {}
                 merged = {**existing, **cursor}
-                for field in ("last_block", "last_tx_block"):
+                # A snapshot from another worker must never undo a committed
+                # rewind or manufacture forward progress. Scans commit explicitly.
+                for field in CURSOR_FIELDS:
                     if field in existing:
-                        merged[field] = max(
-                            self._number(existing[field]),
-                            self._number(cursor.get(field, existing[field])),
-                        )
+                        merged[field] = existing[field]
                 if existing.get("recovery"):
                     merged["recovery"] = True
                 merged.pop("chunk_rpc", None)
@@ -178,6 +180,18 @@ class Journal:
                     (chain, self._json(merged)),
                 )
             db.execute("INSERT OR REPLACE INTO meta VALUES ('state',?)", (self._json(safe),))
+
+    def save_scan_options(self, chain, options):
+        """Persist this chain's origins/tuning, without writing another chain's snapshot."""
+        if any(key in CURSOR_FIELDS for key in options):
+            raise ValueError("scan progress requires a successful range commit")
+        with self._transaction() as db:
+            row = db.execute("SELECT value FROM cursors WHERE chain=?", (chain,)).fetchone()
+            cursor = json.loads(row[0]) if row else {}
+            cursor.update(options)
+            cursor.pop("chunk_rpc", None)
+            db.execute("INSERT OR REPLACE INTO cursors VALUES (?,?)", (chain, self._json(cursor)))
+
     @staticmethod
     def _block_identity(log):
         block = Journal._number(log.get("blockNumber", log.get("block", 0)))
@@ -186,6 +200,18 @@ class Journal:
 
     def _halt(self, db, chain, reason):
         db.execute("INSERT OR REPLACE INTO halts VALUES (?,?)", (chain, reason))
+
+    def _rewind_cursors(self, db, chain, ancestor):
+        row = db.execute("SELECT value FROM cursors WHERE chain=?", (chain,)).fetchone()
+        if not row:
+            return
+        cursor = json.loads(row[0])
+        for field in CURSOR_FIELDS:
+            if field in cursor:
+                cursor[field] = min(self._number(cursor[field]), ancestor)
+        if ancestor == 0:
+            cursor["recovery"] = True
+        db.execute("UPDATE cursors SET value=? WHERE chain=?", (self._json(cursor), chain))
 
     def record_log(self, chain, log):
         block, block_key = self._block_identity(log)
@@ -196,6 +222,7 @@ class Journal:
                 delivered = db.execute("SELECT id FROM outbox WHERE chain=? AND tx=? AND block=? AND delivered=1", (chain, tx, block)).fetchone()
                 if delivered:
                     self._halt(db, chain, "removed delivered event")
+                    self._rewind_cursors(db, chain, max(0, block - 1))
                     raise DeepReorgError(f"delivered event removed on {chain}")
                 db.execute("DELETE FROM candidates WHERE chain=? AND tx=? AND block=? AND status='pending'", (chain, tx, block))
                 db.execute("DELETE FROM inbox WHERE chain=? AND tx=? AND block=? AND status='pending'", (chain, tx, block))
@@ -225,27 +252,35 @@ class Journal:
     def mark_tx(self, chain, tx, block, block_hash=""):
         with self._transaction() as db:
             db.execute("INSERT OR IGNORE INTO processed VALUES (?,?,?,?)", (chain, tx, self._number(block), block_hash or ""))
-    def enqueue_candidate(self, chain, tx_hash, block, block_hash="", transaction=None, trace_wallets=()):
-        block_num = self._number(block)
-        tx_json = self._json(transaction) if transaction is not None else None
-        with self._transaction() as db:
-            row = db.execute("SELECT trace_wallets,transaction_json FROM candidates WHERE chain=? AND tx=? AND block_hash=?", (chain, tx_hash, block_hash or "")).fetchone()
-            wallets = set(json.loads(row[0])) if row else set()
-            wallets.update(str(wallet) for wallet in trace_wallets)
-            stored_tx = tx_json or (row[1] if row else None)
-            db.execute("""INSERT INTO candidates(chain,tx,block,block_hash,transaction_json,trace_wallets)
-                VALUES(?,?,?,?,?,?) ON CONFLICT(chain,tx,block_hash) DO UPDATE SET
-                trace_wallets=excluded.trace_wallets,transaction_json=COALESCE(excluded.transaction_json,candidates.transaction_json)""",
-                (chain, tx_hash, block_num, block_hash or "", stored_tx, self._json(sorted(wallets))))
+    def _put_candidate(self, db, chain, tx, block, block_hash, transaction, trace_wallets, provenance):
+        if provenance not in ("cursor", "historical"):
+            raise ValueError("invalid candidate provenance")
+        identity = (chain, tx, block_hash or "")
+        row = db.execute(
+            "SELECT trace_wallets FROM candidates WHERE chain=? AND tx=? AND block_hash=?", identity
+        ).fetchone()
+        wallets = set(json.loads(row[0])) if row else set()
+        wallets.update(str(wallet) for wallet in trace_wallets)
+        db.execute("""INSERT INTO candidates(chain,tx,block_hash,block,transaction_json,trace_wallets,provenance)
+            VALUES(?,?,?,?,?,?,?) ON CONFLICT(chain,tx,block_hash) DO UPDATE SET
+            trace_wallets=excluded.trace_wallets,
+            transaction_json=COALESCE(excluded.transaction_json,candidates.transaction_json)""",
+            (*identity, self._number(block), self._json(transaction) if transaction is not None else None,
+             self._json(sorted(wallets)), provenance))
 
-    def pending_candidates(self, chain, limit=500, now=None):
+    def enqueue_candidate(self, chain, tx_hash, block, block_hash="", transaction=None, trace_wallets=(), provenance="cursor"):
+        with self._transaction() as db:
+            self._put_candidate(db, chain, tx_hash, block, block_hash, transaction, trace_wallets, provenance)
+
+    def pending_candidates(self, chain, limit=500, now=None, confirmed_through=None, oldest=False):
         current = time.time() if now is None else now
+        order = "block,id" if oldest else "block DESC,id DESC"
         with self._lock:
             rows = self._db.execute(
-                """SELECT tx,block,block_hash,transaction_json,trace_wallets,attempts,reason
-                   FROM candidates WHERE chain=? AND status='pending' AND next_at<=?
-                   ORDER BY block DESC,id DESC LIMIT ?""",
-                (chain, current, max(0, limit)),
+                f"""SELECT tx,block,block_hash,transaction_json,trace_wallets,attempts,reason,provenance
+                   FROM candidates WHERE chain=? AND status='pending' AND next_at<=? AND block<=?
+                   ORDER BY {order} LIMIT ?""",
+                (chain, current, (1 << 63) - 1 if confirmed_through is None else confirmed_through, max(0, limit)),
             ).fetchall()
         return [
             {
@@ -256,6 +291,7 @@ class Journal:
                 "trace_wallets": json.loads(row[4]),
                 "attempts": row[5],
                 "reason": row[6],
+                "provenance": row[7],
             }
             for row in rows
         ]
@@ -282,50 +318,72 @@ class Journal:
         with self._transaction() as db:
             db.execute("UPDATE candidates SET status='done' WHERE chain=? AND tx=? AND block=? AND block_hash=?", (chain, tx_hash, self._number(block), block_hash or ""))
 
+    def archive_candidate(self, chain, tx_hash, block, block_hash="", reason=""):
+        with self._transaction() as db:
+            db.execute(
+                """UPDATE candidates SET status='archived', reason=?
+                   WHERE chain=? AND tx=? AND block=? AND block_hash=? AND status='pending'""",
+                (str(reason)[:160], chain, tx_hash, self._number(block), block_hash or ""),
+            )
+
+    def prune_chain(self, chain, confirmed_through, block_window=50_000):
+        """Remove old completed cache/inbox/candidate rows far behind confirmed_through."""
+        if confirmed_through is None:
+            return 0
+        cutoff = self._number(confirmed_through) - max(1, int(block_window))
+        if cutoff <= 0:
+            return 0
+        with self._transaction() as db:
+            deleted = 0
+            deleted += db.execute(
+                "DELETE FROM cache WHERE chain=? AND block<?", (chain, cutoff)
+            ).rowcount
+            deleted += db.execute(
+                "DELETE FROM inbox WHERE chain=? AND status!='pending' AND block<?",
+                (chain, cutoff),
+            ).rowcount
+            deleted += db.execute(
+                "DELETE FROM candidates WHERE chain=? AND status IN ('done','archived') AND block<?",
+                (chain, cutoff),
+            ).rowcount
+            return deleted
+
     def advance_candidate_block(self, chain, candidates, block, field="last_tx_block"):
         """Atomically persist block candidates and advance its cursor."""
-        if field not in ("last_block", "last_tx_block"):
+        if field not in CURSOR_FIELDS:
             raise ValueError("unsupported cursor field")
         with self._transaction() as db:
             for candidate in candidates:
-                tx_hash = str(candidate["tx"])
-                block_hash = str(candidate.get("blockHash") or "")
-                block_num = self._number(candidate.get("block", block))
-                tx_json = self._json(candidate["transaction"]) if candidate.get("transaction") is not None else None
-                row = db.execute("SELECT trace_wallets,transaction_json FROM candidates WHERE chain=? AND tx=? AND block_hash=?", (chain, tx_hash, block_hash)).fetchone()
-                wallets = set(json.loads(row[0])) if row else set()
-                wallets.update(str(wallet) for wallet in candidate.get("trace_wallets", ()))
-                stored_tx = tx_json or (row[1] if row else None)
-                db.execute("""INSERT INTO candidates(chain,tx,block,block_hash,transaction_json,trace_wallets)
-                    VALUES(?,?,?,?,?,?) ON CONFLICT(chain,tx,block_hash) DO UPDATE SET
-                    trace_wallets=excluded.trace_wallets,transaction_json=COALESCE(excluded.transaction_json,candidates.transaction_json)""",
-                    (chain, tx_hash, block_num, block_hash, stored_tx, self._json(sorted(wallets))))
-            row = db.execute("SELECT value FROM cursors WHERE chain=?", (chain,)).fetchone()
-            cursor = json.loads(row[0]) if row else {}
-            cursor[field] = max(self._number(cursor.get(field, 0)), self._number(block))
-            db.execute("INSERT OR REPLACE INTO cursors VALUES (?,?)", (chain, self._json(cursor)))
-            state_row = db.execute("SELECT value FROM meta WHERE key='state'").fetchone()
-            state = json.loads(state_row[0]) if state_row else {"evm": {}}
-            state.setdefault("evm", {})[chain] = cursor
-            db.execute("INSERT OR REPLACE INTO meta VALUES ('state',?)", (self._json(state),))
+                self._put_candidate(
+                    db, chain, str(candidate["tx"]), candidate.get("block", block),
+                    candidate.get("blockHash"), candidate.get("transaction"),
+                    candidate.get("trace_wallets", ()), candidate.get("provenance", "cursor"),
+                )
+            return self._advance(db, chain, field, block)
+
     def record_candidates_and_advance(self, chain, candidates, field, block):
         return self.advance_candidate_block(chain, candidates, block, field)
 
     def advance_cursor(self, chain, field, block):
-        if field not in ("last_block", "last_tx_block"):
+        if field not in CURSOR_FIELDS:
             raise ValueError("unsupported cursor field")
-        target = self._number(block)
         with self._transaction() as db:
-            row = db.execute("SELECT value FROM cursors WHERE chain=?", (chain,)).fetchone()
-            cursor = json.loads(row[0]) if row else {}
-            cursor[field] = max(self._number(cursor.get(field, 0)), target)
-            if field == "last_block":
-                cursor.pop("recovery", None)
-            db.execute("INSERT OR REPLACE INTO cursors VALUES (?,?)", (chain, self._json(cursor)))
-            state_row = db.execute("SELECT value FROM meta WHERE key='state'").fetchone()
-            state = json.loads(state_row[0]) if state_row else {"evm": {}}
-            state.setdefault("evm", {})[chain] = cursor
-            db.execute("INSERT OR REPLACE INTO meta VALUES ('state',?)", (self._json(state),))
+            return self._advance(db, chain, field, block)
+
+    def _advance(self, db, chain, field, block):
+        row = db.execute("SELECT value FROM cursors WHERE chain=?", (chain,)).fetchone()
+        cursor = json.loads(row[0]) if row else {}
+        target = self._number(block)
+        cursor[field] = max(self._number(cursor.get(field)), target)
+        if field == "last_block":
+            cursor.pop("recovery", None)
+        for contiguous, anchor, live in (("last_block", "live_log_from", "live_log_block"),
+                                         ("last_tx_block", "live_tx_from", "live_tx_block")):
+            if field == contiguous and anchor in cursor and target >= cursor[anchor]:
+                # Both lanes have reached this interval through real discovery.
+                cursor[live] = max(self._number(cursor.get(live)), target)
+        db.execute("INSERT OR REPLACE INTO cursors VALUES (?,?)", (chain, self._json(cursor)))
+        return cursor
 
     def state(self, chain):
         with self._lock:
@@ -363,36 +421,17 @@ class Journal:
     def rewind(self, chain, block):
         ancestor = self._number(block)
         with self._transaction() as db:
+            self._rewind_cursors(db, chain, ancestor)
             delivered = db.execute("SELECT id FROM outbox WHERE chain=? AND block>? AND delivered=1 LIMIT 1", (chain, ancestor)).fetchone()
             if delivered:
                 self._halt(db, chain, "delivered event invalidated by reorg")
-                row = db.execute("SELECT value FROM cursors WHERE chain=?", (chain,)).fetchone()
-                if row:
-                    cursor = json.loads(row[0])
-                    for key in ("last_block", "last_tx_block"):
-                        if key in cursor:
-                            cursor[key] = min(self._number(cursor[key]), ancestor)
-                    db.execute("UPDATE cursors SET value=? WHERE chain=?", (self._json(cursor), chain))
                 raise DeepReorgError(f"reorg crossed delivered event on {chain}")
-            db.execute("DELETE FROM candidates WHERE chain=? AND block>? AND status='pending'", (chain, ancestor))
+            db.execute("DELETE FROM candidates WHERE chain=? AND block>?", (chain, ancestor))
             db.execute("DELETE FROM inbox WHERE chain=? AND block>?", (chain, ancestor))
             db.execute("DELETE FROM outbox WHERE chain=? AND block>? AND delivered=0", (chain, ancestor))
             db.execute("DELETE FROM cache WHERE chain=? AND block>?", (chain, ancestor))
             db.execute("DELETE FROM processed WHERE chain=? AND block>?", (chain, ancestor))
             db.execute("DELETE FROM headers WHERE chain=? AND height>?", (chain, ancestor))
-            row = db.execute("SELECT value FROM cursors WHERE chain=?", (chain,)).fetchone()
-            if row:
-                cursor = json.loads(row[0])
-                for key in ("last_block", "last_tx_block"):
-                    if key in cursor:
-                        cursor[key] = min(self._number(cursor[key]), ancestor)
-                if ancestor == 0:
-                    cursor["recovery"] = True
-                db.execute("UPDATE cursors SET value=? WHERE chain=?", (self._json(cursor), chain))
-                state = db.execute("SELECT value FROM meta WHERE key='state'").fetchone()
-                if state:
-                    value = json.loads(state[0]); value.setdefault("evm", {})[chain] = cursor
-                    db.execute("UPDATE meta SET value=? WHERE key='state'", (self._json(value),))
 
     def halted(self, chain):
         with self._lock:

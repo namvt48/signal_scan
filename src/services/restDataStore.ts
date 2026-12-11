@@ -5,6 +5,7 @@
 import type { BalanceChart, CaSearchResult, Chain, FomoUser, PeriodicScanSettings, Settings, SettingsPatch, TelegramAlertRules, Tier, TokenDescription, TokenDetail, TokenSignal, Wallet } from '../types';
 import type { DataStore, DashboardCaPage, FomoImportRow, ImportResult, ImportRow, SignalPage, SignalSelection, SignalSelectionQuery, SignalView, WalletWriteInput, WalletWritePatch } from './dataStore';
 import { byHandle, byName } from './sort';
+import { parseFomoUserWallets } from './fomoUserWallets';
 
 const BASE = `${import.meta.env.VITE_API_BASE}/api`;
 
@@ -34,11 +35,14 @@ async function getTokenDescription(ca: string, chain: Chain): Promise<TokenDescr
 
 // Auth bridge, set once by AuthProvider. Keeping it here (rather than importing the
 // auth module) means the data layer never depends on React/Firebase.
-let tokenGetter: () => Promise<string | null> = async () => null;
+let tokenGetter: (forceRefresh?: boolean) => Promise<string | null> = async () => null;
 let onUnauthorized: () => void = () => {};
 
 /** Wired by AuthProvider: supplies the bearer token and reacts to a 401. */
-export function setAuthBridge(getToken: () => Promise<string | null>, handleUnauthorized: () => void): void {
+export function setAuthBridge(
+  getToken: (forceRefresh?: boolean) => Promise<string | null>,
+  handleUnauthorized: () => void,
+): void {
   tokenGetter = getToken;
   onUnauthorized = handleUnauthorized;
 }
@@ -60,11 +64,18 @@ async function request<T>(path: string, init?: RequestInit, notFoundValue?: T): 
 }
 
 async function authenticatedFetch(url: string, init?: RequestInit): Promise<Response> {
-  const token = await tokenGetter();
-  return fetch(url, {
-    ...init,
-    headers: { ...(init?.headers ?? {}), ...(token ? { Authorization: `Bearer ${token}` } : {}) },
-  });
+  const doFetch = (token: string | null) =>
+    fetch(url, {
+      ...init,
+      headers: { ...(init?.headers ?? {}), ...(token ? { Authorization: `Bearer ${token}` } : {}) },
+    });
+
+  const res = await doFetch(await tokenGetter(false));
+  if (res.status !== 401) return res;
+
+  // Retry once with a force-refreshed ID token before treating 401 as a dead session.
+  const freshToken = await tokenGetter(true).catch(() => null);
+  return freshToken ? doFetch(freshToken) : res;
 }
 
 export function requestTokenDetail(chain: string, ca: string): Promise<TokenDetail | null> {
@@ -119,6 +130,14 @@ export const restDataStore: DataStore = {
   async listFomoUsers(): Promise<FomoUser[]> {
     const users = await request<FomoUser[]>('/fomo-users');
     return users.slice().sort(byHandle);
+  },
+
+  async listFomoUserWallets(id) {
+    return parseFomoUserWallets(await request(`/fomo-users/${encodeURIComponent(id)}/wallets`));
+  },
+
+  async addFomoUserWallet(id, wallet) {
+    return parseFomoUserWallets(await request(`/fomo-users/${encodeURIComponent(id)}/wallets`, json('POST', wallet)));
   },
 
   async addFomoUser(input: Omit<FomoUser, 'id'>): Promise<FomoUser> {
@@ -216,6 +235,13 @@ export const restDataStore: DataStore = {
   async setNote(ca: string, chain: Chain, note: string): Promise<void> {
     await request<{ ca: string; chain: Chain; note: string }>(
       `/tokens/${encodeURIComponent(chain)}/${encodeURIComponent(ca)}/note`,
+      json('PUT', { note }),
+    );
+  },
+
+  async setVisionNote(ca: string, chain: Chain, note: string): Promise<void> {
+    await request<{ ca: string; chain: Chain; visionNote: string }>(
+      `/tokens/${encodeURIComponent(chain)}/${encodeURIComponent(ca)}/vision-note`,
       json('PUT', { note }),
     );
   },

@@ -18,8 +18,8 @@
 import type { Chain } from '../shared/chain.js';
 import { chainSlugs } from '../shared/chain-slugs.js';
 import { EvmRpcClient } from './evm.js';
-import { solanaRpcEndpoints, SolanaRpcClient, type AssetInfo } from './solana.js';
-import type { MarketDataProvider, MetricKind, MetricPatch, TokenInfo, WalletActivity, WalletTokenHolding } from './provider.js';
+import { getSharedSolanaRpc, SolanaRpcClient, TOKEN_PROGRAM_IDS, type AssetInfo } from './solana.js';
+import { reportedVolume, type MarketDataProvider, type MetricKind, type MetricPatch, type TokenInfo, type WalletActivity, type WalletTokenHolding } from './provider.js';
 import { log, timed } from '../log.js';
 import { gatewayClientFromEnv, GatewayClient, GW_NANSEN_CREDIT_PATH } from '../gateway-client.js';
 import { HttpError, type Priority } from '../ratelimit/types.js';
@@ -216,7 +216,10 @@ interface VolumeDetailsRow {
 export function parseVolumeDetails(json: unknown): { buy: number; sell: number } {
   const row = (json as { data?: VolumeDetailsRow[] } | null)?.data?.[0];
   if (!row) throw new Error('nansen volume-details: no row');
-  return { buy: num(row.buyVolumeUsdRecent), sell: num(row.sellVolumeUsdRecent) };
+  const buy = reportedVolume(row.buyVolumeUsdRecent);
+  const sell = reportedVolume(row.sellVolumeUsdRecent);
+  if (buy === undefined || sell === undefined) throw new Error('nansen volume-details: incomplete 24h volume');
+  return { buy, sell };
 }
 
 interface HoldersGiniRow {
@@ -561,7 +564,7 @@ export class NansenMarketProvider implements MarketDataProvider {
     private readonly trackedCas: () => readonly { address: string; chain: Chain }[],
     // Default builds the client from SOLANA_RPC_URL/RPC_HTTP; injectable so
     // tests can point it at a stub endpoint.
-    private readonly solanaRpc: SolanaRpcClient = new SolanaRpcClient(solanaRpcEndpoints()),
+    private readonly solanaRpc: SolanaRpcClient = getSharedSolanaRpc(),
     // Default builds from BASE_RPC_URL/BSC_RPC_URL + keyless fallback; injectable
     // so tests can point it at stub endpoints.
     private readonly evmRpc: EvmRpcClient = new EvmRpcClient(),
@@ -655,13 +658,13 @@ export class NansenMarketProvider implements MarketDataProvider {
     return {
       ca,
       chain,
-      price: base.price ?? 0,
+      price: base.price,
       holders,
-      volume24h: vol.volume24h ?? 0,
-      buyVol24h: vol.buyVol24h ?? 0,
-      sellVol24h: vol.sellVol24h ?? 0,
+      volume24h: vol.volume24h,
+      buyVol24h: vol.buyVol24h,
+      sellVol24h: vol.sellVol24h,
       ...(vol.volume1h !== undefined ? { volume1h: vol.volume1h } : {}),
-      marketCap: base.marketCap ?? 0,
+      marketCap: base.marketCap,
       liquidity: base.liquidity ?? 0,
       supply: base.supply ?? 0,
       ...(base.deployedAt !== undefined ? { deployedAt: base.deployedAt } : {}),
@@ -713,6 +716,14 @@ export class NansenMarketProvider implements MarketDataProvider {
   async walletTokenHoldings(wallet: string, chain: Chain, cas?: readonly string[]): Promise<WalletTokenHolding[]> {
     const wanted = cas ?? this.trackedCas().filter((c) => c.chain === chain).map((c) => c.address);
     if (chain !== 'sol') return this.evmRpc.walletTokenHoldings(wallet, chain, wanted);
+    if (wanted.length > 2) {
+      const amounts = new Map<string, number>();
+      for (const program of TOKEN_PROGRAM_IDS) {
+        const holdings = await this.solanaRpc.getTokenAccountsByOwner(wallet, program);
+        for (const [ca, amount] of holdings) amounts.set(ca, (amounts.get(ca) ?? 0) + amount);
+      }
+      return wanted.map((ca) => ({ ca, amount: amounts.get(ca) ?? 0 }));
+    }
     const rows: WalletTokenHolding[] = [];
     for (const ca of wanted) {
       // Sum on the (rare) chance the wallet owns more than one account of this

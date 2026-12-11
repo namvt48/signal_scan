@@ -4,7 +4,8 @@ import { once } from 'node:events';
 import type { Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { createApp } from '../src/api.js';
-import { getDb, open } from '../src/db.js';
+import { config } from '../src/config.js';
+import { getDb, open, saveMetricPollResponse } from '../src/db.js';
 import { cacheGmgnFw } from '../src/gmgn-fw.js';
 import { createTestAuth } from './auth-testkit.js';
 
@@ -61,6 +62,7 @@ test('authenticated dashboard detail returns persisted metrics and holder rows',
   );
   assert.equal(detail.gmgnFreshCurrent, true);
   assert.equal(detail.freshSupplyPct, undefined);
+  assert.equal('gmgnFreshSupplyGapPct' in detail, false);
   assert.deepEqual(detail.top100[0], {
     address: 'holder-one',
     percentOwnership: 30,
@@ -85,4 +87,28 @@ test('dashboard detail endpoints require authentication and validate chain', asy
   assert.equal((await fetch(`${base}/api/tokens/sol/${CA}/balance-chart`)).status, 401);
   const invalid = await fetch(`${base}/api/tokens/not-a-chain/${CA}/detail`, { headers: { authorization: viewer } });
   assert.equal(invalid.status, 400);
+});
+
+test('authenticated detail labels a native estimate instead of serving a bare percentage', async t => {
+  const mode = config.solanaFwMode;
+  t.after(() => { config.solanaFwMode = mode; });
+  config.solanaFwMode = 'prefer';
+  const now = Date.now() - 1; // Both successive snapshots are in the past when the route reads them.
+  saveMetricPollResponse(CA, 'sol', 'solanaFw', now, now, { history: [], unresolvedSupplyPct: 0,
+    estimatedHistory: [{ t: now, value: 10, supplyGapPct: 1.25 }] });
+  const response = await fetch(`${base}/api/tokens/sol/${CA}/detail`, { headers: { authorization: viewer } });
+  assert.equal(response.status, 200);
+  const detail = await response.json() as { gmgnFreshPct: number; gmgnFreshSupplyGapPct?: number };
+  assert.equal(detail.gmgnFreshPct, 10);
+  assert.equal(detail.gmgnFreshSupplyGapPct, 1.25);
+  const age = { unresolvedSupplyPct: 0.0099, ageUpperPct: 10.01, supplyGapPct: 1 };
+  saveMetricPollResponse(CA, 'sol', 'solanaFw', now + 1, now + 1, { history: [], pct: 10, ...age,
+    estimatedHistory: [{ t: now + 1, value: 10, ...age }] });
+  const ageResponse = await fetch(`${base}/api/tokens/sol/${CA}/detail`, { headers: { authorization: viewer } });
+  assert.equal(ageResponse.status, 200);
+  const ageDetail = await ageResponse.json();
+  assert.equal(ageDetail.gmgnFreshPct, 10);
+  assert.equal(ageDetail.gmgnFreshAgeUpperPct, 10.01);
+  assert.equal(ageDetail.gmgnFreshUnresolvedSupplyPct, 0.0099);
+  assert.equal(ageDetail.gmgnFreshSupplyGapPct, 1);
 });

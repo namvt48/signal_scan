@@ -33,7 +33,7 @@ const { NansenApiClient } = await import('../src/providers/nansen.js');
 const { GatewayClient } = await import('../src/gateway-client.js');
 
 const CA = 'CA-TGM-FLOWS';
-const CHAIN: Chain = 'sol';
+const CHAIN: Chain = 'base'; // Nansen exchange LF is an EVM-only path.
 const DAY = 86_400_000;
 function openActiveCa(): void {
   open(':memory:');

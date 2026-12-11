@@ -4,16 +4,23 @@
 import type { Chain } from '../shared/chain.js';
 import type { AssetInfo } from './solana.js';
 
+/** Both providers distinguish a reported zero-volume window from an unavailable one. */
+export function reportedVolume(value: unknown): number | undefined {
+  if (typeof value !== 'number' && (typeof value !== 'string' || !value.trim())) return undefined;
+  const n = Number(value);
+  return Number.isFinite(n) && n >= 0 ? n : undefined;
+}
+
 export interface TokenInfo {
   ca: string;
   chain: Chain;
   /** Current USD quote; absent if the active provider has no fresh trusted price. */
   price?: number;
   holders: number;
-  /** DEX 24h volume, USD (buy+sell). */
-  volume24h: number;
-  buyVol24h: number;
-  sellVol24h: number;
+  /** DEX 24h volume, USD. Unavailable is distinct from a measured zero. */
+  volume24h?: number;
+  buyVol24h?: number;
+  sellVol24h?: number;
   /** DEX trailing-1h volume, USD. Absent when the 1h door failed for this CA. */
   volume1h?: number;
   /** Current USD market cap; absent when there is no fresh trusted quote. */
@@ -60,6 +67,7 @@ export interface WalletActivity {
   chain: Chain;
   amountUsd: number | null;
   price: number | null;
+  tokenAmount?: number | null;
   valuationSource?: 'route' | 'cache' | null;
   priceAt?: number | null;
 }

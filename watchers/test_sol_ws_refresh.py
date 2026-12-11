@@ -1,5 +1,6 @@
 import asyncio
 import json
+import os
 import sys
 import types
 import unittest
@@ -103,6 +104,107 @@ class SolWebsocketRefreshTests(unittest.TestCase):
         replacement = "So11111111111111111111111111111111111111112"
         subscriptions = self._run_refreshes([original], [[replacement]])
         self.assertEqual(subscriptions, [[original], [replacement]])
+
+    def test_quota_rejections_rotate_then_wait_without_reconnecting_or_spending_over_http(self):
+        endpoints = [
+            "https://mainnet.helius-rpc.com/?api-key=fixture-shared",
+            "https://rpc.helius.xyz/?api-key=fixture-shared&region=west",
+            "https://mainnet.helius-rpc.com/?api-key=fixture-other",
+        ]
+        connections, waits = [], []
+        real_sleep = asyncio.sleep
+
+        class ExhaustedSocket(_FakeWebSocket):
+            async def recv(self):
+                return json.dumps({"id": 1, "error": {"code": -32429}})
+
+        def connect(url, **_):
+            connections.append(url)
+            return ExhaustedSocket([])
+
+        async def sleep(delay):
+            if delay == 0.05:  # subscription spacing
+                await real_sleep(0)
+            elif delay == 1:  # outer refresh loop: stop as soon as the shard is parked
+                for _ in range(32):
+                    if waits:
+                        break
+                    await real_sleep(0)
+                raise asyncio.CancelledError
+            else:
+                if delay == 6 * 3_600:
+                    waits.append(delay)
+                await asyncio.Future()
+
+        with (
+            patch.object(config, "RPCS", endpoints), patch.object(config, "RPC_DEFAULTS", []),
+            patch.object(config, "_rpc_credit_until", {}), patch.object(config, "_CFG_REFRESH_S", 1),
+            patch.object(config, "_tracking_since_ms", None), patch.object(config, "time") as clock,
+            patch.dict(os.environ, {"SOLANA_RPC_RETIRE_MS": ""}), patch.object(feed, "_beat"),
+            patch.object(config, "_cfg_next", 0), patch.object(feed, "load_config_from_api"),
+            patch.dict(sys.modules, {"websockets": types.SimpleNamespace(connect=connect)}),
+            patch("asyncio.sleep", side_effect=sleep), patch.object(config, "http_json") as http_fetch,
+        ):
+            clock.monotonic.return_value = 1_000
+            with self.assertRaises(asyncio.CancelledError):
+                feed.run_ws_feed(["11111111111111111111111111111111"], {})
+            self.assertEqual(connections, [feed._wss(endpoints[0]), feed._wss(endpoints[2])])
+            self.assertEqual(waits, [6 * 3_600])
+            with self.assertRaisesRegex(RuntimeError, "credit cooldown"):
+                config.rpc("getSlot", [])
+            http_fetch.assert_not_called()
+
+    def test_ws_probe_excludes_http_alias_until_ack_not_until_socket_close(self):
+        endpoints = [
+            "https://mainnet.helius-rpc.com/?api-key=fixture-shared",
+            "https://rpc.helius.xyz/?api-key=fixture-shared",
+            "https://mainnet.helius-rpc.com/?api-key=fixture-other",
+        ]
+        real_sleep = asyncio.sleep
+        http_attempts, socket_reads = [], []
+
+        class RecoveringSocket(_FakeWebSocket):
+            async def recv(self):
+                socket_reads.append(config.rpc("getSlot", []))
+                if len(socket_reads) == 1:
+                    return json.dumps({"id": 1, "result": 42})
+                await asyncio.Future()
+
+        def respond(endpoint, payload):
+            http_attempts.append(endpoint)
+            if endpoint == endpoints[1] and payload["method"] == "getSlot":
+                config.rpc("getVersion", [])  # recovered aliases should now be eligible concurrently
+            return {"result": 7}
+
+        async def sleep(delay):
+            if delay == 1:  # stop while the recovered WS is still open
+                for _ in range(32):
+                    if len(socket_reads) == 2:
+                        break
+                    await real_sleep(0)
+                raise asyncio.CancelledError
+            if delay == 0.05:
+                await real_sleep(0)
+            else:
+                await asyncio.Future()
+
+        with (
+            patch.object(config, "RPCS", endpoints), patch.object(config, "RPC_DEFAULTS", [endpoints[2]]),
+            patch.object(config, "_rpc_rr", 0), patch.object(config, "_rpc_credit_until", {}),
+            patch.object(config, "_CFG_REFRESH_S", 1), patch.object(config, "_cfg_next", 0),
+            patch.object(config, "_tracking_since_ms", None), patch.object(config, "time") as clock,
+            patch.dict(os.environ, {"SOLANA_RPC_RETIRE_MS": ""}), patch.object(config, "_rpc_meter"),
+            patch.object(feed, "_beat"), patch.object(feed, "load_config_from_api"),
+            patch.dict(sys.modules, {"websockets": types.SimpleNamespace(connect=lambda *_a, **_kw: RecoveringSocket([]))}),
+            patch("asyncio.sleep", side_effect=sleep), patch.object(config, "http_json", side_effect=respond),
+        ):
+            clock.monotonic.return_value = 1_000
+            config.retire_rpc_credit(endpoints[1], {"code": -32429})
+            clock.monotonic.return_value += 6 * 3_600
+            with self.assertRaises(asyncio.CancelledError):
+                feed.run_ws_feed(["11111111111111111111111111111111"], {})
+            self.assertEqual(socket_reads, [7, 7])
+            self.assertEqual(http_attempts, [endpoints[2], endpoints[1], endpoints[0]])
 
 
 if __name__ == "__main__":

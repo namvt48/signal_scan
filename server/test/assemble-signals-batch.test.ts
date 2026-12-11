@@ -62,7 +62,7 @@ before(() => {
     { ca: CA2, amount: 2000 },
   ]);
   replaceWalletBalances(w2, 'sol', [{ ca: CA1, amount: 500 }]);
-  replaceWalletBalances(w3, 'sol', [{ ca: CA1, amount: 999 }]); // NO watch buy -> not a member, not summed
+  replaceWalletBalances(w3, 'sol', [{ ca: CA1, amount: 999 }]); // Positive holding without a watch BUY.
   replaceWalletBalances(w1, 'base', [{ ca: CA_EVM, amount: 10 }]);
 
   // W1 on CA1: two BUYs and one SELL inside 24h; one BUY uses an explicit historical estimate.
@@ -130,7 +130,7 @@ test('member with no trade in the 24h window keeps its zero-stat row + balUsd (L
     holdingPct: (1000 / 1e9) * 100,
   });
   // Member with NO window trade: zero stats, lastTs 0, balUsd still present.
-  assert.deepStrictEqual(rows[1], {
+  assert.deepStrictEqual(rows[2], {
     address: 'batchAddr-2',
     name: 'B2',
     tags: [],
@@ -142,8 +142,8 @@ test('member with no trade in the 24h window keeps its zero-stat row + balUsd (L
     holdingAmount: 500,
     holdingPct: (500 / 1e9) * 100,
   });
-  // Positive measured balances surface holders without watch trades.
-  assert.deepStrictEqual(rows[2], {
+  // The holding-only member ranks above the older BUY because its remaining Bal is higher.
+  assert.deepStrictEqual(rows[1], {
     address: 'batchAddr-3',
     name: 'C3',
     tags: [],

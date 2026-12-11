@@ -4,10 +4,12 @@ import { validatedIconUrl } from '../providers/dexscreener.js';
 import { DEFAULT_TELEGRAM_ALERT_RULES, type TelegramAlertRules } from '../telegram-alert-settings.js';
 import type { MonitorConfig } from './config.js';
 import { MonitorStore } from './store.js';
-import { TelegramBot, TelegramSendError } from './telegram.js';
+import { TelegramBot, TelegramSendError, type TelegramAlert } from './telegram.js';
 
 const PAGE_SIZE = 200;
 const OUTBOX_BATCH_SIZE = 10;
+const GMGN_REFRESH_TIMEOUT_MS = 3_000;
+const X_HANDLE_RE = /^[A-Za-z0-9_]{1,15}$/;
 type Source = 'A' | 'B';
 type Fetcher = typeof fetch;
 
@@ -59,14 +61,28 @@ function parseObservation(raw: unknown): AlertMetricObservation | null {
       typeof chain !== 'string' || !(CHAINS as readonly string[]).includes(chain) ||
       (metric !== 'fresh' && metric !== 't100' && metric !== 'trackerBuy' && metric !== 'trackerSell') || !finite(value) ||
       !Number.isSafeInteger(responseAt) || (responseAt as number) <= 0) return null;
+  if (metric === 'fresh' && (value < 0 || value > 100)) return null;
   const capturedAt = field(snapshotRaw, 'capturedAt');
   const symbol = field(snapshotRaw, 'symbol');
   const marketCap = field(snapshotRaw, 'marketCap');
   const marketCapAt = field(snapshotRaw, 'marketCapAt');
   const freshPct = field(snapshotRaw, 'freshPct');
+  const freshSource = metric === 'fresh' ? field(snapshotRaw, 'freshSource') : undefined;
+  // Unknown explicit labels are not interchangeable with an unattributed legacy reading.
+  if (freshSource !== undefined && freshSource !== 'nansen' && freshSource !== 'gmgn' &&
+      freshSource !== 'solanaFw' && freshSource !== 'evmFw') return null;
+  const freshFirst = metric === 'fresh' ? field(snapshotRaw, 'freshFirst') : undefined;
+  if (freshFirst !== undefined && (!finite(freshFirst) || freshFirst < 0 || freshFirst > 100 || !freshSource)) return null;
   const t100Multiple = field(snapshotRaw, 't100Multiple');
   const holders = field(snapshotRaw, 'holders');
   const t100First = field(snapshotRaw, 't100First');
+  const firstObservedAt = field(snapshotRaw, 'firstObservedAt');
+  if (freshFirst !== undefined && firstObservedAt === undefined) return null;
+  if (firstObservedAt !== undefined && (!finite(firstObservedAt) || !Number.isSafeInteger(firstObservedAt) ||
+      firstObservedAt <= 0 || firstObservedAt > (responseAt as number) ||
+      !(freshFirst !== undefined || (metric === 't100' && finite(t100First) && t100First > 0)))) return null;
+  const t100Previous = field(snapshotRaw, 't100Previous');
+  const t100HistoryWarning = field(snapshotRaw, 't100HistoryWarning');
   const lf = field(snapshotRaw, 'lf');
   const trackedHoldingPct = field(snapshotRaw, 'trackedHoldingPct');
   const trackerBuyerRaw = field(snapshotRaw, 'trackerBuyer');
@@ -112,10 +128,15 @@ function parseObservation(raw: unknown): AlertMetricObservation | null {
       marketCap,
       marketCapAt,
       freshPct,
-      ...(metric === 'fresh' && field(snapshotRaw, 'freshSource') === 'gmgn' ? { freshSource: 'gmgn' } : {}),
+      ...(freshSource !== undefined ? { freshSource } : {}),
+      ...(freshFirst === undefined ? {} : { freshFirst }),
+      ...(firstObservedAt === undefined ? {} : { firstObservedAt }),
       t100Multiple,
       ...(holders === undefined ? {} : { holders: holders as number | null }),
       ...(t100First === undefined ? {} : { t100First: t100First as number | null }),
+      ...(metric === 't100' && finite(t100Previous) ? { t100Previous } : {}),
+      ...(metric === 't100' && (t100HistoryWarning === 'revised' || t100HistoryWarning === 'unverified')
+        ? { t100HistoryWarning } : {}),
       lf,
       trackedHoldingPct,
       ...(trackerBuyer ? { trackerBuyer } : {}),
@@ -291,6 +312,53 @@ export class MonitorAlerts {
     if (!response.ok) throw new Error(`ack_http_${response.status}`);
   }
 
+  private async refreshAlertFromGmgn(alert: TelegramAlert): Promise<TelegramAlert> {
+    const baseUrl = alert.source === 'B' && this.config.apiBUrl ? this.config.apiBUrl : this.config.apiAUrl;
+    if (!baseUrl) return alert;
+    try {
+      const response = await this.fetcher(new URL('/api/monitor/alerts/refresh-gmgn', baseUrl), {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${this.config.apiToken}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ chain: alert.chain, ca: alert.ca }),
+        signal: AbortSignal.timeout(GMGN_REFRESH_TIMEOUT_MS),
+      });
+      if (!response.ok) return alert;
+      const body: unknown = await response.json();
+      const next: TelegramAlert = { ...alert };
+      const symbol = field(body, 'symbol');
+      if (typeof symbol === 'string' && symbol.trim().length > 0 && symbol.trim().length <= 128) {
+        next.symbol = symbol.trim();
+      }
+      const marketCap = field(body, 'marketCap');
+      const refreshedAt = field(body, 'refreshedAt');
+      if (finite(marketCap) && marketCap > 0) {
+        next.marketCap = marketCap;
+        if (typeof refreshedAt === 'number' && Number.isSafeInteger(refreshedAt) && refreshedAt > 0) {
+          next.marketCapAt = refreshedAt;
+        }
+      }
+      const holders = field(body, 'holders');
+      if (typeof holders === 'number' && Number.isSafeInteger(holders) && holders >= 0) {
+        next.holders = holders;
+      }
+      const xHandle = field(body, 'xHandle');
+      if (typeof xHandle === 'string' && X_HANDLE_RE.test(xHandle)) {
+        next.xHandle = xHandle;
+      }
+      const iconUrl = field(body, 'iconUrl');
+      if (typeof iconUrl === 'string' && iconUrl.length <= 2048) {
+        const validIcon = validatedIconUrl(iconUrl);
+        if (validIcon) next.iconUrl = validIcon;
+      }
+      return next;
+    } catch {
+      return alert;
+    }
+  }
+
   private async sendPending(): Promise<void> {
     if (!this.bot.configured) return;
     for (const pending of this.store.pendingTelegramAlerts(this.now(), OUTBOX_BATCH_SIZE)) {
@@ -300,7 +368,10 @@ export class MonitorAlerts {
       }
       if (!this.store.markTelegramAlertSending(pending.alertId)) continue;
       try {
-        await this.bot.send(pending.payload, {
+        const payload = pending.sentParts === 0
+          ? await this.refreshAlertFromGmgn(pending.payload)
+          : pending.payload;
+        await this.bot.send(payload, {
           sentParts: pending.sentParts,
           deliveryMode: pending.deliveryMode,
           onPartSent: (sentParts, deliveryMode) => {

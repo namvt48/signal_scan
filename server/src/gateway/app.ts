@@ -10,6 +10,10 @@ import { matchServiceToken } from '../auth.js';
 import { limiters } from '../ratelimit/index.js';
 import type { LimiterSnapshot } from '../ratelimit/types.js';
 import { log } from '../log.js';
+import { snapshotRpcUsage } from '../providers/rpc-usage.js';
+import { snapshotRpcKeys } from '../providers/rpc-key-inventory.js';
+import { getRpc, getSolanaFwStats } from '../solana-fw.js';
+import { mountLfRpc, type LfRpc } from './lf-rpc.js';
 import { callerTokensFromConfig, requireCaller, type Caller, type CallerTokens } from './auth.js';
 import { poolStatsOrNull, freshWalletPoolStatsOrNull } from './door.js';
 import {
@@ -50,7 +54,7 @@ import { GatewayCache, type CacheStats, type Preflight } from './cache.js';
 import { CreditAccountant, type CreditSnapshot, type NansenEfficiencySnapshot } from './credit.js';
 import { NansenAccountPoller } from './nansen-account.js';
 import { CHAINS, EVM_ADDRESS, canonicalCa, isSolanaAddress, type Chain } from '../shared/chain.js';
-import { acknowledgeMarketAlertDelivery, replaceMarketSubscriptions, type CaTarget, type MarketAlertCaller } from '../db.js';
+import { acknowledgeMarketAlertDelivery, replaceMarketSubscriptions, type CaTarget, type MarketAlertCaller, type MarketSubscription } from '../db.js';
 
 /**
  * DoorPool stats now come from `gateway/door.ts` (todo 10). Both health fields
@@ -60,6 +64,7 @@ import { acknowledgeMarketAlertDelivery, replaceMarketSubscriptions, type CaTarg
  * fields.
  */
 export interface GatewayAppDeps {
+  lfRpc?: LfRpc;
   /** Token surface; defaults to the gateway's own env (config.ts, todo 6). */
   tokens?: CallerTokens;
   /** Dedicated token for the read-only monitor scrape; grants no gateway caller role. */
@@ -246,6 +251,7 @@ export function createGatewayApp(deps: GatewayAppDeps = {}): Express {
   // contract (todo 3) is `POST /v1/proxy`; without a wired upstream it falls
   // through to the 404 below (the pre-todo-3 placeholder behavior).
   app.use('/v1', requireCaller(tokens));
+  mountLfRpc(app, () => deps.lfRpc ?? getRpc());
 
   // JSON body parser; a parse error becomes the contract's 400 denial (same as
   // the /v1/proxy route). Shared by the provider POST routes.
@@ -292,13 +298,17 @@ export function createGatewayApp(deps: GatewayAppDeps = {}): Express {
       send(res, denial(400, 'bad_request'));
       return;
     }
-    const targets: CaTarget[] = [];
+    const targets: MarketSubscription[] = [];
     for (const item of raw) {
       if (item === null || typeof item !== 'object') {
         send(res, denial(400, 'bad_request'));
         return;
       }
-      const { ca, chain } = item as { ca?: unknown; chain?: unknown };
+      const { ca, chain, dashboardFwMissing } = item as { ca?: unknown; chain?: unknown; dashboardFwMissing?: unknown };
+      if (dashboardFwMissing !== undefined && typeof dashboardFwMissing !== 'boolean') {
+        send(res, denial(400, 'bad_request'));
+        return;
+      }
       if (typeof ca !== 'string' || typeof chain !== 'string' || !CHAINS.includes(chain as Chain)) {
         send(res, denial(400, 'bad_request'));
         return;
@@ -307,7 +317,7 @@ export function createGatewayApp(deps: GatewayAppDeps = {}): Express {
         send(res, denial(400, 'bad_request'));
         return;
       }
-      targets.push({ address: canonicalCa(ca, chain as Chain), chain: chain as Chain });
+      targets.push({ address: canonicalCa(ca, chain as Chain), chain: chain as Chain, dashboardFwMissing });
     }
     const added = replaceMarketSubscriptions(caller, targets);
     deps.onMarketTargetsAdded?.(added);
@@ -367,6 +377,9 @@ export function createGatewayApp(deps: GatewayAppDeps = {}): Express {
         credits: credits.snapshot(),
         gmgnKeys: gmgnPool?.stats() ?? [],
         nansenAccount: account,
+        solanaFw: getSolanaFwStats(),
+        rpcUsage: snapshotRpcUsage(),
+        rpcKeys: snapshotRpcKeys(),
       }),
       next,
     );

@@ -45,6 +45,12 @@ export interface RunOpts {
   path?: string;
   caller?: string;
   deadlineAt?: number;
+  /** Disable automatic retries for a one-shot request; HTTP errors still arm the shared gate. */
+  retry?: false;
+  /** Join the existing queue behind an armed gate instead of failing admission immediately. */
+  waitForGate?: boolean;
+  /** Withdraw queued attempts immediately. The callback owns cancellation of in-flight I/O. */
+  signal?: AbortSignal;
 }
 
 /** A constraint contributes a ready time; it never throws. */
@@ -79,6 +85,9 @@ export class HttpError extends Error {
     this.name = 'HttpError';
   }
 }
+
+/** A wire attempt failed with a shared gate still active; switching credentials would start a new retry sequence. */
+export class SharedGateHttpError extends HttpError {}
 
 export type LimiterUnavailableReason = 'queue-full' | 'queue-expired' | 'gate';
 

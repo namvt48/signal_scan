@@ -5,7 +5,7 @@ import { TelegramBot, TelegramSendError, formatTelegramAlert, type TelegramAlert
 const alert: TelegramAlert = {
   alertId: 'alert-1', chain: 'sol', ca: 'Abc/123&xyz', symbol: '<TOKEN & "x">',
   marketCap: 12345, marketCapAt: 1_700_000_000_000,
-  trigger: { metric: 'fresh', previous: 20, current: 26, responseAt: 1_700_000_000_000 },
+  trigger: { metric: 'fresh', freshSource: 'nansen', previous: 20, current: 26, responseAt: 1_700_000_000_000 },
   nansen: { freshPct: 26, t100Multiple: 2.25, lf: 1250 }, trackedHoldingPct: 3.5, source: 'A',
 };
 
@@ -29,7 +29,7 @@ test('formats an unlinked dollar ticker, linked GMGN CA, separated sections, and
   assert.doesNotMatch(text.split('\n')[0]!, /^<a\b/);
   assert.match(
     text,
-    /^\$&lt;TOKEN &amp; &quot;x&quot;&gt;\nMC: \$12\.35K\n\nCA: <a href="https:\/\/gmgn\.ai\/sol\/token\/Abc%2F123%26xyz">Gmgn<\/a>\n\n<b>👌 Fresh wallet growth: \+30% \(20% → 26%\)<\/b>/,
+    /^\$&lt;TOKEN &amp; &quot;x&quot;&gt;\nMC: \$12\.35K\n\nCA: <a href="https:\/\/gmgn\.ai\/sol\/token\/Abc%2F123%26xyz">Gmgn<\/a>\n\n<b>👌 Fresh wallet growth \(Nansen\): \+30% \(20% → 26%\)<\/b>/,
   );
   assert.equal((text.match(/CA: <a\b/g) ?? []).length, 1);
   assert.match(text, /Nansen: Top100 2\.25 \| Low Float 1\.25K \| Fresh 26%/);

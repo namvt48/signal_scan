@@ -122,7 +122,9 @@ test('refill accepts an explicitly measured zero and does not replace it with an
   await fomoBalanceRefillSweep();
   assert.equal(getDb().prepare('SELECT amount FROM fomo_api_holdings WHERE fomo_user_id=? AND ca=? AND chain=?')
     .get(user.id, CA, 'sol')?.amount, 0);
-  assert.equal(fomoUserStats(CA, 'sol', Date.now()).some((row) => row.handle === user.handle), false);
+  const row = fomoUserStats(CA, 'sol', Date.now()).find((entry) => entry.handle === user.handle);
+  assert.equal(row?.holdingAmount, 0);
+  assert.equal(row?.balUsd, 0);
 
 });
 test('refill verifies a missing stale position through its known trade detail', async () => {

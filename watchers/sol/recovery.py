@@ -7,16 +7,24 @@ import time
 from contextlib import nullcontext
 from typing import Any
 
-from watchers.common import config
-from watchers.common.state import save_state
+from watchers.common import config, helius_pool
+from watchers.common.state import is_debounced_mode, mark_state_dirty, save_state
 
 PAGE_SIZE = 100
 MAX_PAGES_PER_WALLET = 4
 MAX_SECONDS_PER_CYCLE = 20.0
+_SAVE_EVERY_N_PENDING = 20
 
 _rate_lock = threading.Lock()
 _last_rpc_at = 0.0
 _RPC_INTERVAL = 1.0
+
+
+def _persist(st: dict[str, Any]) -> None:
+    if is_debounced_mode():
+        mark_state_dirty()
+    else:
+        save_state(st)
 
 
 def initialize_tracking_window(
@@ -30,22 +38,33 @@ def initialize_tracking_window(
     ):
         raise ValueError("invalid SOL tracking deployment timestamp")
     with state_lock if state_lock is not None else nullcontext():
-        st["sol_tracking_since_ms"] = deploy_at_ms
+        changed = False
+        if st.get("sol_tracking_since_ms") != deploy_at_ms:
+            st["sol_tracking_since_ms"] = deploy_at_ms
+            changed = True
         cursors = st.setdefault("sol_recovery", {})
         for wallet in wallets:
-            cursor = cursors.setdefault(wallet, {})
+            cursor = cursors.get(wallet)
+            if cursor is None:
+                cursor = {}
+                cursors[wallet] = cursor
+                changed = True
             legacy_head = st.get("wallets", {}).get(wallet, {}).get("head")
             if "signature" not in cursor and isinstance(legacy_head, str):
                 cursor["signature"] = legacy_head
+                changed = True
             if not cursor.get("signature") and "observation_start_ms" not in cursor:
                 cursor["observation_start_ms"] = int(time.time() * 1000)
+                changed = True
             scan = cursor.get("scan")
             if cursor.get("since_ms") != deploy_at_ms or (
                 isinstance(scan, dict) and scan.get("since_ms") != deploy_at_ms
             ):
                 cursor["since_ms"] = deploy_at_ms
                 cursor.pop("scan", None)
-        save_state(st)
+                changed = True
+        if changed:
+            _persist(st)
 
 
 def tracking_since_ms(st: dict[str, Any], wallet: str, state_lock=None) -> int:
@@ -101,6 +120,14 @@ def _cursor(st: dict[str, Any], wallet: str, state_lock=None) -> dict[str, Any]:
         return state
 
 
+def _pending_sig_and_err(row: Any) -> tuple[str | None, Any]:
+    if isinstance(row, str):
+        return row, None
+    if isinstance(row, dict):
+        return row.get("signature"), row.get("err")
+    return None, None
+
+
 def _process_pending(
     wallet: str, st: dict[str, Any], cursor: dict[str, Any], process_sig, state_lock
 ) -> bool:
@@ -110,21 +137,35 @@ def _process_pending(
     pending = scan.get("pending")
     if not isinstance(pending, list):
         raise RuntimeError("malformed SOL recovery pending queue")
+    processed_since_save = 0
     while pending:
         row = pending[0]
+        sig, err = _pending_sig_and_err(row)
+        if not sig or err is not None:
+            # Failed on-chain tx cannot produce trades; drop immediately without RPC sleep.
+            with state_lock if state_lock is not None else nullcontext():
+                pending.pop(0)
+            processed_since_save += 1
+            continue
         success = _paced_process_sig(
             process_sig,
-            row["signature"],
+            sig,
             wallet,
             st,
-            row.get("err"),
+            None,
             scan["deadline"],
         )
         if success is False:
+            if processed_since_save > 0:
+                with state_lock if state_lock is not None else nullcontext():
+                    _persist(st)
             return False
         with state_lock if state_lock is not None else nullcontext():
             pending.pop(0)
-            save_state(st)
+            processed_since_save += 1
+            if processed_since_save >= _SAVE_EVERY_N_PENDING:
+                _persist(st)
+                processed_since_save = 0
     with state_lock if state_lock is not None else nullcontext():
         if scan["done"]:
             cursor["signature"] = scan["head"] or scan["anchor"]
@@ -133,7 +174,7 @@ def _process_pending(
             scan["before"] = scan["next_before"]
             scan.pop("next_before", None)
             scan.pop("deadline", None)
-        save_state(st)
+        _persist(st)
     return True
 
 
@@ -163,12 +204,12 @@ def reconcile_wallet(
                 "since_ms": since_ms,
             }
             cursor["scan"] = scan
-            save_state(st)
+            _persist(st)
     if scan.get("pending"):
         scan["deadline"] = deadline
         return _process_pending(wallet, st, cursor, process_sig, state_lock)
 
-    pages: list[list[dict[str, Any]]] = []
+    pages: list[list[str]] = []
     page_cursor = scan.get("before")
     last_signature = page_cursor
     found = False
@@ -189,12 +230,15 @@ def reconcile_wallet(
         if not result:
             found = True
             break
-        rows = []
+        rows: list[str] = []
+        page_head_sig: str | None = None
+        page_last_sig: str | None = None
         older_than_window = False
         for row in result:
             if not isinstance(row, dict) or not isinstance(row.get("signature"), str):
                 raise RuntimeError("malformed SOL signature row")
-            if scan.get("anchor") and row["signature"] == scan["anchor"]:
+            sig = row["signature"]
+            if scan.get("anchor") and sig == scan["anchor"]:
                 found = True
                 break
             block_time = row.get("blockTime")
@@ -203,18 +247,23 @@ def reconcile_wallet(
                     older_than_window = True
                     found = True
                     break
-            rows.append(row)
+            if page_head_sig is None:
+                page_head_sig = sig
+            page_last_sig = sig
+            if row.get("err") is None:
+                rows.append(sig)
+        if page_head_sig is not None and scan["head"] is None:
+            scan["head"] = page_head_sig
+        if page_last_sig is not None:
+            last_signature = page_last_sig
         if rows:
-            if scan["head"] is None:
-                scan["head"] = rows[0]["signature"]
             pages.append(rows)
-            last_signature = rows[-1]["signature"]
         if older_than_window or found or len(result) < PAGE_SIZE:
             found = True
             break
         page_cursor = result[-1]["signature"]
 
-    fetched = [row for page in reversed(pages) for row in reversed(page)]
+    fetched = [sig for page in reversed(pages) for sig in reversed(page)]
     if not fetched and not found:
         return False
     scan["pending"] = fetched
@@ -222,8 +271,72 @@ def reconcile_wallet(
     scan["done"] = found
     scan["deadline"] = deadline
     with state_lock if state_lock is not None else nullcontext():
-        save_state(st)
+        _persist(st)
     return _process_pending(wallet, st, cursor, process_sig, state_lock)
+
+
+def fast_gap_fill_wallets(
+    wallets,
+    st: dict[str, Any],
+    process_sig,
+    state_lock=None,
+    preferred_endpoint: str | None = None,
+    *,
+    window_s: float = 300.0,
+    limit: int = 15,
+    budget_s: float = 12.0,
+) -> int:
+    """Quickly recover any trades missed during a brief WS shard disconnect.
+
+    Scans only the latest ``limit`` signatures within ``window_s`` seconds for the
+    reconnected shard's wallets, skipping failed txs and already-known heads.
+    """
+    snapshot = tuple(wallets)
+    if not snapshot:
+        return 0
+    cutoff_s = time.time() - window_s
+    deadline = time.monotonic() + budget_s
+    recovered = 0
+    for wallet in snapshot:
+        if time.monotonic() >= deadline:
+            break
+        with state_lock if state_lock is not None else nullcontext():
+            head = (st.get("wallets") or {}).get(wallet, {}).get("head")
+        params: dict[str, Any] = {"limit": limit}
+        if isinstance(head, str) and head:
+            params["until"] = head
+        try:
+            if preferred_endpoint:
+                try:
+                    rows = config.rpc("getSignaturesForAddress", [wallet, params], preferred_endpoint=preferred_endpoint)
+                except TypeError:
+                    rows = config.rpc("getSignaturesForAddress", [wallet, params])
+            else:
+                rows = config.rpc("getSignaturesForAddress", [wallet, params])
+        except Exception:
+            continue
+        if not isinstance(rows, list) or not rows:
+            continue
+        recent_sigs: list[str] = []
+        for row in rows:
+            if not isinstance(row, dict) or not isinstance(row.get("signature"), str):
+                continue
+            if row.get("err") is not None:
+                continue
+            bt = row.get("blockTime")
+            if isinstance(bt, (int, float)) and not isinstance(bt, bool) and bt < cutoff_s:
+                break
+            recent_sigs.append(row["signature"])
+        for sig in reversed(recent_sigs):
+            if time.monotonic() >= deadline:
+                break
+            try:
+                ok = process_sig(sig, [wallet], st, None, "live", preferred_endpoint)
+            except TypeError:
+                ok = process_sig(sig, [wallet], st, None, "live")
+            if ok:
+                recovered += 1
+    return recovered
 
 
 def reconcile_cycle(wallets, st: dict[str, Any], process_sig, state_lock=None) -> None:
@@ -231,7 +344,12 @@ def reconcile_cycle(wallets, st: dict[str, Any], process_sig, state_lock=None) -
     snapshot = tuple(wallets)
     if not snapshot:
         return
-    deadline = time.monotonic() + MAX_SECONDS_PER_CYCLE
+    cycle_budget = (
+        min(5.0, MAX_SECONDS_PER_CYCLE)
+        if helius_pool.should_throttle_backfill(config.RPCS, len(snapshot))
+        else MAX_SECONDS_PER_CYCLE
+    )
+    deadline = time.monotonic() + cycle_budget
     with state_lock if state_lock is not None else nullcontext():
         recovery_state = st.setdefault("sol_recovery", {})
         start = int(recovery_state.get("_next_wallet_index", 0)) % len(snapshot)
@@ -246,4 +364,4 @@ def reconcile_cycle(wallets, st: dict[str, Any], process_sig, state_lock=None) -
             print(f"  ! SOL recovery {wallet[:8]}: {type(exc).__name__}: {str(exc)[:100]}")
         with state_lock if state_lock is not None else nullcontext():
             recovery_state["_next_wallet_index"] = (index + 1) % len(snapshot)
-            save_state(st)
+            _persist(st)

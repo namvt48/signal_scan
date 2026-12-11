@@ -57,6 +57,13 @@ Signal Scan lấy LF từ [Nansen Flows](https://docs.nansen.ai/api/token-god-mo
 - Snapshot hiện tại không có tham số lịch sử (slot/timestamp) được tài liệu hóa. Không lấy số dư hôm nay so trực tiếp với LF lúc ra mắt. Muốn kiểm tra proxy LF phải dựng số dư tại đúng mốc lịch sử từ dữ liệu on-chain và đo trên LF Nansen đã lưu. Snapshot có thể hỗ trợ thu thập ứng viên từ bây giờ, không tái tạo được mẫu quá khứ một mình.
 - **Khuyến nghị:** dùng J Tools để kiểm tra thủ công holder và FW trên Solana; ưu tiên API chính thức nếu cần vận hành thường xuyên. Giữ Nansen làm mốc đối chiếu LF cho đến khi có dữ liệu lịch sử và độ lệch pass/fail được đo.
 
+## Bật trên dashboard
+
+- `JTOOLS_FW_MODE=off` (mặc định): không thu thập. `shadow`: lưu mẫu J Tools riêng ở backend, chưa đổi nguồn dashboard. `prefer`: dùng mẫu J Tools còn mới, đầy đủ holder và có ≤1% supply chưa phân loại được tuổi; nếu không đạt thì giữ GMGN.
+- Đặt cùng mode ở market collector (gateway trong cấu hình shared market) và API dashboard. Mỗi mint được lên lịch refresh mặc định 3 giờ (`JTOOLS_FW_INTERVAL_MS`), nhưng collector chỉ bắt đầu tối đa một snapshot mỗi 5 phút trên toàn bộ watchlist: tối đa 36 lượt trong 3 giờ, trước khi tính timeout và cooldown.
+- HTTP 429 từ snapshot hoặc wallet-age dừng scan J Tools cho mọi mint đến `Retry-After` (không sớm hơn slot 5 phút). Nếu không có header hợp lệ, chờ 30 phút cho lần 429 đầu rồi tăng gấp đôi tới tối đa 6 giờ; một lần scan thành công xóa chuỗi 429. Cooldown lưu trong market DB để restart không bỏ qua giới hạn.
+- Dashboard giữ nguyên giao diện, bộ lọc và hợp đồng dữ liệu. Lịch sử hai nguồn lưu riêng; biểu đồ dùng nguyên chuỗi của nguồn đang được chọn. Không đổi Nansen score, LF, T100, alert hoặc public API. Xác nhận J Tools cho phép cách dùng và quota trước khi bật collector trên production.
+
 ## Bằng chứng
 
 - [Mã JavaScript của Holder Snapshot dùng để đọc công thức](https://j.tools/_next/static/chunks/59879-f93ab56f26f3742c.js?dpl=dpl_AwSEXzpjoHscDUBcT7nnfFPEuzij) (bundle có thể thay sau khi J Tools deploy).

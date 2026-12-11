@@ -1,6 +1,16 @@
 import { stat } from 'node:fs/promises';
 import type { MonitorConfig } from './config.js';
-import type { FomoApiHealthStatus, FomoApiSample, MetricSample, ServiceSample } from './types.js';
+import { parseHeliusBilling, parseRpcKeys, type RpcKeyInventory } from './rpc-key-inventory.js';
+import type {
+  FomoApiHealthStatus,
+  FomoApiSample,
+  FomoProdHealthStatus,
+  MetricSample,
+  ServiceSample,
+  SolanaFwRunSample,
+  SolanaFwStats,
+  SolanaRpcEndpointStatus,
+} from './types.js';
 import { MonitorStore } from './store.js';
 
 interface RpcUsageMetric {
@@ -13,15 +23,25 @@ interface RpcUsageMetric {
   failures: number;
   creditExhausted: number;
   endpointId?: string;
+  keyId?: string;
   lastAt: number | null;
+  retiredUntil?: number | null;
+  retiredReason?: string | null;
+  lastSuccessfulAt: number | null;
+  lastCreditExhaustedAt: number | null;
 }
 
 interface CollectedMetric extends MetricSample {
   rpcEndpointId?: string;
+  rpcKeyId?: string;
   rpcEndpointIndex?: number;
   rpcSuccesses?: number;
   rpcFailures?: number;
   rpcCreditExhausted?: number;
+  rpcRetiredUntil?: number | null;
+  rpcRetiredReason?: string | null;
+  rpcLastSuccessfulAt?: number | null;
+  rpcLastCreditExhaustedAt?: number | null;
   heliusProjectId?: string | null;
   heliusEndpointIndexes?: number[];
   heliusFetchedAtMs?: number | null;
@@ -43,11 +63,16 @@ function finiteNonNegativeInteger(value: unknown): value is number {
   return finiteNonNegative(value) && Number.isInteger(value);
 }
 
+function fomoHealthStatus(value: unknown): FomoApiHealthStatus {
+  return value === 'operational' || value === 'degraded' || value === 'down' || value === 'budget_exhausted'
+    ? value : 'unknown';
+}
+
 function heliusErrorDetail(error: string): string {
   if (error === 'project_ids_not_configured') {
-    return 'Configure HELIUS_PROJECT_IDS with one project ID per Solana RPC endpoint, in endpoint order.';
+    return 'Configure HELIUS_PROJECT_IDS in the order of the Helius endpoints in the Solana RPC pool.';
   }
-  if (error === 'project_id_count_mismatch') return 'HELIUS_PROJECT_IDS count must match SOLANA_RPC_URL endpoint count.';
+  if (error === 'project_id_count_mismatch') return 'HELIUS_PROJECT_IDS must match the Helius endpoints or the full Solana RPC list, in order.';
   if (error === 'rpc_api_key_missing') return 'A configured Solana RPC endpoint has no API key.';
   if (error === 'invalid_project_id') return 'A configured Helius project ID is invalid.';
   if (error === 'helius_http_400') return 'The Helius project ID does not match the endpoint API key.';
@@ -64,12 +89,21 @@ function parseRpcUsageMetric(raw: unknown): RpcUsageMetric | null {
   const chain = field(raw, 'chain');
   const endpointIndex = field(raw, 'endpointIndex');
   const endpointId = field(raw, 'endpointId');
+  const keyId = field(raw, 'keyId');
   const requests = field(raw, 'requests');
   const successes = field(raw, 'successes');
   const failures = field(raw, 'failures');
   const creditExhausted = field(raw, 'creditExhausted');
   const lastAt = field(raw, 'lastAt');
+  const retiredUntil = field(raw, 'retiredUntil');
+  const retiredReason = field(raw, 'retiredReason');
+  const lastSuccess = field(raw, 'lastSuccessfulAt');
+  const lastExhaustion = field(raw, 'lastCreditExhaustedAt');
   const normalizedLastAt = lastAt === null ? null : finiteNonNegative(lastAt) ? lastAt : undefined;
+  const normalizedRetiredUntil = retiredUntil === undefined || retiredUntil === null
+    ? null
+    : finiteNonNegative(retiredUntil) ? retiredUntil : null;
+  const normalizedRetiredReason = typeof retiredReason === 'string' && retiredReason.length > 0 ? retiredReason : null;
   const normalizedEndpointId = typeof endpointId === 'string' && /^[a-f0-9]{64}$/.test(endpointId)
     ? endpointId
     : undefined;
@@ -91,7 +125,12 @@ function parseRpcUsageMetric(raw: unknown): RpcUsageMetric | null {
     failures,
     creditExhausted,
     lastAt: normalizedLastAt,
+    retiredUntil: normalizedRetiredUntil,
+    retiredReason: normalizedRetiredReason,
+    lastSuccessfulAt: finiteNonNegativeInteger(lastSuccess) ? lastSuccess : null,
+    lastCreditExhaustedAt: finiteNonNegativeInteger(lastExhaustion) ? lastExhaustion : null,
     ...(normalizedEndpointId === undefined ? {} : { endpointId: normalizedEndpointId }),
+    ...(provider === 'solana' && typeof keyId === 'string' && /^[a-f0-9]{64}$/.test(keyId) ? { keyId } : {}),
   };
 }
 
@@ -162,7 +201,11 @@ export class MonitorCollector {
       this.heartbeat('fomo-watch', 'FOMO watcher', this.config.fomoHeartbeatPath, 90_000, ts),
       this.heartbeat('wallet-watch', 'Wallet watcher', this.config.walletHeartbeatPath, 300_000, ts),
     ];
-    const services = await Promise.all(serviceProbes);
+    const [services, fomoProdProbe] = await Promise.all([
+      Promise.all(serviceProbes),
+      this.probeFomoProd(),
+    ]);
+    services.push(fomoProdProbe.service);
     services.push(...await this.nansenServices(ts));
 
     const telemetryProbes = [
@@ -173,12 +216,87 @@ export class MonitorCollector {
     const telemetry = await Promise.all(telemetryProbes);
     const collected = telemetry.flatMap((result) => result.metrics);
     const fomoApiSamples = telemetry.flatMap((result) => result.fomoApiSamples);
+    const solanaEndpoints = this.extractSolanaEndpointStatuses(collected);
     const metrics = this.aggregateSolanaMetrics(this.aggregateHeliusMetrics(collected));
     services.push(...telemetry.map((result) => result.service));
     this.store.recordServices(services, ts);
     this.store.recordMetrics(metrics, ts);
     this.store.recordFomoApiSamples(fomoApiSamples, ts);
+    const inventories = telemetry.map(({ inventory }) => inventory);
+    this.store.setOpsTelemetry(solanaEndpoints, fomoProdProbe.health, ts, inventories);
+    for (const result of telemetry) {
+      if (result.solanaFw) this.store.recordSolanaFw(result.solanaFw, ts);
+    }
     this.store.prune(ts);
+  }
+
+  private async probeFomoProd(): Promise<{ service: ServiceSample; health: FomoProdHealthStatus | null }> {
+    const started = this.now();
+    try {
+      const response = await this.fetcher(this.config.fomoProdUrl, { signal: AbortSignal.timeout(5_000) });
+      const latencyMs = Math.max(0, this.now() - started);
+      const body: unknown = await response.json().catch(() => null);
+      const ok = field(body, 'ok') === true;
+      const guardState = field(field(body, 'guard'), 'state');
+      const tokenExpiresInSeconds = field(body, 'tokenExpiresInSeconds');
+      const hasValidToken = typeof tokenExpiresInSeconds === 'number' && tokenExpiresInSeconds > 0;
+      const budgetPacing = response.status === 503 && guardState === 'budget_exhausted' && hasValidToken;
+      const status = budgetPacing
+        ? 'healthy'
+        : response.status >= 500
+          ? 'down'
+          : response.ok && ok
+            ? 'healthy'
+            : 'degraded';
+      const failoverCountRaw = field(body, 'failoverCount');
+      const lastFailoverAtRaw = field(body, 'lastFailoverAt');
+      const lastFailoverReasonRaw = field(body, 'lastFailoverReason');
+      const backupConfigured = field(body, 'backupConfigured') === true;
+      const checkedAtRaw = field(body, 'checkedAt');
+      const health: FomoProdHealthStatus | null = body !== null && typeof body === 'object'
+        ? {
+          ok,
+          failoverCount: finiteNonNegativeInteger(failoverCountRaw) ? failoverCountRaw : 0,
+          lastFailoverAt: finiteNonNegativeInteger(lastFailoverAtRaw) ? lastFailoverAtRaw : null,
+          lastFailoverReason: typeof lastFailoverReasonRaw === 'string' && lastFailoverReasonRaw.length > 0 ? lastFailoverReasonRaw : null,
+          backupConfigured,
+          checkedAt: finiteNonNegativeInteger(checkedAtRaw) ? checkedAtRaw : Math.floor(started / 1000),
+        }
+        : null;
+      const detail = budgetPacing
+        ? 'HTTP OK (guard=budget_exhausted)'
+        : response.ok
+          ? (ok ? 'HTTP OK' : `FOMO guard=${typeof guardState === 'string' ? guardState : 'unready'}`)
+          : typeof guardState === 'string' && guardState !== 'ready'
+            ? `HTTP ${response.status} (guard=${guardState})`
+            : `HTTP ${response.status}`;
+      return {
+        service: {
+          id: 'fomo-prod',
+          name: 'FOMO prod bridge',
+          scope: 'FOMO',
+          status,
+          checkedAt: new Date(started).toISOString(),
+          latencyMs,
+          detail,
+        },
+        health,
+      };
+    } catch (error) {
+      const kind = error instanceof Error ? error.name : 'Error';
+      return {
+        service: {
+          id: 'fomo-prod',
+          name: 'FOMO prod bridge',
+          scope: 'FOMO',
+          status: 'down',
+          checkedAt: new Date(started).toISOString(),
+          latencyMs: Math.max(0, this.now() - started),
+          detail: `Probe failed: ${kind}`,
+        },
+        health: null,
+      };
+    }
   }
 
   private async probe(id: string, name: string, scope: string, url: string, json: boolean): Promise<ServiceSample> {
@@ -248,7 +366,7 @@ export class MonitorCollector {
     id: string,
     name: string,
     url: string,
-  ): Promise<{ service: ServiceSample; metrics: CollectedMetric[]; fomoApiSamples: FomoApiSample[] }> {
+  ): Promise<{ service: ServiceSample; metrics: CollectedMetric[]; fomoApiSamples: FomoApiSample[]; solanaFw?: SolanaFwStats; inventory: RpcKeyInventory }> {
     const started = this.now();
     try {
       const response = await this.fetcher(url, {
@@ -265,6 +383,7 @@ export class MonitorCollector {
       const metrics = id === 'gateway-telemetry'
         ? [
           ...this.gatewayMetrics(body),
+          ...this.rpcMetrics(body, 'gateway'),
           ...this.nansenAccountMetrics(field(body, 'nansenAccount'), this.now()),
         ]
         : [
@@ -272,6 +391,9 @@ export class MonitorCollector {
           ...this.heliusMetrics(body),
         ];
       const fomoApiSamples = id === 'gateway-telemetry' ? [] : this.fomoApiSamples(body, instance);
+      const solanaFw = id === 'gateway-telemetry' ? this.parseSolanaFwStats(field(body, 'solanaFw'), started) : undefined;
+      const keys = parseRpcKeys(field(body, 'rpcKeys'));
+      const billing = id === 'gateway-telemetry' ? undefined : parseHeliusBilling(keys, field(body, 'heliusUsage'), this.now());
       return {
         service: {
           id,
@@ -284,6 +406,8 @@ export class MonitorCollector {
         },
         metrics,
         fomoApiSamples,
+        inventory: { source: id, keys, ...(billing ? { billing } : {}) },
+        ...(solanaFw ? { solanaFw } : {}),
       };
     } catch (error) {
       const kind = error instanceof Error && error.message.startsWith('HTTP ') ? error.message : error instanceof Error ? error.name : 'Error';
@@ -299,8 +423,69 @@ export class MonitorCollector {
         },
         metrics: [],
         fomoApiSamples: [],
+        inventory: { source: id, keys: null },
       };
     }
+  }
+
+  private parseSolanaFwStats(raw: unknown, now: number): SolanaFwStats | undefined {
+    if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) return undefined;
+    const walletAgeTotal = field(raw, 'walletAgeTotal');
+    const walletAgeEstablished = field(raw, 'walletAgeEstablished');
+    if (!finiteNonNegativeInteger(walletAgeTotal) || !finiteNonNegativeInteger(walletAgeEstablished)) return undefined;
+    const rawRuns = field(raw, 'recentRuns');
+    const recentRuns: SolanaFwRunSample[] = [];
+    if (Array.isArray(rawRuns)) {
+      for (const item of rawRuns) {
+        const ts = field(item, 'ts');
+        const ca = field(item, 'ca');
+        const durMs = field(item, 'durMs');
+        const credits = field(item, 'credits');
+        const cacheHits = field(item, 'cacheHits');
+        const checked = field(item, 'checked');
+        if (
+          finiteNonNegativeInteger(ts) &&
+          typeof ca === 'string' && ca.length > 0 &&
+          finiteNonNegativeInteger(durMs) &&
+          finiteNonNegativeInteger(credits) &&
+          finiteNonNegativeInteger(cacheHits) &&
+          finiteNonNegativeInteger(checked)
+        ) {
+          recentRuns.push({ ts, ca, durMs, credits, cacheHits, checked });
+        }
+      }
+    }
+    const rawHealth = field(raw, 'health');
+    let health: SolanaFwStats['health'];
+    if (typeof rawHealth === 'object' && rawHealth !== null && !Array.isArray(rawHealth)) {
+      const mode = field(rawHealth, 'mode');
+      const intervalMs = field(rawHealth, 'intervalMs');
+      const tracked = field(rawHealth, 'tracked');
+      const due = field(rawHealth, 'due');
+      const staleCount = field(rawHealth, 'staleCount');
+      const lastPublishedAt = field(rawHealth, 'lastPublishedAt');
+      const oldestOverdueMs = field(rawHealth, 'oldestOverdueMs');
+      const checkedAt = field(rawHealth, 'checkedAt');
+      if (
+        (mode === 'off' || mode === 'shadow' || mode === 'prefer') &&
+        finiteNonNegativeInteger(intervalMs) &&
+        finiteNonNegativeInteger(tracked) &&
+        finiteNonNegativeInteger(due) &&
+        finiteNonNegativeInteger(staleCount) &&
+        (lastPublishedAt === null || finiteNonNegativeInteger(lastPublishedAt)) &&
+        finiteNonNegativeInteger(oldestOverdueMs) &&
+        finiteNonNegativeInteger(checkedAt)
+      ) {
+        health = { mode, intervalMs, tracked, due, staleCount, lastPublishedAt, oldestOverdueMs, checkedAt };
+      }
+    }
+    return {
+      walletAgeTotal,
+      walletAgeEstablished,
+      updatedAt: new Date(now).toISOString(),
+      recentRuns,
+      ...(health ? { health } : {}),
+    };
   }
 
   private rpcMetrics(body: unknown, instance: string): CollectedMetric[] {
@@ -314,7 +499,10 @@ export class MonitorCollector {
       const key = metric.provider === 'solana'
         ? `solana-endpoint:${metric.endpointId}`
         : `${instance}-${metric.source}-${metric.provider}-${metric.chain}-${metric.endpointIndex}`;
-      const exhausted = metric.creditExhausted > 0;
+      const currentlyExhausted =
+        (metric.retiredUntil != null && metric.retiredUntil > Date.now() && metric.retiredReason === 'credit_exhausted') ||
+        (metric.lastCreditExhaustedAt != null &&
+          (metric.lastSuccessfulAt == null || metric.lastCreditExhaustedAt > metric.lastSuccessfulAt));
       result.push({
         provider,
         key,
@@ -324,15 +512,20 @@ export class MonitorCollector {
         remaining: null,
         limit: null,
         threshold: null,
-        status: exhausted ? 'exhausted' : 'unknown',
+        status: currentlyExhausted ? 'exhausted' : 'unknown',
         source: `${metric.successes} HTTP responses accepted, ${metric.failures} HTTP/transport failures since process start; JSON-RPC errors may still arrive via HTTP 2xx. Credit-exhaustion responses: ${metric.creditExhausted}. Provider balance is not exposed.`,
         updatedAt: metric.lastAt === null ? null : new Date(metric.lastAt).toISOString(),
         ...(metric.provider === 'solana' ? {
           rpcEndpointId: metric.endpointId,
+          rpcKeyId: metric.keyId,
           rpcEndpointIndex: metric.endpointIndex,
           rpcSuccesses: metric.successes,
           rpcFailures: metric.failures,
           rpcCreditExhausted: metric.creditExhausted,
+          rpcRetiredUntil: metric.retiredUntil ?? null,
+          rpcRetiredReason: metric.retiredReason ?? null,
+          rpcLastSuccessfulAt: metric.lastSuccessfulAt,
+          rpcLastCreditExhaustedAt: metric.lastCreditExhaustedAt,
         } : {}),
       });
     }
@@ -345,14 +538,8 @@ export class MonitorCollector {
     const upstream = field(usage, 'upstream');
     const endpoints = field(usage, 'endpoints');
     if (!finiteNonNegative(sampledAtMs) || !Array.isArray(endpoints)) return [];
-    const apiStatusRaw = field(upstream, 'apiStatus');
-    const liveDataStatusRaw = field(upstream, 'liveDataStatus');
-    const apiStatus: FomoApiHealthStatus =
-      apiStatusRaw === 'operational' || apiStatusRaw === 'degraded' || apiStatusRaw === 'down' ? apiStatusRaw : 'unknown';
-    const liveDataStatus: FomoApiHealthStatus =
-      liveDataStatusRaw === 'operational' || liveDataStatusRaw === 'degraded' || liveDataStatusRaw === 'down'
-        ? liveDataStatusRaw
-        : 'unknown';
+    const apiStatus = fomoHealthStatus(field(upstream, 'apiStatus'));
+    const liveDataStatus = fomoHealthStatus(field(upstream, 'liveDataStatus'));
     const samples: FomoApiSample[] = [];
     for (const raw of endpoints) {
       const endpoint = field(raw, 'endpoint');
@@ -480,6 +667,48 @@ export class MonitorCollector {
     return [...other, ...aggregated];
   }
 
+  private extractSolanaEndpointStatuses(metrics: readonly CollectedMetric[]): SolanaRpcEndpointStatus[] {
+    const groups = new Map<string, CollectedMetric[]>();
+    for (const metric of metrics) {
+      if (metric.rpcEndpointId === undefined) continue;
+      const group = groups.get(metric.rpcEndpointId) ?? [];
+      group.push(metric);
+      groups.set(metric.rpcEndpointId, group);
+    }
+    return [...groups.entries()]
+      .sort(([leftId, left], [rightId, right]) => {
+        const leftIndex = Math.min(...left.map((row) => row.rpcEndpointIndex ?? 0));
+        const rightIndex = Math.min(...right.map((row) => row.rpcEndpointIndex ?? 0));
+        return leftIndex - rightIndex || leftId.localeCompare(rightId);
+      })
+      .map(([endpointId, rows], index): SolanaRpcEndpointStatus => {
+        let retired: CollectedMetric | undefined;
+        let keyId: string | undefined;
+        let lastSuccessfulAt = 0;
+        let lastCreditExhaustedAt = 0;
+        for (const row of rows) {
+          keyId ??= row.rpcKeyId;
+          if ((row.rpcRetiredUntil ?? 0) > (retired?.rpcRetiredUntil ?? 0)) retired = row;
+          lastSuccessfulAt = Math.max(lastSuccessfulAt, row.rpcLastSuccessfulAt ?? 0);
+          lastCreditExhaustedAt = Math.max(lastCreditExhaustedAt, row.rpcLastCreditExhaustedAt ?? 0);
+        }
+        return {
+          endpointId,
+          ...(keyId === undefined ? {} : { keyId }),
+          endpointIndex: index + 1,
+          requests: rows.reduce((sum, row) => sum + (row.used ?? 0), 0),
+          successes: rows.reduce((sum, row) => sum + (row.rpcSuccesses ?? 0), 0),
+          failures: rows.reduce((sum, row) => sum + (row.rpcFailures ?? 0), 0),
+          creditExhausted: rows.reduce((sum, row) => sum + (row.rpcCreditExhausted ?? 0), 0),
+          retiredUntil: retired?.rpcRetiredUntil ?? null,
+          retiredReason: retired?.rpcRetiredReason ?? null,
+          lastSuccessfulAt: lastSuccessfulAt || null,
+          lastCreditExhaustedAt: lastCreditExhaustedAt || null,
+          updatedAt: rows.map((row) => row.updatedAt).filter((value): value is string => value !== null).sort().at(-1) ?? null,
+        };
+      });
+  }
+
   private aggregateSolanaMetrics(metrics: readonly CollectedMetric[]): MetricSample[] {
     const groups = new Map<string, CollectedMetric[]>();
     const other: MetricSample[] = [];
@@ -503,6 +732,13 @@ export class MonitorCollector {
       const exhausted = rows.reduce((sum, row) => sum + (row.rpcCreditExhausted ?? 0), 0);
       const used = rows.reduce((sum, row) => sum + (row.used ?? 0), 0);
       const updatedAt = rows.map((row) => row.updatedAt).filter((value): value is string => value !== null).sort().at(-1) ?? null;
+      const now = Date.now();
+      const currentlyExhausted = rows.some((row) =>
+        (row.rpcRetiredUntil != null && row.rpcRetiredUntil > now && row.rpcRetiredReason === 'credit_exhausted') ||
+        (row.rpcLastCreditExhaustedAt != null &&
+          (row.rpcLastSuccessfulAt == null || row.rpcLastCreditExhaustedAt > row.rpcLastSuccessfulAt)),
+      );
+      const anySuccess = rows.some((row) => (row.rpcSuccesses ?? 0) > 0);
       return {
         provider: 'Solana RPC',
         key: `solana-rpc-${index + 1}`,
@@ -512,7 +748,7 @@ export class MonitorCollector {
         remaining: null,
         limit: null,
         threshold: null,
-        status: exhausted > 0 ? 'exhausted' : 'unknown',
+        status: currentlyExhausted ? 'exhausted' : anySuccess ? 'ok' : 'unknown',
         source: `Aggregated ${rows.length} API instance/source counters: ${successes} HTTP responses accepted, ${failures} HTTP/transport failures, ${exhausted} credit-exhaustion responses since process start. Helius account balance is shown separately when project IDs are configured; request counters exclude wallet-watch traffic.`,
         updatedAt,
       };
@@ -617,29 +853,36 @@ export class MonitorCollector {
     };
     const [apiA, apiB, gateway] = await Promise.all([
       readJson(`${this.config.apiAUrl}/api/health`),
-      readJson(`${this.config.apiBUrl}/api/health`),
+      this.config.apiBUrl ? readJson(`${this.config.apiBUrl}/api/health`) : Promise.resolve(null),
       readJson(`${this.config.gatewayUrl}/health`),
     ]);
     const freshnessA = setupFreshness(field(apiA, 'nansen'));
-    const freshnessB = setupFreshness(field(apiB, 'nansen'));
+    const freshnessB = this.config.apiBUrl ? setupFreshness(field(apiB, 'nansen')) : null;
     const instances: Array<{ suffix: 'a' | 'b'; name: string; stats: SetupFreshness | null }> = [
       { suffix: 'a', name: 'Instance A', stats: freshnessA },
-      { suffix: 'b', name: 'Instance B', stats: freshnessB },
+      ...(this.config.apiBUrl ? [{ suffix: 'b' as const, name: 'Instance B', stats: freshnessB }] : []),
     ];
     const active = instances.some(({ stats }) => (stats?.trackedCaCount ?? 0) > 0);
     const result: ServiceSample[] = [];
     if (active) {
       const doors = field(gateway, 'doors');
       const browserReady = field(field(gateway, 'nansen'), 'browserReady');
-      const usableDoor = Array.isArray(doors) && doors.some((door) => {
-        const state = field(door, 'state');
-        return state === 'healthy' || state === 'probation';
-      });
-      const browser = browserReady === true || (browserReady === undefined && usableDoor);
-      result.push(nansenService(
-        'nansen-browser', 'Nansen browser readiness', browser ? 'healthy' : 'degraded', now,
-        browser ? 'A usable browser door is ready' : 'No usable browser door is ready',
-      ));
+      if (browserReady === null && doors === null) {
+        result.push(nansenService(
+          'nansen-browser', 'Nansen browser readiness', 'healthy', now,
+          'Browser doors disabled (using API/RPC)',
+        ));
+      } else {
+        const usableDoor = Array.isArray(doors) && doors.some((door) => {
+          const state = field(door, 'state');
+          return state === 'healthy' || state === 'probation';
+        });
+        const browser = browserReady === true || (browserReady === undefined && usableDoor);
+        result.push(nansenService(
+          'nansen-browser', 'Nansen browser readiness', browser ? 'healthy' : 'degraded', now,
+          browser ? 'A usable browser door is ready' : 'No usable browser door is ready',
+        ));
+      }
     } else {
       result.push(nansenService('nansen-browser', 'Nansen browser readiness', 'unknown', now, 'No tracked CAs'));
     }
@@ -668,13 +911,16 @@ export class MonitorCollector {
         const fresh = stats === null || tracked === 0 ? 0 : metric.fresh;
         const stale = stats === null || tracked === 0 ? 0 : metric.stale;
         const unknown = stats === null || tracked === 0 ? 0 : metric.unknown;
+        const activeRecent = metric.latest !== null && (now - metric.latest) <= 30 * 60_000 && fresh > 0;
         const status = stats === null
           ? 'degraded'
           : tracked === 0
             ? 'unknown'
-            : stale === tracked && unknown === 0
-              ? 'down'
-              : stale > 0 || unknown > 0 || fresh < tracked ? 'degraded' : 'healthy';
+            : activeRecent
+              ? 'healthy'
+              : stale === tracked && unknown === 0
+                ? 'down'
+                : stale > 0 || unknown > 0 || fresh < tracked ? 'degraded' : 'healthy';
         const detail = stats === null ? 'Freshness telemetry unavailable'
           : tracked === 0 ? 'No tracked CAs'
             : `${fresh}/${tracked} tracked CAs fresh; ${stale} stale, ${unknown} unknown` +

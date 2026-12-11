@@ -5,6 +5,7 @@ import { dataStore, parseFomoUsersCsv, type FomoImportRow, type ParsedFomoImport
 import { Button, ConfirmDialog, CopyButton, EmptyState, ErrorState, IconButton, Modal, SkeletonRows, TableShell, Td, TextField, Th, walletNameClass } from './ui';
 import { useAuth } from '../auth/use-auth';
 import { normalizeClan } from '../lib/clan';
+import { FomoUserWalletModal } from './FomoUserWalletModal';
 
 interface Draft {
   handle: string;
@@ -147,6 +148,7 @@ export default function FomoUsersPage() {
   const [users, setUsers] = useState<FomoUser[] | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [modal, setModal] = useState<'new' | FomoUser | null>(null);
+  const [walletUser, setWalletUser] = useState<FomoUser | null>(null);
   const [confirm, setConfirm] = useState<FomoUser | null>(null);
   const [preview, setPreview] = useState<ParsedFomoImportRow[] | null>(null);
   const [importError, setImportError] = useState<string | null>(null);
@@ -408,6 +410,9 @@ export default function FomoUsersPage() {
                   <Td className="min-w-0"><div className="max-w-[180px] truncate font-mono text-ink2" title={u.userId || 'No FOMO userId — matched by handle only'}>{u.userId || <UnresolvedTag />}</div></Td>
                   <Td>
                     <WalletsCell u={u} />
+                    <button type="button" className="mt-1 text-xs text-accent hover:underline" aria-label={`Linked wallets for ${u.handle}`} onClick={() => setWalletUser(u)}>
+                      Linked wallets
+                    </button>
                   </Td>
                   <Td className="font-mono">{u.source || '-'}</Td>
                   <Td className="text-right">
@@ -430,6 +435,7 @@ export default function FomoUsersPage() {
       )}
 
       {modal && <FomoUserModal initial={modal === 'new' ? null : modal} onClose={() => setModal(null)} onSave={saveFomoUser} />}
+      {walletUser && <FomoUserWalletModal key={walletUser.id} user={walletUser} canAdd={isAdmin} onClose={() => setWalletUser(null)} />}
       {confirm && (
         <ConfirmDialog
           title="Delete FOMO user"

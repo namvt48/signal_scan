@@ -46,9 +46,10 @@ test('A/B maintain a gateway union and non-dashboard callers cannot register tar
   assert.equal((await request(undefined, { tokens: [tokenA] })).status, 401);
   assert.equal((await request(tokens.watcher, { tokens: [tokenA] })).status, 403);
   assert.equal((await request(tokens.a, { tokens: [{ ca: 'bad', chain: 'sol' }] })).status, 400);
+  assert.equal((await request(tokens.a, { tokens: [{ ...tokenA, dashboardFwMissing: 'true' }] })).status, 400);
 
-  assert.equal((await request(tokens.a, { tokens: [tokenA] })).status, 200);
-  assert.equal((await request(tokens.b, { tokens: [tokenA, tokenB] })).status, 200);
+  assert.equal((await request(tokens.a, { tokens: [{ ...tokenA, dashboardFwMissing: true }] })).status, 200);
+  assert.equal((await request(tokens.b, { tokens: [{ ...tokenA, dashboardFwMissing: true }, tokenB] })).status, 200);
   assert.deepEqual(listTrackedCas().map(({ address, chain }) => `${chain}:${address}`).sort(), [
     'base:0x0000000000000000000000000000000000000001',
     'sol:11111111111111111111111111111111',
@@ -58,6 +59,10 @@ test('A/B maintain a gateway union and non-dashboard callers cannot register tar
     ['base:0x0000000000000000000000000000000000000001'],
   ]);
   assert.equal((getDb().prepare('SELECT COUNT(*) AS n FROM market_subscriptions').get() as { n: number }).n, 3);
+  const prioritized = getDb().prepare('SELECT caller FROM market_subscriptions WHERE dashboard_fw_missing=1').pluck();
+  assert.deepEqual(prioritized.all(), ['a'], 'B cannot promote scheduling on A');
+  assert.equal((await request(tokens.a, { tokens: [tokenA, { ...tokenB, dashboardFwMissing: true }] })).status, 200);
+  assert.deepEqual(prioritized.all(), [], 'the next snapshot clears the mark; EVM has no priority lane');
 });
 
 test('shared alert source is compacted immediately by acknowledged throughId on single caller', async () => {

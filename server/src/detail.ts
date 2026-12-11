@@ -2,10 +2,13 @@
 // All values come from data already in SQLite (holder_snapshots + token_state);
 // no upstream calls. The only live call (balance chart) lives in crawl.ts.
 
+import { config } from './config.js';
 import { getDb, getMetricPollCache, getTokenState, latestSnapshot, type SnapshotRow } from './db.js';
 import type { Chain } from './shared/chain.js';
 import type { HolderRow } from './providers/provider.js';
-import { GMGN_FW_CACHE_KIND, readCachedGmgnFw } from './gmgn-fw.js';
+import { GMGN_FW_CACHE_KIND, readCachedGmgnFw, readDashboardSolanaFw, selectDashboardFw, type GmgnFw } from './gmgn-fw.js';
+import { getPreferredEvmFw } from './evm-fw-policy.js';
+import { SOLANA_FW_CACHE_KIND, solanaFwForDisplay } from './solana-fw.js';
 
 export interface Top100Row {
   address: string;
@@ -31,7 +34,13 @@ export interface TokenDetail {
   /** Supply fraction held by fresh wallets (nansen_fresh_pct / legacy fresh_rate), 0-100. */
   freshSupplyPct?: number;
   gmgnFreshPct?: number;
+  gmgnFreshSupplyGapPct?: number;
+  gmgnFreshAgeUpperPct?: number;
+  gmgnFreshAgeLowerPct?: number;
+  gmgnFreshAssumed30dSupplyPct?: number;
+  gmgnFreshUnresolvedSupplyPct?: number;
   gmgnFreshCurrent?: boolean;
+  gmgnFreshUpdatedAt?: number;
   /** Nansen gini top-100 SUPPLY share (falls back to Σ snapshot rows' %). */
   top100SupplyPct?: number;
   /** Median token amount across all top-100 holders (incl. exchange-classified). */
@@ -84,9 +93,18 @@ export function buildTokenDetail(ca: string, chain: Chain, fwSource: 'nansen' | 
         : st.fresh_count != null && (st.holders ?? 0) > 0
           ? (st.fresh_count / (st.holders as number)) * 100
           : undefined;
-  const gmgnFw = fwSource === 'gmgn'
-    ? readCachedGmgnFw(getMetricPollCache(ca, chain, GMGN_FW_CACHE_KIND), Date.now())
-    : undefined;
+  const now = Date.now();
+  let gmgnFw: GmgnFw | undefined;
+  if (fwSource === 'gmgn') {
+    if (chain === 'sol' && config.solanaFwMode === 'prefer') {
+      gmgnFw = solanaFwForDisplay(readCachedGmgnFw(getMetricPollCache(ca, chain, SOLANA_FW_CACHE_KIND), now, readDashboardSolanaFw), now);
+    } else {
+      gmgnFw = getPreferredEvmFw(ca, chain, now);
+    }
+    if (!gmgnFw?.current) {
+      gmgnFw = selectDashboardFw(gmgnFw, readCachedGmgnFw(getMetricPollCache(ca, chain, GMGN_FW_CACHE_KIND), now));
+    }
+  }
 
   return {
     ca,
@@ -96,7 +114,13 @@ export function buildTokenDetail(ca: string, chain: Chain, fwSource: 'nansen' | 
     holders: st.nansen_holders ?? st.holders,
     ...(fwSource === 'nansen' ? { freshSupplyPct } : gmgnFw ? {
       gmgnFreshPct: gmgnFw.pct,
+      ...(gmgnFw.supplyGapPct === undefined ? {} : { gmgnFreshSupplyGapPct: gmgnFw.supplyGapPct }),
+      ...(gmgnFw.ageUpperPct === undefined ? {} : { gmgnFreshAgeUpperPct: gmgnFw.ageUpperPct,
+        gmgnFreshUnresolvedSupplyPct: gmgnFw.unresolvedSupplyPct }),
+      ...(gmgnFw.ageLowerPct === undefined ? {} : { gmgnFreshAgeLowerPct: gmgnFw.ageLowerPct,
+        gmgnFreshAssumed30dSupplyPct: gmgnFw.assumed30dSupplyPct }),
       gmgnFreshCurrent: gmgnFw.current,
+      gmgnFreshUpdatedAt: gmgnFw.updatedAt,
     } : {}),
     top100SupplyPct,
     medianHolderAmount,

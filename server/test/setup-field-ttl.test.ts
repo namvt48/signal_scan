@@ -21,7 +21,7 @@ import type { MarketDataProvider, MetricPatch, TokenInfo, WalletTokenHolding } f
 import type { Chain } from '../src/shared/chain.js';
 import type { SetupCacheEntry } from '../src/setup-cache.js';
 
-const { getTokenState, open, insertTrackedCa, reserveMetricPoll, saveMetricPollResponse } = await import('../src/db.js');
+const { getDb, getMetricPollCache, getTokenState, open, insertTrackedCa, reserveMetricPoll, saveMetricPollResponse } = await import('../src/db.js');
 const { upsertTokenInfo, updateTokenAnalytics } = await import('../src/ingest.js');
 const {
   getSetupCacheEntry,
@@ -32,7 +32,7 @@ const {
   stampSetupCacheField,
 } = await import('../src/setup-cache.js');
 const { DoorPool, setPoolForTest } = await import('../src/crawl.js');
-const { flowsSweep, refreshSeries, setPollerDeps, setupSweep } = await import('../src/poller.js');
+const { flowsSweep, getSetupFreshnessStats, refreshSeries, setPollerDeps, setupSweep } = await import('../src/poller.js');
 const { config } = await import('../src/config.js');
 
 const CHAIN: Chain = 'sol';
@@ -221,6 +221,28 @@ test('gini pass WITH nansenFreshPct stamps info_at — the CA then sits on the 3
   assert.equal(metricCalls.get(ca), 1, 'a stamped gini (61s < 3h) is NOT re-asked');
 });
 
+test('a fresh durable Gini response repairs missing state at its actual capture time without buying it again', async () => {
+  open(':memory:');
+  loadSetupCache(tempCache());
+  const ca = 'CA-GINI-RESTORE';
+  const now = Date.now();
+  const sampledAt = now - HOUR;
+  const due = sampledAt + config.pollSetupMs;
+  insertTrackedCa({ address: ca, chain: CHAIN, note: '' });
+  saveMetricPollResponse(ca, CHAIN, 'gini', sampledAt, due, { nansenFreshPct: 0 });
+  const calls = new Map<string, number>();
+  const provider = countingProvider(now, calls);
+  setPollerDeps(provider, null);
+  await atClock(now, () => setupSweep(provider));
+  await atClock(due - 1, () => setupSweep(provider));
+  assert.equal(calls.size, 0);
+  assert.equal(getTokenState(ca, CHAIN)?.nansen_fresh_pct, 0);
+  assert.deepEqual(JSON.parse(getTokenState(ca, CHAIN)!.fresh_history_json!), [{ t: sampledAt, value: 0 }]);
+  await atClock(due, () => setupSweep(provider));
+  assert.equal(calls.get(ca), 1);
+  assert.deepEqual(JSON.parse(getTokenState(ca, CHAIN)!.fresh_history_json!), [{ t: sampledAt, value: 0 }, { t: due, value: 30 }]);
+});
+
 test('refreshSeries: fresh series with no info_at applies from cache and invents no gini stamp', async () => {
   const ca = 'CA-TTL-NO-INFO';
   open(':memory:');
@@ -402,9 +424,7 @@ test('flowsSweep: a cached CA parked on info_at only (no series_at) still OWES i
   insertTrackedCa({ address: ca, chain: CHAIN, note: '' });
   upsertTokenInfo(info(ca, now));
   updateTokenAnalytics(ca, CHAIN, { genesisBal: 120 });
-  // gini landed (info_at), so setupSweep now counts this CA done — but the credit series
-  // never did, and that pass is the CA's ONLY retry path. Parking it here leaves T100 at
-  // NULL forever, so this filter must key on the series marker, never on entry presence.
+  // The free and paid datasets are independent: a Fresh stamp says nothing about T100.
   putSetupCacheEntry(entryFor(ca, { taken_at: now - HOUR, info_at: now - HOUR }));
 
   await flowsSweep();
@@ -413,7 +433,7 @@ test('flowsSweep: a cached CA parked on info_at only (no series_at) still OWES i
   assert.equal(exchangeCalls, 0, 'the known genesis_bal keeps the LF write-once guard');
 });
 
-test('flowsSweep: a tracked CA with NO cache entry is setupSweep\'s job — 0 calls', async () => {
+test('flowsSweep services an active CA without setup JSON and does not rebuy its fresh fields', async () => {
   const ca = 'CA-FLOWS-NOCACHE';
   open(':memory:');
   loadSetupCache(tempCache());
@@ -421,12 +441,89 @@ test('flowsSweep: a tracked CA with NO cache entry is setupSweep\'s job — 0 ca
   await installFakeDoor();
   setPollerDeps(countingProvider(now, new Map()), null, installFakeFlows(flowRows([[2, 900], [1, 600], [0, 700]], now), flowRows([[2, 120], [1, 130]], now)));
   insertTrackedCa({ address: ca, chain: CHAIN, note: '' });
-  upsertTokenInfo(info(ca, now)); // row exists, but no cache entry → not flowsSweep's to fetch
+  upsertTokenInfo(info(ca, now));
 
   await flowsSweep();
 
-  assert.equal(seriesCalls, 0, 'an uncached CA is left to setupSweep — flowsSweep must not fetch');
-  assert.equal(exchangeCalls, 0, 'and must not fetch its LF either');
+  assert.equal(getTokenState(ca, CHAIN)?.t100_multiple, 1.5);
+  assert.equal(getTokenState(ca, CHAIN)?.genesis_bal, null, 'unknown Sol LF stays unknown until the worker publishes');
+  await flowsSweep();
+  assert.equal(seriesCalls, 1);
+  assert.equal(exchangeCalls, 0);
+});
+
+test('flows-only T100 progresses without a market row; a partial chart cannot manufacture that row', async (t) => {
+  open(':memory:');
+  loadSetupCache(tempCache());
+  const ca = 'CA-FLOWS-NO-MARKET-STATE';
+  let clock = Date.now();
+  t.mock.method(Date, 'now', () => clock);
+  insertTrackedCa({ address: ca, chain: CHAIN, note: '' });
+  let attempts = 0;
+  const labels: string[] = [];
+  setPollerDeps(countingProvider(clock, new Map()), null, { tokenFlows: async ({ label, date }) => {
+    labels.push(label);
+    const peak = { date: date.from, token_amount: 900, holders_count: 1 };
+    if (++attempts === 1) return [peak];
+    clock += 75;
+    return [peak, { date: date.to, token_amount: 600, holders_count: 1 }];
+  } });
+  await flowsSweep();
+  assert.equal(getTokenState(ca, CHAIN), undefined, 'an incomplete first response creates no token state');
+  const retryAt = getMetricPollCache(ca, CHAIN, 't100')!.next_allowed_at;
+  clock = retryAt - 1;
+  await flowsSweep();
+  assert.deepEqual(labels, ['top_100_holders']);
+  clock = retryAt;
+  await flowsSweep();
+  await flowsSweep();
+  assert.deepEqual(labels, ['top_100_holders', 'top_100_holders'], 'fresh T100 is not repurchased; LF needs a deployment time');
+  const state = getTokenState(ca, CHAIN)!;
+  assert.equal(state.t100_multiple, 1.5);
+  assert.deepEqual(JSON.parse(state.t100_history_json!).map((p: { t: number }) => p.t), [retryAt + 75]);
+  assert.equal(state.price, null);
+  assert.equal(state.genesis_bal, null);
+});
+
+test('restart without setup JSON or evidence: actual legacy T100 history drives the exact TTL', async (t) => {
+  const dbFile = join(mkdtempSync(join(tmpdir(), 't100-cadence-')), 'state.db');
+  const ca = 'CA-T100-DURABLE-CLOCK';
+  const due = Date.now();
+  const observed = due - config.pollFlowsMs;
+  let clock = due - 1;
+  t.mock.method(Date, 'now', () => clock);
+  open(dbFile);
+  loadSetupCache(tempCache());
+  insertTrackedCa({ address: ca, chain: CHAIN, note: '' });
+  upsertTokenInfo(info(ca, due));
+  updateTokenAnalytics(ca, CHAIN, { t100Multiple: 1.056 }, observed);
+  const requests: string[] = [];
+  setPollerDeps(countingProvider(due, new Map()), null, { tokenFlows: async ({ label }) => {
+    requests.push(label);
+    if (label === 'exchange') return flowRows([[2, 120], [1, 130]], due);
+    clock += 257; // Receipt is neither the slot deadline nor a Nansen bucket time.
+    return flowRows([[2, 900], [1, 600]], due);
+  } });
+  const history = () => JSON.parse(getTokenState(ca, CHAIN)!.t100_history_json!) as { t: number; value: number }[];
+  const restart = () => { getDb().close(); open(dbFile); loadSetupCache(tempCache()); };
+  restart();
+  await flowsSweep();
+  assert.deepEqual(requests, [], 'no Sol LF purchase, and T100 is not due yet');
+  assert.equal(getSetupFreshnessStats(clock, HOUR).t100FreshCount, 1);
+  clock = due;
+  assert.equal(getSetupFreshnessStats(clock, HOUR).t100StaleCount, 1);
+  await flowsSweep();
+  assert.deepEqual(requests, ['top_100_holders']);
+  assert.deepEqual(history().map((p) => [p.t, p.value]), [[observed, 1.056], [due + 257, 1.5]]);
+  assert.equal(getMetricPollCache(ca, CHAIN, 't100')?.response_at, due + 257);
+  restart();
+  clock += config.pollFlowsMs - 1;
+  await flowsSweep();
+  assert.deepEqual(requests, ['top_100_holders'], 'a fresh T100 is not repurchased after another restart');
+  clock += config.pollFlowsMs * 2; // Several elapsed slots produce ONE actual recovery capture.
+  await flowsSweep();
+  assert.deepEqual(history().map((p) => p.t), [observed, due + 257, clock]);
+  assert.deepEqual(requests, ['top_100_holders', 'top_100_holders']);
 });
 
 /** A marker-carrying, payload-less entry — numeric fields absent, arrays empty. */

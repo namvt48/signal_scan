@@ -3,7 +3,10 @@ import { after, before, test } from 'node:test';
 import assert from 'node:assert/strict';
 import type { Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
-import { insertTrackedCa, open } from '../src/db.js';
+import { config } from '../src/config.js';
+import { getDb, insertTrackedCa, open, saveMetricPollResponse } from '../src/db.js';
+import { EVM_FW_CACHE_KIND } from '../src/evm-fw-policy.js';
+import { diagnosePublicExportNotFound } from '../src/public-export-route.js';
 import type { PublicExportSnapshot } from '../src/public-export-snapshot.js';
 import { createPublicExportApp } from '../src/public-export-server.js';
 
@@ -58,4 +61,20 @@ test('404 details log diagnostic metadata without changing the public response',
   assert.equal(metadata.ca, 'diagnostic-test-ca');
   assert.equal(metadata.reason, 'incomplete');
   assert.deepEqual(metadata.missingFields, ['token_state']);
+});
+
+test('diagnostics do not report a current EVM observation stale at the GMGN TTL', (t) => {
+  const settings = { evmFwMode: config.evmFwMode, evmFwIntervalMs: config.evmFwIntervalMs, pollSetupMs: config.pollSetupMs };
+  t.after(() => { Object.assign(config, settings); });
+  Object.assign(config, { evmFwMode: 'prefer', evmFwIntervalMs: 120_000, pollSetupMs: 60_000 });
+  const now = Date.now();
+  const at = now - config.pollSetupMs;
+  const ca = 'diagnostic-evm';
+  getDb().prepare('INSERT INTO token_state (ca, chain) VALUES (?, ?)').run(ca, 'eth');
+  saveMetricPollResponse(ca, 'eth', EVM_FW_CACHE_KIND, at, now, {
+    publishable: true, pct: 0, history: [{ t: at, value: 0, publishable: true }],
+  });
+  const result = diagnosePublicExportNotFound('eth', ca, 'detail', now);
+  assert.equal(result.reason, 'incomplete');
+  assert.deepEqual(result.missingFields, ['symbol', 'supply', 'price', 't100', 'genesis']);
 });

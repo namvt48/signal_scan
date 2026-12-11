@@ -47,12 +47,9 @@ test('SOL holdings add membership without trades, and removing a wallet hides it
   assert.deepEqual(watchedCasForWallet(sol.id), [SOL_CA]);
 
   saveSolWalletHoldings(sol.id, [{ ca: SOL_CA, amount: 0 }]);
-  assert.deepEqual(trackedWalletStats(SOL_CA, 'sol', Date.now()), []);
-  assert.equal(
-    (getDb().prepare("SELECT count(*) AS n FROM zero_holdings WHERE member_type = 'wallet' AND member_id = ? AND ca = ? AND chain = 'sol'").get(sol.id, SOL_CA) as { n: number }).n,
-    0,
-    'scan-only zero snapshots must not create permanent wallet/CA tombstones',
-  );
+  const exited = trackedWalletStats(SOL_CA, 'sol', Date.now());
+  assert.deepEqual(exited.map(({ name, holdingAmount, balUsd }) => [name, holdingAmount, balUsd]), [['SOL wallet', 0, 0]]);
+  assert.deepEqual(trackedWalletStatsByCa(Date.now()).get(`sol:${SOL_CA}`), exited);
   assert.equal(sumHoldingAmount(SOL_CA, 'sol'), 0);
   assert.deepEqual(trackedByPairs([SOL_CA]), []);
 
@@ -92,7 +89,7 @@ test('positive EVM snapshots create holder membership without BUY history and st
   );
 });
 
-test('zero snapshot keeps an actual watch-buy member in the existing zero-holding grace window', () => {
+test('zero snapshot keeps a watch-buy member with an exact zero balance', () => {
   insertTrackedCa({ address: SOL_CA, chain: 'sol', note: 'watch-zero' });
   const sol = insertWallet({ address: '11111111111111111111111111111111', name: 'SOL buyer', tags: [], chain: 'sol', source: 'manual' });
   insertTrades(sol.id, [{ tx: 'sol-watch-buy', ts: Date.now(), side: 'buy', ca: SOL_CA, chain: 'sol', amountUsd: 10, price: 1 }], 'watch');

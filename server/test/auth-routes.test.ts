@@ -135,6 +135,8 @@ async function req(method: string, path: string, opts: { token?: string; body?: 
 const FOMO_ROUTES: ReadonlyArray<readonly [method: string, path: string]> = [
   ['GET', '/api/fomo-users'],
   ['POST', '/api/fomo-users'],
+  ['GET', '/api/fomo-users/some-id/wallets'],
+  ['POST', '/api/fomo-users/some-id/wallets'],
   ['PATCH', '/api/fomo-users/some-id'],
   ['DELETE', '/api/fomo-users/some-id'],
   ['POST', '/api/fomo-users/import'],
@@ -146,6 +148,7 @@ const FOMO_ROUTES: ReadonlyArray<readonly [method: string, path: string]> = [
 /** Admin-only FOMO mutations and sync controls. */
 const FOMO_ADMIN_CONTROLS: ReadonlyArray<readonly [method: string, path: string]> = [
   ['POST', '/api/fomo-users'],
+  ['POST', '/api/fomo-users/some-id/wallets'],
   ['PATCH', '/api/fomo-users/some-id'],
   ['DELETE', '/api/fomo-users/some-id'],
   ['POST', '/api/fomo-users/import'],
@@ -168,6 +171,8 @@ const FOMO_TRADE_BODY = {
 test('resolveRouteAccess pins FOMO gates to their exact roles', () => {
   assert.deepEqual(resolveRouteAccess('GET', '/api/fomo-users'), ['admin', 'viewer', 'service']);
   assert.deepEqual(resolveRouteAccess('POST', '/api/fomo-users'), ['admin']);
+  assert.deepEqual(resolveRouteAccess('GET', '/api/fomo-users/some-id/wallets'), ['admin', 'viewer', 'service']);
+  assert.deepEqual(resolveRouteAccess('POST', '/api/fomo-users/some-id/wallets'), ['admin']);
   assert.deepEqual(resolveRouteAccess('PATCH', '/api/fomo-users/some-id'), ['admin']);
   assert.deepEqual(resolveRouteAccess('DELETE', '/api/fomo-users/some-id'), ['admin']);
   assert.deepEqual(resolveRouteAccess('POST', '/api/fomo-users/import'), ['admin']);

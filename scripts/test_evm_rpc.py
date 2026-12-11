@@ -1,5 +1,6 @@
 """Deterministic tests for EVM provider cooldown and capability handling."""
 
+import os
 import unittest
 import threading
 from concurrent.futures import ThreadPoolExecutor
@@ -87,6 +88,34 @@ class RpcTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "10 block range"):
             rpc.call("bsc", "eth_getLogs", [], [self.urls[0]])
         self.assertEqual(rpc.ready_urls([self.urls[0]], "eth_getLogs"), [self.urls[0]])
+
+    def test_shared_alchemy_budget_falls_through_without_using_an_http_attempt(self):
+        base = "https://base-mainnet.g.alchemy.com/v2/test"
+        bsc = "https://bnb-mainnet.g.alchemy.com/v2/test"
+        public = "https://public.invalid"
+        calls = []
+
+        def send(url, payload, timeout):
+            calls.append((url, payload["method"]))
+            return {"result": []}
+
+        config.http_json = send
+        with patch.dict(os.environ, {"EVM_WATCH_ALCHEMY_CU_PER_MIN": "60", "EVM_RPC_MIN_INTERVAL_SECONDS": "0"}), \
+                patch.object(rpc, "_rate_clock", lambda: self.now[0]):
+            rpc.call("base", "eth_getLogs", [], [base, public], tries=1)
+            rpc.call("bsc", "eth_blockNumber", [], [bsc, public], tries=1)
+            with self.assertRaises(rpc.RpcUnavailable) as blocked:
+                rpc.call("base", "eth_getLogs", [], [base])
+            self.assertEqual(blocked.exception.category, "local_budget")
+            self.now[0] += 60
+            rpc.call("bsc", "eth_blockNumber", [], [bsc, public], tries=1)
+        self.assertEqual(calls, [(base, "eth_getLogs"), (public, "eth_blockNumber"), (bsc, "eth_blockNumber")])
+
+    def test_range_limit_retains_numeric_cap_without_echoing_secret_paths(self):
+        config.http_json = lambda *a, **kw: {"error": {"message": "range limited to 0 - 10 blocks range; https://rpc.invalid/private-token"}}
+        with self.assertRaisesRegex(RuntimeError, "up to a 10 block range") as caught:
+            rpc.call("eth", "eth_getLogs", [], self.urls, tries=1)
+        self.assertNotIn("private-token", str(caught.exception))
 
     def test_address_less_logs_are_permission_not_range(self):
         calls = []

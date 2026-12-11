@@ -41,6 +41,7 @@ export interface SetupCacheEntry {
    * Optional: absent at runtime means "never obtained" (stale); a legacy entry
    * gets it backfilled from `taken_at` once, at load time (parseEntry). */
   info_at?: number;
+  /** Actual T100 capture time, not the time a partial chart or LF was received. */
   series_at?: number;
   /** LF query bucket provenance; absent on legacy entries until revalidated. */
   lf_rule?: 'bucket-hour-v2' | 'bucket-day-v2';
@@ -237,7 +238,7 @@ export function refreshSetupCacheIfChanged(): void {
 }
 
 /** Merge legacy per-instance caches into the gateway-owned cache before cutover. */
-export function mergeSetupCacheFiles(sourceFiles: readonly string[], destination = config.setupCacheFile): number {
+export function mergeSetupCacheFiles(sourceFiles: readonly string[], destination = config.setupCacheFile): ReadonlyMap<string, SetupCacheEntry> {
   const mergedEntries = new Map<string, SetupCacheEntry>();
   const mergedRetries = new Map<string, SetupRetryState>();
   for (const file of [destination, ...sourceFiles]) {
@@ -251,6 +252,7 @@ export function mergeSetupCacheFiles(sourceFiles: readonly string[], destination
         const currentSeriesAt = current.series_at ?? 0;
         const entrySeriesAt = entry.series_at ?? 0;
         const series = entrySeriesAt > currentSeriesAt ? entry : current;
+        const lf = current.chain === 'sol' ? (current.genesis_bal !== undefined ? current : entry) : series;
         mergedEntries.set(key, {
           ...current,
           taken_at: Math.max(current.taken_at, entry.taken_at),
@@ -259,12 +261,12 @@ export function mergeSetupCacheFiles(sourceFiles: readonly string[], destination
           window: series.window,
           ...(series.series_from === undefined ? {} : { series_from: series.series_from }),
           series: series.series,
-          exchange: series.exchange,
+          exchange: lf.exchange,
           ...(series.t100_pct === undefined ? {} : { t100_pct: series.t100_pct }),
           ...(series.t100_multiple === undefined ? {} : { t100_multiple: series.t100_multiple }),
           ...(series.anchor_at === undefined ? {} : { anchor_at: series.anchor_at }),
-          ...(series.genesis_bal === undefined ? {} : { genesis_bal: series.genesis_bal }),
-          ...(series.lf_rule === undefined ? {} : { lf_rule: series.lf_rule }),
+          ...(lf.genesis_bal === undefined ? {} : { genesis_bal: lf.genesis_bal }),
+          ...(lf.lf_rule === undefined ? {} : { lf_rule: lf.lf_rule }),
         });
       }
     }
@@ -278,7 +280,7 @@ export function mergeSetupCacheFiles(sourceFiles: readonly string[], destination
   retries = mergedRetries;
   loaded = true;
   persist();
-  return entries.size;
+  return entries;
 }
 export function getSetupRetry(ca: string, chain: Chain, field: SetupRetryField): SetupRetryState | undefined {
   ensureLoaded();
@@ -339,8 +341,8 @@ export function isInfoFresh(e: SetupCacheEntry, now: number): boolean {
   return e.info_at !== undefined && now - e.info_at < config.pollSetupMs;
 }
 
-/** T100-series freshness: marker = "we OBTAINED the series at series_at"; absent ⇒
- * never obtained ⇒ stale (a legacy entry is backfilled once at LOAD, parseEntry). */
+/** File-only T100 freshness. Durable observation and retry clocks take
+ * precedence for scheduling; legacy entries are backfilled on load. */
 export function isSeriesFresh(e: SetupCacheEntry, now: number): boolean {
   return e.series_at !== undefined && now - e.series_at < config.pollFlowsMs;
 }
@@ -356,9 +358,9 @@ export function stampSetupCacheField(ca: string, chain: Chain, field: 'info_at' 
 }
 
 /**
- * Keep setup data across subscription churn; pruning is based on age, not
- * membership. Keep untracked retry state through its cooldown and retention
- * window. Returns the number of data entries removed; persists either removal.
+ * An active token's cache also carries LF provenance; keep it while tracked.
+ * Keep inactive data and retries through their retention window for re-adds.
+ * Returns the number of data entries removed; persists either removal.
  */
 export function pruneSetupCache(now: number, trackedKeys: ReadonlySet<string>): number {
   // C2 guard: a just-reset DB leaves tracked_cas EMPTY — pruning against the
@@ -369,7 +371,7 @@ export function pruneSetupCache(now: number, trackedKeys: ReadonlySet<string>): 
   const cutoff = now - Math.max(PRUNE_AGE_FACTOR * config.pollSetupMs, config.pollFlowsMs);
   let dropped = 0;
   for (const [key, e] of entries) {
-    if (Math.max(e.taken_at, e.info_at ?? e.taken_at, e.series_at ?? e.taken_at) < cutoff) {
+    if (!trackedKeys.has(key) && Math.max(e.taken_at, e.info_at ?? e.taken_at, e.series_at ?? e.taken_at) < cutoff) {
       entries.delete(key);
       dropped += 1;
     }

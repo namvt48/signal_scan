@@ -1,0 +1,4 @@
+*
+!Dockerfile
+!patch.mjs
+!verify.mjs

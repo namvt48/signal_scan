@@ -6,6 +6,7 @@ Tách từ scripts/wallet_watch.py (T7) — dời nguyên văn.
 """
 
 import json
+import os
 import random
 import sys
 import threading
@@ -13,14 +14,24 @@ import time
 import math
 from typing import Any, Iterator
 
-from watchers.common import config
-from watchers.common.config import RPC_DEFAULTS, load_config_from_api
+from watchers.common import config, helius_pool
+from watchers.common.config import RPC_DEFAULTS, RpcCreditProbe, load_config_from_api
 from watchers.common.emit import fmt, jl_write, watch_trade_event
 from watchers.common.price import _warm_prices
-from watchers.common.state import _beat, save_state
+from watchers.common.state import (
+    _beat,
+    flush_state_if_dirty,
+    is_debounced_mode,
+    mark_state_dirty,
+    save_state,
+    set_debounced_mode,
+)
 from watchers.sol.classify import TIER_A, TIER_B, _keys, _target_event, detect_events
-from watchers.sol.recovery import initialize_tracking_window, reconcile_cycle
+from watchers.sol.recovery import fast_gap_fill_wallets, initialize_tracking_window, reconcile_cycle
 _PROCESS_LOCK = threading.RLock()
+_LIVE_WORKERS = max(1, int(os.environ.get("SOL_WS_WORKERS", "6")))
+_LIVE_GETTX_RETRIES = max(0, int(os.environ.get("SOL_LIVE_GETTX_RETRIES", "2")))
+_STATE_FLUSH_INTERVAL_S = max(1.0, float(os.environ.get("SOL_STATE_FLUSH_S", "30.0")))
 
 
 
@@ -32,7 +43,12 @@ _emitted: set[tuple[str, str, str | None, str | None, int | None]] = set()
 
 
 def _handle_tx(tx, sig, wallets, st, provenance="live") -> bool:
-    """Classify and deliver one transaction; False keeps its source cursor open."""
+    """Classify and deliver one transaction; False keeps its source cursor open.
+
+    Network I/O (config refresh, batch price warming, API delivery) runs OUTSIDE
+    ``_PROCESS_LOCK`` so concurrent live workers and background recovery never block
+    each other. Only short in-memory state/dedup updates acquire ``_PROCESS_LOCK``.
+    """
     if config._cfg_next and time.time() >= config._cfg_next:
         load_config_from_api(wallets)
     cutoff = config._tracking_since_ms
@@ -60,21 +76,23 @@ def _handle_tx(tx, sig, wallets, st, provenance="live") -> bool:
     hits = [wallet for wallet in wallets if wallet in keys]
     if not hits:
         return True
-    _warm_prices(tx)
+    _warm_prices(tx, hits)
     complete = True
     for wallet in hits:
-        observation_start = st.get("sol_recovery", {}).get(wallet, {}).get("observation_start_ms")
+        with _PROCESS_LOCK:
+            observation_start = st.get("sol_recovery", {}).get(wallet, {}).get("observation_start_ms")
         event_provenance = provenance
         if isinstance(observation_start, int) and event_ts_ms < observation_start:
             event_provenance = "historical"
         events = detect_events(tx, wallet)
-        fresh = []
-        for event in events:
-            event["ts_epoch_ms"] = event_ts_ms
-            event["provenance"] = event_provenance
-            key = (sig, wallet, event.get("mint"), event.get("side"), event.get("step"))
-            if key not in _emitted:
-                fresh.append(event)
+        with _PROCESS_LOCK:
+            fresh = []
+            for event in events:
+                event["ts_epoch_ms"] = event_ts_ms
+                event["provenance"] = event_provenance
+                key = (sig, wallet, event.get("mint"), event.get("side"), event.get("step"))
+                if key not in _emitted:
+                    fresh.append(event)
         route_events = [event for event in fresh if event.get("type") == "SWAP"]
         hops = [
             event
@@ -96,12 +114,13 @@ def _handle_tx(tx, sig, wallets, st, provenance="live") -> bool:
         if not delivered:
             complete = False
             continue
-        st["wallets"].setdefault(wallet, {})["head"] = sig
-        for event in fresh:
-            key = (sig, wallet, event.get("mint"), event.get("side"), event.get("step"))
-            _emitted.add(key)
-            event.pop("_route_index", None)
-            jl_write(event)
+        with _PROCESS_LOCK:
+            st["wallets"].setdefault(wallet, {})["head"] = sig
+            for event in fresh:
+                key = (sig, wallet, event.get("mint"), event.get("side"), event.get("step"))
+                _emitted.add(key)
+                event.pop("_route_index", None)
+                jl_write(event)
     return complete
 
 def _intermediate_route_hops(events: list[dict[str, Any]]) -> set[int]:
@@ -599,36 +618,79 @@ def _ws_shards(items, n):
     return [items[i::n] for i in range(n)]
 
 
-def process_sig(sig, wallets, st, err=None, provenance="live") -> bool:
+def _next_ws_key(endpoints: list[str], start: int) -> tuple[int, float, RpcCreditProbe | None]:
+    """Reserve the first eligible key; wait only when every key is cooling or under probe."""
+    soonest, wait = start, float("inf")
+    for offset in range(len(endpoints)):
+        index = (start + offset) % len(endpoints)
+        remaining, probe = config.rpc_credit_slot(endpoints[index])
+        if remaining == 0:
+            return index, 0.0, probe
+        if remaining < wait:
+            soonest, wait = index, remaining
+    return soonest, wait, None
+
+
+def _fetch_transaction(sig: str, preferred_endpoint: str | None = None):
+    params = [
+        sig,
+        {
+            "encoding": "jsonParsed",
+            "maxSupportedTransactionVersion": 1,
+            "commitment": "confirmed",
+        },
+    ]
+    if preferred_endpoint is not None:
+        try:
+            return config.rpc("getTransaction", params, preferred_endpoint=preferred_endpoint)
+        except TypeError:
+            # Backwards compatibility for test doubles that accept only (method, params)
+            return config.rpc("getTransaction", params)
+    return config.rpc("getTransaction", params)
+
+
+def process_sig(sig, wallets, st, err=None, provenance="live", preferred_endpoint=None) -> bool:
     """Fetch and deliver one transaction; False leaves the recovery cursor unchanged."""
     if err is not None:
         return True
-    try:
-        tx = config.rpc(
-            "getTransaction",
-            [
-                sig,
-                {
-                    "encoding": "jsonParsed",
-                    "maxSupportedTransactionVersion": 1,
-                    "commitment": "confirmed",
-                },
-            ],
-        )
-    except Exception as exc:
-        print(f"  ! {sig[:12]}… getTransaction: {exc}", file=sys.stderr)
-        return False
+    tx = None
+    max_attempts = (1 + _LIVE_GETTX_RETRIES) if provenance == "live" else 1
+    for attempt in range(max_attempts):
+        ep = preferred_endpoint if attempt == 0 else None
+        try:
+            tx = _fetch_transaction(sig, preferred_endpoint=ep)
+        except Exception as exc:
+            print(f"  ! {sig[:12]}… getTransaction: {exc}", file=sys.stderr)
+            return False
+        if tx:
+            break
+        if attempt + 1 < max_attempts:
+            time.sleep(0.25 * (attempt + 1))
     if not tx:
         return False
     try:
-        with _PROCESS_LOCK:
-            handled = _handle_tx(tx, sig, list(wallets), st, provenance)
-            if handled is False:
-                return False
-            save_state(st)
+        handled = _handle_tx(tx, sig, list(wallets), st, provenance)
+        if handled is False:
+            return False
+        if is_debounced_mode():
+            mark_state_dirty()
+        else:
+            with _PROCESS_LOCK:
+                save_state(st)
     except Exception as exc:
         print(f"  ! {sig[:12]}… process: {type(exc).__name__}: {str(exc)[:80]}", file=sys.stderr)
         return False
+    return True
+
+
+def _reconcile_step(wallets, st) -> None:
+    cutoff = config._tracking_since_ms
+    if not (isinstance(cutoff, int) and not isinstance(cutoff, bool) and cutoff > 0):
+        return
+    initialize_tracking_window(st, tuple(wallets), cutoff, _PROCESS_LOCK)
+    reconcile_cycle(tuple(wallets), st, process_sig, _PROCESS_LOCK)
+
+
 async def _reconcile_loop(wallets, st, interval=30.0):
     """Run bounded history reconciliation without blocking the websocket loop."""
     import asyncio
@@ -638,10 +700,7 @@ async def _reconcile_loop(wallets, st, interval=30.0):
         try:
             cutoff = config._tracking_since_ms
             if isinstance(cutoff, int) and not isinstance(cutoff, bool) and cutoff > 0:
-                initialize_tracking_window(st, tuple(wallets), cutoff, _PROCESS_LOCK)
-                await asyncio.to_thread(
-                    reconcile_cycle, tuple(wallets), st, process_sig, _PROCESS_LOCK
-                )
+                await asyncio.to_thread(_reconcile_step, tuple(wallets), st)
         except Exception as exc:
             print(
                 f"  ! SOL recovery: {type(exc).__name__}: {str(exc)[:100]}",
@@ -660,6 +719,7 @@ def run_ws_feed(wallets, st) -> None:
         sys.exit("feed=ws cần:  pip install websockets   (hoặc --feed block)")
 
     wallets[:] = [w for w in wallets if _valid_pubkey(w)]
+    helius_pool.reload_endpoints(force=True)
 
     interval = max(1.0, float(getattr(config, "_SOL_RECONCILE_INTERVAL_S", 30.0)))
 
@@ -668,91 +728,213 @@ def run_ws_feed(wallets, st) -> None:
             _beat()
             await asyncio.sleep(30)
 
-    async def _worker(q):
+    async def _state_flush_loop():
         while True:
-            sig, err = await q.get()
+            await asyncio.sleep(_STATE_FLUSH_INTERVAL_S)
             try:
-                await asyncio.to_thread(process_sig, sig, wallets, st, err)
+                await asyncio.to_thread(
+                    flush_state_if_dirty,
+                    st,
+                    _PROCESS_LOCK,
+                    min_interval_s=_STATE_FLUSH_INTERVAL_S,
+                )
+            except Exception as exc:
+                print(
+                    f"  ! state flush: {type(exc).__name__}: {str(exc)[:80]}",
+                    file=sys.stderr,
+                )
+
+    async def _worker(q, in_flight: set[str]):
+        while True:
+            sig, err, ep = await q.get()
+            try:
+                await asyncio.to_thread(
+                    process_sig, sig, wallets, st, err, "live", ep
+                )
             except Exception as e:
                 print(f"  ! worker process_sig {sig[:12]}…: {type(e).__name__}: {str(e)[:80]}", file=sys.stderr)
             finally:
+                in_flight.discard(sig)
                 q.task_done()
 
-    async def _shard(sid, sliced, eps, nshard, q):
-        k = sid
-        backoff = 1.0
+    async def _listen(ws, endpoint, q, in_flight: set[str], until_ack=None):
         while True:
+            m = json.loads(await ws.recv())
+            _beat()
+            reply = m.get("id") is not None and "params" not in m
+            payload = m if reply else (m.get("params") or {})
+            if "error" in payload:
+                error = payload["error"]
+                if config.retire_rpc_credit(endpoint, error):
+                    raise RuntimeError("RPC credit exhausted")
+                raise RuntimeError(error["message"] if reply else str(error)[:60])
+            if reply:
+                if type(m["id"]) is int and m["id"] == until_ack and type(m.get("result")) is int and m["result"] >= 0:
+                    return  # matching logsSubscribe acknowledgement with a subscription ID
+            else:
+                v = payload.get("result", {}).get("value", {})
+                sig = v.get("signature")
+                if not sig or v.get("err") is not None:
+                    continue
+                if sig in in_flight:
+                    continue
+                in_flight.add(sig)
+                try:
+                    q.put_nowait((sig, None, endpoint))
+                except asyncio.QueueFull:
+                    in_flight.discard(sig)
+                    await q.put((sig, None, endpoint))
+
+    def _active_eps_snapshot() -> list[str]:
+        return [u for u in config.RPCS if u not in RPC_DEFAULTS] or list(config.RPCS)
+
+    async def _shard(sid, sliced, initial_endpoint, nshard, q, in_flight: set[str], assigned_eps: dict[int, str]):
+        eps = _active_eps_snapshot()
+        try:
+            k = eps.index(initial_endpoint)
+        except ValueError:
+            k = sid % max(1, len(eps))
+        backoff = 1.0
+        had_connected = False
+        while True:
+            eps = _active_eps_snapshot()
+            if not eps:
+                await asyncio.sleep(2.0)
+                continue
+            k = k % len(eps)
+            k, wait, probe = _next_ws_key(eps, k)
+            if wait:
+                await asyncio.sleep(wait)
+                continue
+            endpoint = eps[k]
+            assigned_eps[sid] = endpoint
             try:
                 async with websockets.connect(
-                    _wss(eps[k % len(eps)]), open_timeout=10,
+                    _wss(endpoint), open_timeout=10,
                     ping_interval=20, ping_timeout=60, max_size=None,
                 ) as ws:
                     for i, w in enumerate(sliced, 1):
+                        wait, probe = config.rpc_credit_slot(endpoint, owner=probe)
+                        if wait:
+                            raise RuntimeError("RPC credit cooling")
                         await ws.send(json.dumps({
                             "jsonrpc": "2.0", "id": i, "method": "logsSubscribe",
-                            "params": [{"mentions": [w]}],
+                            "params": [{"mentions": [w]}, {"commitment": "confirmed"}],
                         }))
+                        if probe is not None:
+                            await asyncio.wait_for(_listen(ws, endpoint, q, in_flight, until_ack=i), timeout=10)
+                            config.finish_rpc_probe(probe, recovered=True)
+                            helius_pool.record_success(endpoint)
+                            probe = None
                         await asyncio.sleep(0.05)
-                    print(f"# feed=ws shard {sid + 1}/{nshard} key#{k % len(eps)} logsSubscribe {len(sliced)} ví", flush=True)
+                    helius_pool.record_success(endpoint)
+                    lbl = helius_pool.endpoint_label(endpoint)
+                    print(f"# feed=ws shard {sid + 1}/{nshard} key#{k % len(eps)} ({lbl}) logsSubscribe {len(sliced)} ví", flush=True)
                     _beat()
+                    if had_connected and sliced:
+                        asyncio.create_task(
+                            asyncio.to_thread(
+                                fast_gap_fill_wallets,
+                                tuple(sliced),
+                                st,
+                                process_sig,
+                                _PROCESS_LOCK,
+                                endpoint,
+                            )
+                        )
+                    had_connected = True
                     backoff = 1.0
-                    while True:
-                        m = json.loads(await ws.recv())
-                        _beat()
-                        if m.get("id") is not None and "params" not in m:
-                            if "error" in m:
-                                raise RuntimeError(m["error"]["message"])
-                            continue
-                        p = m.get("params") or {}
-                        if "error" in p:
-                            raise RuntimeError(str(p["error"])[:60])
-                        v = p.get("result", {}).get("value", {})
-                        if v.get("signature"):
-                            await q.put((v["signature"], v.get("err")))
-            except asyncio.CancelledError:
-                raise
-            except (KeyboardInterrupt, SystemExit):
-                raise
+                    await _listen(ws, endpoint, q, in_flight)
             except Exception as e:
-                k += 1
+                # A rejected handshake can carry the same 429 body as HTTP RPC.
+                response = getattr(e, "response", None)
+                status_code = getattr(response, "status_code", None)
+                if status_code in (401, 403):
+                    helius_pool.record_invalid(endpoint, f"WS HTTP {status_code}")
+                elif status_code == 429:
+                    body = getattr(response, "body", None)
+                    if not config.retire_rpc_credit(endpoint, body):
+                        helius_pool.record_rate_limited(endpoint, f"WS HTTP 429")
+                else:
+                    if not config.retire_rpc_credit(endpoint, getattr(getattr(e, "rcvd", None), "reason", None)):
+                        helius_pool.record_ws_drop(endpoint, f"{type(e).__name__}: {str(e)[:60]}")
+                config.finish_rpc_probe(probe)
+                # Prefer an unused STANDBY key from the pool for instant zero-collision failover
+                eps_now = _active_eps_snapshot()
+                other_active = {ep for s, ep in assigned_eps.items() if s != sid}
+                other_active.add(endpoint)
+                standby = helius_pool.pick_standby(eps_now, exclude=other_active)
+                if standby and standby in eps_now:
+                    k = eps_now.index(standby)
+                else:
+                    k = (k + 1) % max(1, len(eps_now))
+                if config.rpc_credit_wait(endpoint):
+                    continue
                 delay = backoff + random.random()
                 print(f"  ! ws đứt shard {sid + 1} ({type(e).__name__}: {str(e)[:70]}) -> key kế, reconnect sau {delay:.1f}s", file=sys.stderr)
                 await asyncio.sleep(delay)
                 backoff = min(60.0, backoff * 2)
+            finally:
+                config.finish_rpc_probe(probe)  # cancellation while opening, sending or awaiting the acknowledgement
 
     async def _run():
-        eps = [u for u in config.RPCS if u not in RPC_DEFAULTS] or list(config.RPCS)
-        q: asyncio.Queue[tuple[str, Any]] = asyncio.Queue(maxsize=2000)
+        q: asyncio.Queue[tuple[str, Any, str | None]] = asyncio.Queue(maxsize=4000)
+        in_flight: set[str] = set()
         shards: list[asyncio.Task] = []
-        worker = asyncio.create_task(_worker(q))
+        assigned_eps: dict[int, str] = {}
+        active_eps: list[str] = []
+        workers = [asyncio.create_task(_worker(q, in_flight)) for _ in range(_LIVE_WORKERS)]
         recovery = asyncio.create_task(_reconcile_loop(wallets, st, interval))
         beat = asyncio.create_task(_beat_loop())
+        flusher = asyncio.create_task(_state_flush_loop())
         subscribed = None
+        set_debounced_mode(True)
         try:
             while True:
+                helius_pool.reload_endpoints()
                 if config._cfg_next == 0 or time.time() >= config._cfg_next:
                     load_config_from_api(wallets)
                 latest = tuple(dict.fromkeys(w for w in wallets if _valid_pubkey(w)))
-                if latest != subscribed:
+                eps = _active_eps_snapshot()
+                chosen_eps, _standby = helius_pool.select_active_endpoints(
+                    eps, len(latest), current_active=active_eps
+                )
+                helius_pool.maybe_log_pool_status(eps, len(latest))
+                need_rebalance = (
+                    latest != subscribed
+                    or (bool(latest) and len(chosen_eps) != len(shards))
+                )
+                if need_rebalance:
                     old = shards
                     for task in old:
                         task.cancel()
                     if old:
                         await asyncio.gather(*old, return_exceptions=True)
                     subscribed = latest
-                    slices = _ws_shards(list(latest), len(eps)) if latest else []
+                    active_eps = list(chosen_eps)
+                    assigned_eps.clear()
+                    slices = _ws_shards(list(latest), len(active_eps)) if (latest and active_eps) else []
                     shards = [
-                        asyncio.create_task(_shard(sid, part, eps, len(slices), q))
+                        asyncio.create_task(
+                            _shard(sid, part, active_eps[sid], len(slices), q, in_flight, assigned_eps)
+                        )
                         for sid, part in enumerate(slices)
                     ]
-                await asyncio.sleep(min(30.0, config._CFG_REFRESH_S))
+                await asyncio.sleep(min(10.0, config._CFG_REFRESH_S))
         finally:
             for task in shards:
                 task.cancel()
-            worker.cancel()
+            for w_task in workers:
+                w_task.cancel()
             recovery.cancel()
             beat.cancel()
-            await asyncio.gather(*shards, worker, recovery, beat, return_exceptions=True)
+            flusher.cancel()
+            await asyncio.gather(*shards, *workers, recovery, beat, flusher, return_exceptions=True)
+            set_debounced_mode(False)
+            try:
+                flush_state_if_dirty(st, _PROCESS_LOCK, force=True)
+            except Exception:
+                pass
 
     try:
         asyncio.run(_run())

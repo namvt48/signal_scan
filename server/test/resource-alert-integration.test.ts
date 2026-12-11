@@ -135,13 +135,20 @@ test('local HTTP alert flow accepts a real Nansen poller timestamp advanced duri
     await collector.collect();
     await alerts.tick();
     await alerts.tick();
-    assert.equal(telegramPayloads.length, 2);
+    remaining = 750;
+    await collector.collect();
+    await alerts.tick();
+    await collector.collect();
+    await alerts.tick();
+    assert.equal(telegramPayloads.length, 3);
     assert.deepEqual(telegramPayloads.map((payload) =>
       typeof payload === 'object' && payload !== null && 'chat_id' in payload ? payload.chat_id : null,
-    ), ['resource-channel', 'resource-channel']);
+    ), ['resource-channel', 'resource-channel', 'resource-channel']);
     assert.match(JSON.stringify(telegramPayloads[0]), /1000 credits/);
     assert.match(JSON.stringify(telegramPayloads[1]), /Đã hết credits/);
-    assert.equal(store.snapshot(clock).credits.find((row) => row.key === 'account-balance')?.remaining, 0);
+    assert.match(JSON.stringify(telegramPayloads[2]), /Nansen.*nạp thêm: \+750 credits/);
+    assert.match(JSON.stringify(telegramPayloads[2]), /Số dư mới: 750 credits/);
+    assert.equal(store.snapshot(clock).credits.find((row) => row.key === 'account-balance')?.remaining, 750);
   } finally {
     store.close();
     const closed = once(gateway, 'close');

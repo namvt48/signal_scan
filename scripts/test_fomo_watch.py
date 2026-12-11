@@ -200,7 +200,7 @@ check(st["crawl_at"]["fomo-user-1"] == t0 + 2_000, "poll: window advances to the
 
 # An inactive user still advances the window, so the next cycle asks for one page.
 fetches = []
-feed._fetch_swaps = lambda identity, cycle_id, *, stop_at_ms=None, max_pages=1: (
+feed._fetch_swaps = lambda identity, cycle_id, *, stop_at_ms=None, max_pages=1, evidence=None: (
     fetches.append(stop_at_ms) or [swap(id="old", createdAt=t0 - 5_000)], False
 )
 with patch.object(feed.time, "time", return_value=(t0 + 3_000) / 1000):

@@ -15,6 +15,7 @@ export type TelegramAlert = {
     current: number;
     responseAt: number;
     freshSource?: AlertMetricSnapshot['freshSource'];
+    t100HistoryWarning?: AlertMetricSnapshot['t100HistoryWarning'];
     buyer?: { name: string; address?: string };
   };
   nansen: { freshPct?: number; t100Multiple?: number; lf?: number };
@@ -158,18 +159,23 @@ function visibleTextLength(html: string): number {
     .length;
 }
 
+const freshSourceLabels: Record<NonNullable<AlertMetricSnapshot['freshSource']>, string> = {
+  nansen: 'Nansen', gmgn: 'GMGN', solanaFw: 'Solana RPC', evmFw: 'EVM RPC',
+};
+
 export function formatTelegramAlert(alert: TelegramAlert): string {
   const rawTicker = alert.symbol?.trim().slice(0, 128) || `${alert.ca.slice(0, 6)}…${alert.ca.slice(-4)}`;
   const ticker = rawTicker.startsWith('$') ? rawTicker : `$${rawTicker}`;
   const url = `https://gmgn.ai/${alert.chain}/token/${encodeURIComponent(alert.ca)}`;
-  const gmgnFresh = alert.trigger.metric === 'fresh' && alert.trigger.freshSource === 'gmgn';
-  const freshLabel = gmgnFresh ? 'Fresh wallet growth (GMGN)' : 'Fresh wallet growth';
+  const freshSource = alert.trigger.metric === 'fresh' ? alert.trigger.freshSource : undefined;
+  const freshLabel = freshSource ? `Fresh wallet growth (${freshSourceLabels[freshSource]})` : 'Fresh wallet growth';
+  const historyWarning = alert.trigger.t100HistoryWarning;
   const triggerText = alert.trigger.metric === 'fresh'
     ? alert.trigger.previous > 0
       ? `${freshLabel}: +${numberText(((alert.trigger.current - alert.trigger.previous) / alert.trigger.previous) * 100)}% (${numberText(alert.trigger.previous)}% → ${numberText(alert.trigger.current)}%)`
       : `${freshLabel}: 0% → ${numberText(alert.trigger.current)}% (from zero)`
     : alert.trigger.metric === 't100'
-      ? `Top100 increase: ${numberText(alert.trigger.previous)} → ${numberText(alert.trigger.current)}`
+      ? `${historyWarning ? 'Top100 observed' : 'Top100 increase'}: ${numberText(alert.trigger.previous)} → ${numberText(alert.trigger.current)}`
       : alert.trigger.metric === 'trackerSell'
         ? `Tracker Selling: ${trackerBuyerText(alert.trigger.buyer)} sold ${usdText(alert.trigger.current)}`
         : `Tracker Buying: ${trackerBuyerText(alert.trigger.buyer)} bought ${usdText(alert.trigger.current)}`;
@@ -185,7 +191,7 @@ export function formatTelegramAlert(alert: TelegramAlert): string {
     ? trackedNamesLines('FOMO users', alert.tracked.fomoUsers)
     : [];
   const metricLines = [
-    `Nansen: Top100 ${metricValue(alert.nansen.t100Multiple, dashboardNumber)} | Low Float ${metricValue(alert.nansen.lf, dashboardCompact)}${gmgnFresh ? '' : ` | Fresh ${metricValue(alert.nansen.freshPct, dashboardNumber, '%')}`}`,
+    `Nansen: Top100 ${metricValue(alert.nansen.t100Multiple, dashboardNumber)} | Low Float ${metricValue(alert.nansen.lf, dashboardCompact)}${!freshSource || freshSource === 'nansen' ? ` | Fresh ${metricValue(alert.nansen.freshPct, dashboardNumber, '%')}` : ''}`,
     `Holders: ${metricValue(alert.holders, (count) => Math.round(count).toLocaleString('en-US'))}`,
     `Tracker holding: ${value(alert.trackedHoldingPct, '%')}`,
     ...trackedLines,
@@ -195,6 +201,9 @@ export function formatTelegramAlert(alert: TelegramAlert): string {
     `${escapeHtml(ticker)}\nMC: ${marketCapText(alert.marketCap)}`,
     `CA: <a href="${escapeHtml(url)}">Gmgn</a>`,
     `<b>👌 ${escapeHtml(triggerText)}</b>`,
+    ...(historyWarning ? [historyWarning === 'revised'
+      ? 'Nansen revised historical balances; not a confirmed live move.'
+      : 'Nansen historical comparison unverified; not a confirmed live move.'] : []),
     metricLines.join('\n'),
     ...(fomoLines.length > 0 ? [fomoLines.join('\n')] : []),
     '——',
@@ -257,6 +266,7 @@ export class TelegramBot {
     private readonly threads: TelegramThreadIds = {},
     private readonly periodicChatId: string = '',
     private readonly resourceChatId: string = '',
+    private readonly opsChatId: string = '',
   ) {
     this.configured = token.trim().length > 0 && alertChatId.trim().length > 0;
   }
@@ -267,6 +277,17 @@ export class TelegramBot {
     }
     await this.request('sendMessage', {
       chat_id: this.resourceChatId,
+      text,
+      disable_web_page_preview: true,
+    });
+  }
+
+  async sendOpsAlert(text: string): Promise<void> {
+    if (!this.token.trim() || !this.opsChatId.trim()) {
+      throw new TelegramSendError('Ops alert Telegram channel is not configured');
+    }
+    await this.request('sendMessage', {
+      chat_id: this.opsChatId,
       text,
       disable_web_page_preview: true,
     });

@@ -1,4 +1,5 @@
 import type { Database } from 'better-sqlite3';
+import type { T100HistoryWarning } from './alert-feed.js';
 import type { BalancePoint } from './crawl.js';
 import type { Chain } from './shared/chain.js';
 import type { T100Drawdown } from './snapshot.js';
@@ -95,21 +96,26 @@ export function pruneT100Evidence(db: Database, now = Date.now()): void {
 }
 
 /** Called inside the transaction that writes token analytics and the alert feed. */
-export function recordT100Evidence(db: Database, ca: string, chain: Chain, evidence: T100Evidence): T100EvidenceStatus {
+export function recordT100Evidence(
+  db: Database, ca: string, chain: Chain, evidence: T100Evidence, hasPriorSample: boolean,
+): { status: T100EvidenceStatus; warning?: T100HistoryWarning } {
   const previous = db.prepare('SELECT status FROM t100_alert_gate WHERE ca = ? AND chain = ?').pluck().get(ca, chain);
-  const { changed, overlapping } = evidence.drift;
-  // A provider history rewrite stays on hold even after its replay data expires.
-  // Do not promote a new cohort just because its next response agrees with itself.
-  const status = previous === 'review' || changed >= MIN_OVERLAP
-    ? 'review' : previous === undefined || overlapping < MIN_OVERLAP ? 'baseline' : 'eligible';
+  const { maxRelativeDelta, overlapping } = evidence.drift;
+  const first = !hasPriorSample && previous === undefined &&
+    !db.prepare('SELECT 1 FROM t100_first_observations WHERE ca = ? AND chain = ?').get(ca, chain);
+  // Growth is relative to the first real observation. A later gap or rewrite
+  // makes that comparison uncertain, even if two subsequent responses agree.
+  // Even one rewritten peak/trough can account for a qualifying increase.
+  const warning = first ? undefined : maxRelativeDelta > 0 ? 'revised'
+    : previous === 'review' || overlapping < MIN_OVERLAP ? 'unverified' : undefined;
+  const status = first ? 'baseline' : warning ? 'review' : 'eligible';
   db.prepare(`INSERT INTO t100_alert_gate (ca, chain, status) VALUES (?, ?, ?)
     ON CONFLICT(ca, chain) DO UPDATE SET status = excluded.status`).run(ca, chain, status);
   db.prepare('INSERT INTO t100_fetch_evidence (id, ca, chain, received_at, status, payload_json) VALUES (?, ?, ?, ?, ?, ?)')
     .run(evidence.id, ca, chain, evidence.receivedAt, status, JSON.stringify(evidence));
   if (status === 'baseline') {
-    db.prepare(`INSERT INTO t100_first_observations (ca, chain, first_multiple, recorded_at) VALUES (?, ?, ?, ?)
-      ON CONFLICT(ca, chain) DO UPDATE SET first_multiple = excluded.first_multiple, recorded_at = excluded.recorded_at`)
+    db.prepare('INSERT INTO t100_first_observations (ca, chain, first_multiple, recorded_at) VALUES (?, ?, ?, ?)')
       .run(ca, chain, evidence.drawdown.multiple, evidence.receivedAt);
   }
-  return status;
+  return { status, warning };
 }

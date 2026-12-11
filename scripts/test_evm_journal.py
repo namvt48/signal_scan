@@ -73,28 +73,28 @@ class JournalTests(unittest.TestCase):
         self.assertEqual(self.journal.pending_candidates("base")[0]["tx"], "tx")
 
     def test_candidate_insert_failure_rolls_back_cursor_and_rows(self):
-        with self.assertRaises(KeyError):
-            self.journal.advance_candidate_block(
-                "base",
-                [{"tx": "first"}, {}],
-                25,
-            )
-        self.assertEqual(self.journal.state("base"), {})
-        self.assertEqual(self.journal.pending_candidates("base"), [])
+        for field in ("last_tx_block", "live_tx_block"):
+            with self.subTest(field=field), self.assertRaises(KeyError):
+                self.journal.advance_candidate_block("base", [{"tx": "first"}, {}], 25, field)
+            self.assertEqual(self.journal.state("base"), {})
+            self.assertEqual(self.journal.pending_candidates("base"), [])
 
     def test_delivered_event_deep_reorg_persistently_halts(self):
         self.journal.enqueue({"chain": "robinhood", "wallet": "w", "ca": "c", "tx": "tx", "side": "sell"}, 40, "h")
         item = self.journal.due(now=0)[0]
         self.journal.ack(item["id"])
-        self.journal.save_state({"evm": {"robinhood": {"last_block": 50, "last_tx_block": 45}}})
+        snapshot = {"evm": {"robinhood": {"last_block": 50, "last_tx_block": 45,
+                                         "live_log_block": 95, "live_tx_block": 96}}}
+        self.journal.save_state(snapshot)
         with self.assertRaises(DeepReorgError):
             self.journal.rewind("robinhood", 30)
         self.assertTrue(self.journal.halted("robinhood"))
+        self.journal.save_state(snapshot)  # stale worker cannot undo the rewind
         self.assertEqual(self.journal.due(now=0), [])
         self.journal.close()
         self.journal = Journal(self.path)
         self.assertTrue(self.journal.halted("robinhood"))
-        self.assertEqual(self.journal.state("robinhood")["last_block"], 30)
+        self.assertEqual(self.journal.state("robinhood"), dict.fromkeys(snapshot["evm"]["robinhood"], 30))
 
 
 
@@ -151,5 +151,31 @@ class JournalTests(unittest.TestCase):
         self.assertEqual(self.journal.pending_candidates("base", now=99), [])
         item = self.journal.pending_candidates("base", now=100)[0]
         self.assertEqual(item["attempts"], 0)
+
+    def test_rewind_reprocesses_completed_candidate_on_canonical_replacement(self):
+        initial = {"last_block": 10, "last_tx_block": 9, "live_log_block": 45, "live_tx_block": 44}
+        self.journal.save_state({"evm": {"base": initial}})
+        self.journal.enqueue_candidate("base", "tx", 44, "old-hash")
+        self.journal.mark_tx("base", "tx", 44, "old-hash")
+        self.journal.complete_candidate("base", "tx", 44, "old-hash")
+        self.journal.rewind("base", 42)
+        self.assertEqual(self.journal.state("base"), {**initial, "live_log_block": 42, "live_tx_block": 42})
+        self.assertFalse(self.journal.seen("base", "tx", "old-hash"))
+        self.journal.enqueue_candidate("base", "tx", 44, "old-hash")  # same tx included again
+        (candidate,) = self.journal.pending_candidates("base")
+        self.assertEqual(candidate["tx"], "tx")
+
+
+    def test_removed_delivered_live_log_halts_and_rewinds_both_recent_lanes(self):
+        initial = {"last_block": 3, "last_tx_block": 5, "live_log_block": 31, "live_tx_block": 32}
+        self.journal.save_state({"evm": {"base": initial}})
+        self.journal.enqueue({"chain": "base", "wallet": "w", "ca": "c", "tx": "t", "side": "buy"}, 30, "h")
+        self.journal.ack(self.journal.due(now=0)[0]["id"])
+        with self.assertRaises(DeepReorgError):
+            self.journal.record_log("base", {"blockNumber": "0x1e", "blockHash": "h", "transactionHash": "t", "removed": True})
+        self.assertTrue(self.journal.halted("base"))
+        self.assertEqual(self.journal.state("base"), {**initial, "live_log_block": 29, "live_tx_block": 29})
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -15,6 +15,8 @@ Environment=BSC_RPC_URL=https://bsc-rpc.publicnode.com,https://bsc-dataseed1.bin
 Environment=ROBINHOOD_RPC_URL=https://rpc.mainnet.chain.robinhood.com
 Environment=ETH_RPC_URL=https://rpc.mevblocker.io,https://rpc.flashbots.net,https://ethereum-rpc.publicnode.com
 Environment=EVM_RPC_MIN_INTERVAL_SECONDS=0.3
+# Shared across all four HTTP pools; local exhaustion falls through to other providers.
+Environment=EVM_WATCH_ALCHEMY_CU_PER_MIN=200
 Environment=EVM_CHUNK_CAPS=base=20
 Environment=EVM_CONFIRMATIONS_ETH=4
 Environment=EVM_MAX_TX_BLOCKS=16

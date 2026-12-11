@@ -12,6 +12,8 @@ import { MonitorStore } from '../src/monitor/store.js';
 import type { MetricSample, ServiceSample } from '../src/monitor/types.js';
 import { MonitorCollector } from '../src/monitor/collector.js';
 import type { MonitorConfig } from '../src/monitor/config.js';
+import { parseHeliusBilling } from '../src/monitor/rpc-key-inventory.js';
+import type { RpcKeyEntry } from '../src/shared/rpc-key.js';
 
 function config(overrides: NodeJS.ProcessEnv = {}): MonitorConfig {
   return readMonitorConfig({
@@ -217,6 +219,7 @@ test('collector inventories and aggregates six shared Solana RPCs, merges Nansen
   let trackedCaCount = 2;
   let collectorNow = now;
   let includeNansenFreshness = true;
+  const rpcKey = { keyId: 'a'.repeat(64), endpointId: 'b'.repeat(64), vendor: 'Alchemy', chain: 'base', endpointIndex: 1 };
   const fetcher: typeof fetch = async (input, init) => {
     const url = String(input);
     if (url.endsWith('/api/monitor/metrics')) {
@@ -228,10 +231,13 @@ test('collector inventories and aggregates six shared Solana RPCs, merges Nansen
         chain: 'solana',
         endpointIndex,
         endpointId: `${'0'.repeat(63)}${(endpointIndex + 1).toString(16)}`,
+        ...(url.startsWith('http://api-b') ? { keyId: endpointIndex === 0 ? 'c'.repeat(64) : 'not-a-digest' } : {}),
         requests: endpointIndex === 0 ? (url.startsWith('http://api-a') ? 2 : 3) : 0,
         successes: endpointIndex === 0 ? (url.startsWith('http://api-a') ? 1 : 3) : 0,
         failures: endpointIndex === 0 && url.startsWith('http://api-a') ? 1 : 0,
         creditExhausted: endpointIndex === 0 && url.startsWith('http://api-a') ? 1 : 0,
+        lastCreditExhaustedAt: endpointIndex === 0 && url.startsWith('http://api-a') ? now : null,
+        lastSuccessfulAt: endpointIndex === 0 ? (url.startsWith('http://api-a') ? now - 30_000 : now - 10_000) : null,
         lastAt: endpointIndex === 0 ? now : null,
       }));
       const rpcUsage = url.startsWith('http://api-a')
@@ -260,7 +266,7 @@ test('collector inventories and aggregates six shared Solana RPCs, merges Nansen
       const fomoApiUsage = {
         sampledAtMs: now,
         windowMs: 300_000,
-        upstream: { apiStatus: 'operational', liveDataStatus: isA ? 'degraded' : 'operational', checkedAtMs: now },
+        upstream: { apiStatus: isA ? 'budget_exhausted' : 'operational', liveDataStatus: isA ? 'degraded' : 'budget_exhausted', checkedAtMs: now },
         endpoints: [{
           endpoint: 'balances',
           operations: isA ? 5 : 2,
@@ -289,12 +295,15 @@ test('collector inventories and aggregates six shared Solana RPCs, merges Nansen
           lastOutcomeAtMs: now,
         }],
       };
-      return jsonResponse({ rpcUsage, heliusUsage, fomoApiUsage });
+      // Ignore the entire invalid source rather than mistaking malformed telemetry for removal.
+      const rpcKeys = isA ? [{ ...rpcKey, privateField: 'not-for-storage' }] : [rpcKey, { ...rpcKey, keyId: 'invalid' }];
+      return jsonResponse({ rpcUsage, rpcKeys, heliusUsage, fomoApiUsage });
     }
     if (url === 'http://gateway/monitor/metrics') {
       return jsonResponse({
         credits: { day: '2026-01-02', budget: nansenBudget, half: nansenHalf, used: { a: 49, b: 3 } },
         gmgnKeys: [{ index: 0, served: 4, weight: 5 }],
+        rpcKeys: [],
       });
     }
     if (url.endsWith('/api/health')) {
@@ -340,6 +349,8 @@ test('collector inventories and aggregates six shared Solana RPCs, merges Nansen
     const fomoBalancesA = snapshot.fomoApi.find((sample) => sample.instance === 'A' && sample.endpoint === 'balances');
     assert.equal(fomoBalancesA?.operations, 5);
     assert.equal(fomoBalancesA?.attemptFailures, 2);
+    assert.equal(fomoBalancesA?.upstreamApiStatus, 'budget_exhausted');
+    assert.equal(snapshot.fomoApi.find((sample) => sample.instance === 'B')?.upstreamLiveDataStatus, 'budget_exhausted');
     assert.equal(fomoBalancesA?.upstreamLiveDataStatus, 'degraded');
     const staleFomoApi = store.snapshot(now + 181_000, configuration.sampleIntervalMs * 3).fomoApi;
     assert.equal(staleFomoApi.every((sample) => sample.stale && sample.upstreamApiStatus === 'unknown'), true);
@@ -356,6 +367,16 @@ test('collector inventories and aggregates six shared Solana RPCs, merges Nansen
     assert.equal(rpc.find((item) => item.key === 'solana-rpc-6')?.used, 0);
     assert.equal(rpc.find((item) => item.key === 'solana-rpc-6')?.remaining, null);
     assert.equal(rpc.find((item) => item.key === 'solana-rpc-1')?.status, 'exhausted');
+    const [firstEndpoint, secondEndpoint] = store.getOpsTelemetry().solanaEndpoints;
+    assert.equal(firstEndpoint?.keyId, 'c'.repeat(64));
+    assert.equal(secondEndpoint?.keyId, undefined);
+    assert.equal(firstEndpoint?.lastCreditExhaustedAt, now);
+    assert.equal(firstEndpoint?.lastSuccessfulAt, now - 10_000);
+    assert.deepEqual(store.getOpsTelemetry().inventories, [
+      { source: 'api-a-telemetry', keys: [rpcKey] },
+      { source: 'api-b-telemetry', keys: null },
+      { source: 'gateway-telemetry', keys: [] },
+    ]);
     assert.equal(snapshot.credits.filter((item) => item.provider.startsWith('EVM RPC')).length, 2);
     const helius = snapshot.credits.filter((item) => item.provider === 'Helius');
     assert.equal(helius.length, 1);
@@ -392,6 +413,118 @@ test('collector inventories and aggregates six shared Solana RPCs, merges Nansen
     assert.equal(unavailableServices.get('nansen-t100-a')?.status, 'degraded');
     assert.equal(unavailableServices.get('nansen-t100-b')?.status, 'degraded');
     assert.equal(unavailableServices.get('nansen-fw-a')?.detail, 'Freshness telemetry unavailable');
+  } finally {
+    store.close();
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test('collector persists billing only for credentials in the reporting API pool, clearing it on unknown or error', async () => {
+  const store = new MonitorStore(':memory:');
+  const now = 1_795_754_500_000;
+  const configAB = config({ MONITOR_API_A_URL: 'http://api-a', MONITOR_API_B_URL: 'http://api-b', MONITOR_GATEWAY_URL: 'http://gateway' });
+  const projectA = 'a1b2c3d4-e5f6-7890-abcd-ef1234567890';
+  const projectB = 'b1b2c3d4-e5f6-7890-abcd-ef1234567890';
+  const keyA = { vendor: 'Helius', chain: 'sol', endpointIndex: 2, keyId: 'a'.repeat(64), endpointId: '1'.repeat(64) };
+  const keyB = { ...keyA, keyId: 'b'.repeat(64), endpointId: '2'.repeat(64) };
+  const aliasA = { ...keyA, endpointIndex: 4, endpointId: '3'.repeat(64) };
+  let failed = false;
+  const fetcher: typeof fetch = async input => {
+    const url = String(input);
+    if (!url.endsWith('/monitor/metrics')) return jsonResponse({ ok: true });
+    const isA = url.startsWith('http://api-a/');
+    const usage = { projectId: isA ? projectA : projectB, creditsUsed: 8, remaining: isA ? 0 : 92, limit: 100,
+      endpointIndexes: isA ? [1, 3] : [1], fetchedAtMs: now - (isA ? 8 : 9), error: failed ? 'helius_http_429' : null };
+    return jsonResponse({ rpcUsage: [], gmgnKeys: [], rpcKeys: isA ? [keyA, aliasA] : [keyB],
+      heliusUsage: failed && isA ? undefined : [usage] });
+  };
+  try {
+    const collector = new MonitorCollector(store, configAB, fetcher, () => now);
+    await collector.collect();
+    assert.deepEqual(store.getOpsTelemetry().inventories, [
+      { source: 'api-a-telemetry', keys: [keyA, aliasA], billing: [{ keyId: keyA.keyId, projectId: projectA, remaining: 0, fetchedAtMs: now - 8 }] },
+      { source: 'api-b-telemetry', keys: [keyB], billing: [{ keyId: keyB.keyId, projectId: projectB, remaining: 92, fetchedAtMs: now - 9 }] },
+      { source: 'gateway-telemetry', keys: [keyB] },
+    ]);
+    failed = true;
+    await collector.collect();
+    assert.deepEqual(store.getOpsTelemetry().inventories, [
+      { source: 'api-a-telemetry', keys: [keyA, aliasA] }, { source: 'api-b-telemetry', keys: [keyB] },
+      { source: 'gateway-telemetry', keys: [keyB] },
+    ]);
+  } finally { store.close(); }
+});
+
+test('Helius billing requires unambiguous slot and project identities and a successful timestamped balance', () => {
+  const key: RpcKeyEntry = { keyId: 'a'.repeat(64), endpointId: '1'.repeat(64), vendor: 'Helius', chain: 'sol', endpointIndex: 2 };
+  const alias = { ...key, endpointId: '2'.repeat(64), endpointIndex: 3 };
+  const row = { projectId: 'a1b2c3d4-e5f6-7890-abcd-ef1234567890', endpointIndexes: [1], remaining: 12, fetchedAtMs: 99, error: null };
+  const other = { ...row, projectId: 'b1b2c3d4-e5f6-7890-abcd-ef1234567890' };
+  const cases: [string, RpcKeyEntry[] | null, unknown][] = [
+    ['invalid inventory', null, [row]], ['unmapped slot', [key], [{ ...row, endpointIndexes: [2] }]],
+    ['wrong chain', [{ ...key, chain: 'base' }], [row]], ['wrong vendor', [{ ...key, vendor: 'Alchemy' }], [row]],
+    ['unknown credential', [{ ...key, keyId: key.endpointId }], [row]],
+    ['slot has two credentials', [key, { ...alias, keyId: 'b'.repeat(64), endpointIndex: 2 }], [row]],
+    ['one URL has two credentials', [key, { ...alias, endpointId: key.endpointId, keyId: 'b'.repeat(64) }], [{ ...row, endpointIndexes: [1, 2] }]],
+    ['slot has two projects', [key], [row, { ...other, error: 'poll_pending' }]],
+    ['credential has two projects', [key, alias], [row, { ...other, endpointIndexes: [2] }]],
+    ['unmapped alias', [key, alias], [row]], ['duplicate project', [key, alias], [row, { ...row, endpointIndexes: [2] }]],
+    ['malformed project', [key], [{ ...row, projectId: 'not-a-project' }]], ['missing project', [key], [{ ...row, projectId: null }]],
+    ['malformed slot', [key], [{ ...row, endpointIndexes: ['1'] }]], ['unknown balance', [key], [{ ...row, remaining: null }]],
+    ['malformed balance', [key], [{ ...row, remaining: -1 }]], ['future sample', [key], [{ ...row, fetchedAtMs: 101 }]],
+    ['no fetch time', [key], [{ ...row, fetchedAtMs: null }]], ['no poll outcome', [key], [{ ...row, error: undefined }]],
+  ];
+  for (const [reason, keys, rows] of cases) assert.equal(parseHeliusBilling(keys, rows, 100), undefined, reason);
+});
+
+test('collector marks disabled browser doors and active partial Nansen T100/LF as healthy', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'monitor-nansen-test-'));
+  const store = new MonitorStore(join(directory, 'monitor.db'));
+  const now = 1_795_754_500_000;
+  try {
+    const configuration = config({
+      MONITOR_API_A_URL: 'http://api-a.local',
+      MONITOR_API_B_URL: '',
+      MONITOR_GATEWAY_URL: 'http://gateway.local',
+      MONITOR_WEB_A_URL: 'http://web-a.local',
+      MONITOR_WEB_B_URL: '',
+      MONITOR_CHROME_A_URL: 'http://chrome-a.local',
+      MONITOR_CHROME_B_URL: '',
+      MONITOR_GATEWAY_CHROME_URL: 'http://gateway-chrome.local',
+      MONITOR_PUBLIC_SITE_URL: 'http://public.local',
+    });
+    const fetcher: typeof fetch = async (input) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (url === 'http://api-a.local/api/health') {
+        return jsonResponse({
+          healthy: true,
+          nansen: {
+            trackedCaCount: 1194,
+            latestFwSuccessAt: 1792061930519,
+            latestT100SuccessAt: now - 60_000,
+            fwFreshCount: 0,
+            fwStaleCount: 12,
+            fwUnknownCount: 1182,
+            t100FreshCount: 157,
+            t100StaleCount: 332,
+            t100UnknownCount: 705,
+          },
+        });
+      }
+      if (url === 'http://gateway.local/health') {
+        return jsonResponse({ ok: true, doors: null, freshWalletDoors: null, nansen: { browserReady: null } });
+      }
+      if (url.endsWith('/api/monitor/metrics')) return jsonResponse({ rpcUsage: [] });
+      if (url.endsWith('/monitor/metrics')) return jsonResponse({ ok: true, credits: [], gmgnKeys: [] });
+      return jsonResponse({ ok: true });
+    };
+    const collector = new MonitorCollector(store, configuration, fetcher, () => now);
+    await collector.collect();
+    const services = new Map(store.snapshot(now).services.map((s) => [s.id, s]));
+    assert.equal(services.get('nansen-browser')?.status, 'healthy');
+    assert.equal(services.get('nansen-browser')?.detail, 'Browser doors disabled (using API/RPC)');
+    assert.equal(services.get('nansen-t100-a')?.status, 'healthy');
+    assert.equal(services.get('nansen-fw-a')?.status, 'degraded');
   } finally {
     store.close();
     await rm(directory, { recursive: true, force: true });

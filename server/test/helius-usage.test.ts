@@ -12,7 +12,7 @@ const projectIds = [
 ];
 
 function endpoints(): string[] {
-  return projectIds.map((_, index) => `https://rpc-${index}.example/?api-key=private-key-${index}`);
+  return projectIds.map((_, index) => `https://mainnet.helius-rpc.com/?api-key=private-key-${index}`);
 }
 
 function usageResponse(creditsRemaining = 100, prepaidCreditsRemaining = 10): Response {
@@ -45,6 +45,29 @@ test('Helius poller sums available and prepaid balance without exposing RPC keys
   assert.match(requests[0]?.url ?? '', /\/v0\/admin\/projects\/[a-f0-9-]+\/usage$/);
   assert.equal(requests[0]?.apiKey, 'private-key-0');
   assert.equal(requests.some(({ url }) => url.includes('private-key')), false);
+});
+
+test('mixed pools only use Helius credentials and retain the original slots in both project-ID layouts', async () => {
+  const mixed = [
+    'https://mainnet.helius-rpc.com.fixture.example/?api-key=foreign-lookalike',
+    'https://mainnet.helius-rpc.com/?api-key=helius-one',
+    'https://solana-mainnet.g.alchemy.com/v2/foreign-alchemy?api-key=foreign-query',
+    'https://rpc.helius.xyz/?api-key=helius-two',
+  ];
+  for (const ids of [[projectIds[0]!, projectIds[1]!], [projectIds[0]!, projectIds[0]!, projectIds[1]!, projectIds[1]!]]) {
+    const sent: { project: string; credential: string | null }[] = [];
+    const poller = new HeliusUsagePoller(async (input, init) => {
+      sent.push({ project: String(input), credential: new Headers(init?.headers).get('X-Api-Key') });
+      return usageResponse();
+    });
+    const rows = await poller.refreshNow(mixed, ids);
+    assert.deepEqual(sent, [
+      { project: `https://admin-api.helius.xyz/v0/admin/projects/${projectIds[0]}/usage`, credential: 'helius-one' },
+      { project: `https://admin-api.helius.xyz/v0/admin/projects/${projectIds[1]}/usage`, credential: 'helius-two' },
+    ]);
+    assert.deepEqual(rows.map(r => [r.projectId, r.endpointIndexes]), [[projectIds[0], [1]], [projectIds[1], [3]]]);
+    assert.doesNotMatch(JSON.stringify(rows), /foreign|helius-one|helius-two|https?:/);
+  }
 });
 
 test('Helius poller preserves explicit zero balance and deduplicates shared projects', async () => {

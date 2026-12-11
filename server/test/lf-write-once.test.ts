@@ -16,7 +16,7 @@ import { getSetupCacheEntry, loadSetupCache, putSetupCacheEntry } from '../src/s
 import type { SetupCacheEntry } from '../src/setup-cache.js';
 
 const CA = 'CA-LF-WRITE-ONCE';
-const CHAIN = 'sol' as const;
+const CHAIN = 'base' as const; // Nansen exchange LF is an EVM-only path.
 const DAY = 86_400_000;
 
 let doorFetches = 0;
@@ -322,7 +322,7 @@ test('fresh LF-only cache restores DB LF without upstream reads or changing othe
   assert.equal(calls.length, 0);
 });
 
-test('a historical balance discontinuity is replayable but cannot trigger a T100 alert', async (t) => {
+test('a historical balance discontinuity retains replay evidence and flags subsequent T100 observations', async (t) => {
   let now = SI_NOW;
   t.mock.method(Date, 'now', () => now);
   open(':memory:');
@@ -338,7 +338,7 @@ test('a historical balance discontinuity is replayable but cannot trigger a T100
 
   const db = getDb();
   assert.equal(getTokenState(CA, CHAIN)?.t100_multiple, 430 / 300);
-  assert.equal(db.prepare("SELECT COUNT(*) AS n FROM alert_metric_observations WHERE metric = 't100'").pluck().get(), 1);
+  assert.equal(db.prepare("SELECT COUNT(*) AS n FROM alert_metric_observations WHERE metric = 't100'").pluck().get(), 2);
   const record = db.prepare('SELECT status, payload_json FROM t100_fetch_evidence WHERE ca = ? AND chain = ?').get(CA, CHAIN) as {
     status: string; payload_json: string;
   };
@@ -353,5 +353,6 @@ test('a historical balance discontinuity is replayable but cannot trigger a T100
   await refreshSeries(CA, CHAIN, 't100');
   assert.equal(db.prepare('SELECT status FROM t100_alert_gate WHERE ca = ? AND chain = ?').pluck().get(CA, CHAIN), 'review');
   assert.equal(db.prepare("SELECT COUNT(*) FROM t100_fetch_evidence WHERE status = 'review'").pluck().get(), 2);
-  assert.equal(db.prepare("SELECT COUNT(*) FROM alert_metric_observations WHERE metric = 't100'").pluck().get(), 1);
+  assert.deepEqual(db.prepare(`SELECT json_extract(snapshot_json, '$.t100HistoryWarning')
+    FROM alert_metric_observations WHERE metric = 't100' ORDER BY id`).pluck().all(), [null, 'revised', 'unverified']);
 });

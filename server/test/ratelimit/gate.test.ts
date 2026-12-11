@@ -42,3 +42,16 @@ test('Gate: a non-numeric reset header does not arm', () => {
   g.note(429, 'abc', 0);
   assert.equal(g.blocked(0), false);
 });
+
+test('Retry-After accepts HTTP-date, never shortens an existing gate, and ignores unusable delays', () => {
+  const now = Date.parse('Mon, 01 Dec 2025 00:00:00 GMT');
+  const gate = new Gate({ statuses: [429], header: 'retry-after' });
+  for (const value of [null, '', 'bad header', '-1', '9'.repeat(40), new Date(now - 1_000).toUTCString()]) {
+    gate.note(429, value, now);
+    assert.equal(gate.blocked(now), false);
+  }
+  gate.note(429, new Date(now + 5_000).toUTCString(), now);
+  gate.note(429, '1', now);
+  assert.equal(gate.blocked(now + 4_999), true);
+  assert.equal(gate.blocked(now + 5_000), false);
+});

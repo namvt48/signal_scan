@@ -3,7 +3,7 @@ import { Window } from './window.js';
 import { MinInterval } from './min-interval.js';
 import { Semaphore } from './semaphore.js';
 import { Gate } from './gate.js';
-import { HttpError, LimiterUnavailableError, type ApiLimitSpec, type Constraint, type Limiter as ILimiter, type LimiterSnapshot, type Priority, type RetrySpec, type RunOpts, type WindowSpec } from './types.js';
+import { HttpError, LimiterUnavailableError, SharedGateHttpError, type ApiLimitSpec, type Constraint, type Limiter as ILimiter, type LimiterSnapshot, type Priority, type RetrySpec, type RunOpts, type WindowSpec } from './types.js';
 
 interface Job {
   priority: Priority;
@@ -65,13 +65,16 @@ export class Limiter implements ILimiter {
   run<T>(opts: RunOpts, fn: () => Promise<T>): Promise<T> {
     const now = this.clock.now();
     this.expireQueued(now);
-    if (opts.deadlineAt !== undefined && opts.deadlineAt <= now) {
+    if (opts.signal?.aborted || (opts.deadlineAt !== undefined && opts.deadlineAt <= now)) {
       return Promise.reject(new LimiterUnavailableError(this.api, 'queue-expired'));
     }
 
     const gateUntil = this.gate?.until ?? 0;
     const gateBlocked = this.gate?.blocked(now) ?? false;
-    if (gateBlocked && !this.deferGate) {
+    if (gateBlocked && !this.deferGate && !opts.waitForGate) {
+      if (opts.signal && opts.deadlineAt !== undefined) {
+        return Promise.reject(new LimiterUnavailableError(this.api, 'gate', gateUntil));
+      }
       return Promise.reject(new Error(`${this.api} gated until ${new Date(gateUntil).toISOString()}`));
     }
     if (gateBlocked && !this.canWaitUntil(now, gateUntil, now, opts.deadlineAt)) {
@@ -88,7 +91,7 @@ export class Limiter implements ILimiter {
       return Promise.reject(new LimiterUnavailableError(this.api, 'queue-expired'));
     }
 
-    return new Promise<T>((resolve, reject) => {
+    const pending = new Promise<T>((resolve, reject) => {
       this.queues[priority].push({
         priority,
         enqueuedAt: now,
@@ -101,6 +104,12 @@ export class Limiter implements ILimiter {
       });
       this.kick();
     });
+    const signal = opts.signal;
+    if (!signal) return pending;
+    const onAbort = () => this.kick(); // expire all queued siblings sharing this signal, before stamping another dispatch
+    if (signal.aborted) { onAbort(); return pending; }
+    signal.addEventListener('abort', onAbort, { once: true });
+    return pending.finally(() => signal.removeEventListener('abort', onAbort));
   }
 
   private get queueLength(): number {
@@ -181,15 +190,21 @@ export class Limiter implements ILimiter {
   }
 
   private expireQueued(now: number): void {
+    const gateUntil = this.gate?.until ?? 0;
     for (const q of this.queues) {
       for (let i = q.length - 1; i >= 0; i -= 1) {
         const job = q[i];
         if (job === undefined) continue;
         const deadlineReached = job.opts.deadlineAt !== undefined && now >= job.opts.deadlineAt;
         const ageReached = now >= job.enqueuedAt + this.queueMaxAgeMs;
-        if (!deadlineReached && !ageReached) continue;
-        q.splice(i, 1);
-        job.reject(job.lastError ?? new LimiterUnavailableError(this.api, 'queue-expired'));
+        if (deadlineReached || ageReached || job.opts.signal?.aborted) {
+          q.splice(i, 1);
+          job.reject(job.lastError ?? new LimiterUnavailableError(this.api, 'queue-expired'));
+        } else if (job.opts.waitForGate && gateUntil > now && !this.canWaitUntil(now, gateUntil, job.enqueuedAt, job.opts.deadlineAt)) {
+          // A concurrent response extended the gate. Release even waiters behind a higher-priority job.
+          q.splice(i, 1);
+          job.reject(new LimiterUnavailableError(this.api, 'gate', gateUntil));
+        }
       }
     }
   }
@@ -263,7 +278,7 @@ export class Limiter implements ILimiter {
       }
       if (this.gate?.blocked(now)) {
         const until = this.gate.until;
-        if (this.deferGate && !this.canWaitUntil(now, until, job.enqueuedAt, job.opts.deadlineAt)) {
+        if ((this.deferGate || job.opts.signal) && !this.canWaitUntil(now, until, job.enqueuedAt, job.opts.deadlineAt)) {
           job.reject(new LimiterUnavailableError(this.api, 'gate', until));
           continue;
         }
@@ -274,6 +289,10 @@ export class Limiter implements ILimiter {
       }
       const readyAt = Math.max(this.readyAtFor(now, job.opts), job.notBefore);
       if (readyAt > now) {
+        if (job.opts.signal && job.opts.deadlineAt !== undefined && readyAt >= job.opts.deadlineAt) {
+          job.reject(new LimiterUnavailableError(this.api, 'queue-expired'));
+          continue;
+        }
         this.pushBack(job);
         deferred += 1;
         this.armAtOrExpiry(readyAt, now);
@@ -313,6 +332,7 @@ export class Limiter implements ILimiter {
     if (e instanceof HttpError) {
       this.gate?.note(e.status, e.header, failedAt);
       const retryable =
+        job.opts.retry !== false &&
         e.status !== 400 &&
         e.status !== 401 &&
         e.status !== 403 &&
@@ -323,6 +343,11 @@ export class Limiter implements ILimiter {
       if (retryable) {
         const attempt = job.attempt + 1;
         const retryAt = Math.max(failedAt + this.backoffDelay(attempt), this.gate?.until ?? 0);
+        if (job.opts.signal && (job.opts.signal.aborted || (job.opts.deadlineAt !== undefined && retryAt >= job.opts.deadlineAt))) {
+          job.reject(new LimiterUnavailableError(this.api, 'queue-expired'));
+          this.kick();
+          return;
+        }
         if (
           this.canWaitUntil(failedAt, retryAt, job.enqueuedAt, job.opts.deadlineAt) &&
           (this.queueLength < this.queueMax || this.makeRoom(job.priority, failedAt))
@@ -337,7 +362,8 @@ export class Limiter implements ILimiter {
         }
       }
     }
-    job.reject(e);
+    job.reject(job.opts.waitForGate && e instanceof HttpError && this.gate?.blocked(failedAt)
+      ? new SharedGateHttpError(e.status, e.header, e.message) : e);
     this.kick();
   }
 
@@ -358,6 +384,12 @@ export class Limiter implements ILimiter {
       delay += Math.floor(Math.min(1, Math.max(0, sample)) * jitterMs);
     }
     return Math.min(retry.capMs ?? Number.POSITIVE_INFINITY, delay);
+  }
+
+  setMinIntervalMs(ms: number): void {
+    for (const c of this.constraints) {
+      if (c instanceof MinInterval) c.setIntervalMs(ms);
+    }
   }
 
   private arm(ms: number): void {

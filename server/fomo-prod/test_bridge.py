@@ -9,6 +9,76 @@ import request_guard
 
 
 
+class IdleTokenRefreshTest(unittest.TestCase):
+    def test_renews_expiring_token_without_a_proxied_request(self):
+        import time
+        from types import SimpleNamespace
+
+        import bridge
+
+        with tempfile.TemporaryDirectory() as directory:
+            access = Path(directory) / "access"
+            refresh = Path(directory) / "refresh"
+            access.write_text("old-access")
+            refresh.write_text("old-refresh")
+            stop = mock.Mock()
+            stop.is_set.return_value = False
+            stop.wait.return_value = True
+            guard = request_guard.RequestGuard(
+                str(Path(directory) / "guard.json"), enabled="true", limits=(20, 100, 1000),
+            )
+            response = SimpleNamespace(
+                status_code=200, headers={},
+                json=lambda: {"token": "new-access", "refresh_token": "new-refresh"},
+            )
+            with mock.patch.multiple(
+                bridge, TOKEN_FILE=str(access), REFRESH_FILE=str(refresh),
+                PRIVY_APP_ID="test-app", REFRESH_SKEW_S=300,
+                GUARD=guard, TOKENS=bridge.TokenStore(),
+            ), mock.patch.object(bridge, "_jwt_expiry", return_value=int(time.time()) + 60), \
+                 mock.patch.object(bridge.curl_requests, "post", return_value=response):
+                bridge.maintain_token(stop)
+            self.assertEqual(access.read_text(), "new-access")
+            self.assertEqual(refresh.read_text(), "new-refresh")
+
+    def test_failed_refresh_waits_for_privy_deadline_or_new_credentials(self):
+        from types import SimpleNamespace
+
+        import bridge
+
+        credentials = ("expired-access", "old-refresh")
+        responses = [
+            SimpleNamespace(status_code=503, headers={}, json=lambda: {}),
+            SimpleNamespace(status_code=429, headers={"retry-after": "120"}, json=lambda: {}),
+            SimpleNamespace(status_code=200, headers={}, json=lambda: {"session_update_action": "clear"}),
+            SimpleNamespace(status_code=200, headers={}, json=lambda: {"token": "renewed-access"}),
+        ]
+        now = 1000.0
+        store = bridge.TokenStore()
+        with mock.patch.multiple(
+            bridge, TOKEN_FILE="", REFRESH_FILE="", PRIVY_APP_ID="test-app",
+        ), mock.patch.object(bridge, "_read_credentials", side_effect=lambda: credentials), \
+             mock.patch.object(bridge, "_jwt_expiry", return_value=0), \
+             mock.patch.object(bridge.time, "monotonic", side_effect=lambda: now), \
+             mock.patch.object(bridge.curl_requests, "post", side_effect=responses) as post:
+            self.assertEqual(store.access_token(), "expired-access")
+            now += 30
+            self.assertEqual(store.access_token(), "expired-access")
+            self.assertEqual(post.call_count, 1)
+            now += 30
+            self.assertEqual(store.access_token(), "expired-access")
+            now += 119
+            self.assertEqual(store.access_token(force_refresh=True), "expired-access")
+            self.assertEqual(post.call_count, 2)
+            now += 1
+            self.assertEqual(store.access_token(), "expired-access")
+            now += 3600
+            self.assertEqual(store.access_token(), "expired-access")
+            self.assertEqual(post.call_count, 3)
+            credentials = ("expired-access", "new-refresh")
+            self.assertEqual(store.access_token(), "renewed-access")
+
+
 class FakeUpstreamGuardIntegrationTest(unittest.TestCase):
     @contextmanager
     def _request(self, guard, statuses, slot=None):
@@ -24,13 +94,18 @@ class FakeUpstreamGuardIntegrationTest(unittest.TestCase):
         def fake_get(url, **kwargs):
             calls.append(url)
             response = statuses.pop(0)
-            status, headers, *gates = response
+            status, headers, *rest = response
+            content = b'{"fake":true}'
+            gates = rest
+            if rest and isinstance(rest[0], bytes):
+                content = rest[0]
+                gates = rest[1:]
             if gates:
                 entered, release = gates[0]
                 entered.set()
                 if not release.wait(timeout=5):
                     raise TimeoutError("test response gate timed out")
-            return SimpleNamespace(status_code=status, headers=headers, content=b'{"fake":true}')
+            return SimpleNamespace(status_code=status, headers=headers, content=content)
 
         server = ThreadingHTTPServer(("127.0.0.1", 0), bridge.Handler)
         thread = threading.Thread(target=server.serve_forever, daemon=True)
@@ -41,6 +116,7 @@ class FakeUpstreamGuardIntegrationTest(unittest.TestCase):
              mock.patch.object(bridge, "SLOTS", slot if slot is not None else bridge.SLOTS), \
              mock.patch.object(bridge.curl_requests, "get", side_effect=fake_get):
             tokens.access_token.return_value = "fake-token"
+            tokens.promote_backup.return_value = None
             pacer.wait.return_value = None
             try:
                 def get(path):
@@ -204,6 +280,69 @@ class FakeUpstreamGuardIntegrationTest(unittest.TestCase):
                 state = guard.snapshot()
                 self.assertEqual(state["state"], "budget_exhausted")
 
+    def test_cloudflare_html_403_triggers_cooldown_not_suspend(self):
+        with tempfile.TemporaryDirectory() as directory:
+            guard = request_guard.RequestGuard(str(Path(directory) / "guard.json"),
+                                               enabled="true", limits=(20, 100, 1000))
+            cf_body = b"<!DOCTYPE html><html><title>Just a moment...</title></html>"
+            with self._request(guard, [(403, {"content-type": "text/html"}, cf_body)]) as (get, calls, _):
+                first = get("/v2/users/example/balances")
+                second = get("/trades/example")
+                self.assertEqual(first[0], 403)
+                self.assertEqual(second[0], 429)
+                self.assertEqual(second[1]["x-fomo-guard"], "cooldown")
+                self.assertEqual(guard.snapshot()["state"], "cooldown")
+                self.assertEqual(len(calls), 1)
+
+    def test_401_forces_token_refresh_once_and_retries(self):
+        with tempfile.TemporaryDirectory() as directory:
+            guard = request_guard.RequestGuard(str(Path(directory) / "guard.json"),
+                                               enabled="true", limits=(20, 100, 1000))
+            with self._request(guard, [(401, {}), (200, {})]) as (get, calls, tokens):
+                tokens.access_token.side_effect = ["stale-token", "fresh-token"]
+                status, _, _ = get("/v2/users/example/balances")
+                self.assertEqual(status, 200)
+                self.assertEqual(len(calls), 2)
+                self.assertEqual(tokens.access_token.call_count, 2)
+                self.assertEqual(tokens.access_token.call_args_list[1].kwargs, {"force_refresh": True})
+
+    def test_403_promotes_backup_credentials_and_retries_once(self):
+        with tempfile.TemporaryDirectory() as directory:
+            guard = request_guard.RequestGuard(str(Path(directory) / "guard.json"),
+                                               enabled="true", limits=(20, 100, 1000))
+            with self._request(guard, [(403, {}), (200, {})]) as (get, calls, tokens):
+                tokens.promote_backup.return_value = "backup-token"
+                status, _, _ = get("/v2/users/example/balances")
+                self.assertEqual(status, 200)
+                self.assertEqual(len(calls), 2)
+                self.assertEqual(guard.snapshot()["state"], "ready")
+                tokens.promote_backup.assert_called_once_with("upstream_403")
+
+    def test_401_promotes_backup_when_refresh_fails(self):
+        with tempfile.TemporaryDirectory() as directory:
+            guard = request_guard.RequestGuard(str(Path(directory) / "guard.json"),
+                                               enabled="true", limits=(20, 100, 1000))
+            with self._request(guard, [(401, {}), (200, {})]) as (get, calls, tokens):
+                tokens.access_token.side_effect = ["stale-token", "stale-token"]
+                tokens.promote_backup.return_value = "backup-token"
+                status, _, _ = get("/v2/users/example/balances")
+                self.assertEqual(status, 200)
+                self.assertEqual(len(calls), 2)
+                tokens.promote_backup.assert_called_once_with("upstream_401")
+
+    def test_cloudflare_html_403_does_not_promote_backup(self):
+        with tempfile.TemporaryDirectory() as directory:
+            guard = request_guard.RequestGuard(str(Path(directory) / "guard.json"),
+                                               enabled="true", limits=(20, 100, 1000))
+            cf_body = b"<!DOCTYPE html><html><title>Just a moment...</title></html>"
+            with self._request(guard, [(403, {"content-type": "text/html"}, cf_body)]) as (get, calls, tokens):
+                tokens.promote_backup.return_value = "backup-token"
+                status, _, _ = get("/v2/users/example/balances")
+                self.assertEqual(status, 403)
+                self.assertEqual(len(calls), 1)
+                self.assertEqual(guard.snapshot()["state"], "cooldown")
+                tokens.promote_backup.assert_not_called()
+
 class PersistentGuardBehaviorTest(unittest.TestCase):
     def test_suspension_persists_and_reset_retains_quota_history(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -311,6 +450,39 @@ class PersistentGuardBehaviorTest(unittest.TestCase):
         deadline = 2_000_000_000
         with unittest.mock.patch.object(bridge.time, "time", return_value=deadline - 10):
             self.assertEqual(bridge._retry_after(formatdate(deadline, usegmt=True)), 10)
+
+    def test_token_store_promote_backup_moves_files_and_clears_backup(self):
+        import bridge
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            primary_access = root / "access_token"
+            primary_refresh = root / "refresh_token"
+            backup_access = root / "backup" / "access_token"
+            backup_refresh = root / "backup" / "refresh_token"
+            backup_access.parent.mkdir(parents=True, exist_ok=True)
+            primary_access.write_text("old-access")
+            primary_refresh.write_text("old-refresh")
+            backup_access.write_text("new-access")
+            backup_refresh.write_text("new-refresh")
+
+            store = bridge.TokenStore()
+            with mock.patch.object(bridge, "TOKEN_FILE", str(primary_access)), \
+                 mock.patch.object(bridge, "REFRESH_FILE", str(primary_refresh)), \
+                 mock.patch.object(bridge, "BACKUP_TOKEN_FILE", str(backup_access)), \
+                 mock.patch.object(bridge, "BACKUP_REFRESH_FILE", str(backup_refresh)):
+                self.assertTrue(store.has_backup())
+                promoted = store.promote_backup("test")
+                self.assertEqual(promoted, "new-access")
+                self.assertEqual(primary_access.read_text(), "new-access")
+                self.assertEqual(primary_refresh.read_text(), "new-refresh")
+                self.assertEqual(backup_access.read_text(), "")
+                self.assertEqual(backup_refresh.read_text(), "")
+                self.assertFalse(store.has_backup())
+                status = store.failover_status()
+                self.assertEqual(status["failoverCount"], 1)
+                self.assertEqual(status["lastFailoverReason"], "test")
+                self.assertIsNotNone(status["lastFailoverAt"])
+                self.assertIsNone(store.promote_backup("second_attempt"))
 
 
 if __name__ == "__main__":

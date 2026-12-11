@@ -110,6 +110,17 @@ export function createDashboardSnapshots(
     return task;
   };
   return {
+    // The market heartbeat must never trigger assembly or indefinitely renew hints from a failed rebuild.
+    missingDashboardSolFw(): ReadonlySet<string> {
+      const missing = new Set<string>();
+      const entry = entries.get(false);
+      if (entry && now() - entry.builtAt <= MAX_AGE_MS * 2) {
+        for (const row of entry.snapshot.view('dashboard').rows) {
+          if (row.chain === 'sol' && !row.gmgnFw) missing.add(row.ca);
+        }
+      }
+      return missing;
+    },
     async get(allFactors: boolean): Promise<DashboardSnapshot> {
       for (;;) {
         const cached = entries.get(allFactors);

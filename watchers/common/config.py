@@ -6,16 +6,20 @@ không đổi logic. `HERE` = thư mục dữ liệu (wallets.txt / state / hear
 repo ⇒ <repo>/scripts (như cũ), deploy ⇒ thư mục chứa package `watchers/`.
 """
 
+import hashlib
 import http.client
 import json
 import math
 import os
+import re
 import sys
+import threading
 import time
 import urllib.error
-from urllib.parse import urlsplit, urlunsplit
+from urllib.parse import parse_qsl, unquote, urlsplit, urlunsplit
 import urllib.request
 from collections import Counter
+from dataclasses import dataclass
 from datetime import timedelta, timezone
 
 # Thư mục DỮ LIỆU (wallets.txt / quotes.txt / wallet_watch_state.json / heartbeat).
@@ -44,14 +48,134 @@ RPCS = list(RPC_DEFAULTS)  # effective list: override first, defaults as fallbac
 _rpc_rr = 0  # round-robin index: trải traffic qua MỌI key thay vì dồn vào RPCS[0]
 
 
+@dataclass(frozen=True, eq=False, slots=True)
+class RpcCreditProbe:
+    """Identity token for the one attempt allowed to verify a retired credential."""
+
+    key_id: str
+
+
+_rpc_credit_until: dict[str, float | RpcCreditProbe] = {}
+_rpc_credit_lock = threading.Lock()  # reconciliation, WS and HTTP workers share this pool
+
+
+def _alchemy_api_key(path: str, query: str) -> str | None:
+    match = re.fullmatch(r"/v2/([^/]+)/?", path)
+    if match:
+        raw = match[1]
+        if re.search(r"%(?![0-9a-fA-F]{2})", raw):
+            return None
+        try:
+            return unquote(raw, errors="strict")
+        except UnicodeDecodeError:
+            return None
+    return next((v for k, v in parse_qsl(query) if k.isascii() and k.lower() in ("api-key", "api_key", "apikey")), None)
+
+
+def _rpc_credit_id(endpoint: str) -> str:
+    """Match server/src/shared/rpc-key.ts; HTTP and WS draw from the same credit pool."""
+    scheme, separator, rest = endpoint.partition("://")
+    if separator and scheme.lower() in ("ws", "wss"):
+        endpoint = ("https://" if scheme.lower() == "wss" else "http://") + rest
+    identity = endpoint  # unknown vendor/format: hash the exact URL, not a guessed key
+    try:
+        url = urlsplit(endpoint)
+        _ = url.port  # urlsplit validates the port only on access
+    except ValueError:
+        url = None
+    if url is not None and url.scheme in ("http", "https") and "\\" not in url.netloc:
+        host = "." + (url.hostname or "").removesuffix(".")
+        if host.endswith((".helius-rpc.com", ".helius.xyz")):
+            key = next((v for k, v in parse_qsl(url.query, keep_blank_values=True) if k == "api-key"), None)
+            if key:
+                identity = f"Helius\0{key}"
+        elif host.endswith((".alchemy.com", ".alchemyapi.io")):
+            key = _alchemy_api_key(url.path, url.query)
+            if key:
+                identity = f"Alchemy\0{key}"
+    return hashlib.sha256(identity.encode()).hexdigest()
+
+
+def rpc_credit_slot(
+    endpoint: str, *, reserve: bool = True, owner: RpcCreditProbe | None = None
+) -> tuple[float, RpcCreditProbe | None]:
+    """Return a wait or an admission; only expired, known quota failures need a probe."""
+    with _rpc_credit_lock:
+        if not _rpc_credit_until:
+            return 0.0, None
+        key_id = _rpc_credit_id(endpoint)
+        state = _rpc_credit_until.get(key_id)
+        if state is None:
+            return 0.0, None
+        if state is owner:
+            return 0.0, owner
+        if isinstance(state, RpcCreditProbe):
+            return 1.0, None  # another transport owns the probe; WS should recheck, not park forever
+        remaining = state - time.monotonic()
+        if remaining > 0 or not reserve:
+            return max(0.0, remaining), None
+        probe = RpcCreditProbe(key_id)
+        _rpc_credit_until[key_id] = probe
+        return 0.0, probe
+
+
+def rpc_credit_wait(endpoint: str) -> float:
+    """Check a credential's availability without reserving its probe."""
+    return rpc_credit_slot(endpoint, reserve=False)[0]
+
+
+def finish_rpc_probe(probe: RpcCreditProbe | None, *, recovered: bool = False) -> None:
+    """Only the current probe can restore normal traffic; newer quota evidence wins."""
+    if probe is not None:
+        with _rpc_credit_lock:
+            if _rpc_credit_until.get(probe.key_id) is probe:
+                if recovered:
+                    del _rpc_credit_until[probe.key_id]
+                else:
+                    _rpc_credit_until[probe.key_id] = 0.0  # expired, still requires a probe
+
+
+def retire_rpc_credit(endpoint: str, error: object) -> bool:
+    """Retire only an observed Helius quota error, not a generic 429 or WS disconnect."""
+    if isinstance(error, (bytes, bytearray)):
+        error = error.decode("utf-8", errors="replace")
+    if isinstance(error, str) and error.lstrip().startswith("{"):
+        try:
+            error = json.loads(error)
+        except ValueError:
+            return False
+    if isinstance(error, dict):
+        error = error.get("error", error)  # HTTP JSON-RPC envelope or WS error object
+    if isinstance(error, dict):
+        message = error.get("message")
+        if error.get("code") != -32429 and not (isinstance(message, str) and "max usage reached" in message.lower()):
+            return False
+    elif not isinstance(error, str) or error.strip().lower() != "max usage reached":
+        return False
+    try:
+        ms = float(os.environ.get("SOLANA_RPC_RETIRE_MS", ""))
+    except ValueError:
+        ms = 0.0
+    seconds = ms / 1_000 if math.isfinite(ms) and ms > 0 else 6 * 3_600
+    key_id = _rpc_credit_id(endpoint)
+    with _rpc_credit_lock:
+        _rpc_credit_until[key_id] = time.monotonic() + seconds
+    try:
+        from watchers.common import helius_pool
+        helius_pool.record_exhausted(endpoint, str(error)[:80])
+    except Exception:
+        pass
+    return True
+
+
 def _mask(url: str) -> str:
-    """Redact URL path tokens and query credentials before writing to logs."""
+    """Redact userinfo, path tokens and query credentials before writing to logs."""
     parts = urlsplit(url)
     path = parts.path
     if path.strip("/"):
-        prefix = path.rsplit("/", 1)[0]
-        path = f"{prefix}/***" if prefix else "/***"
-    return urlunsplit((parts.scheme, parts.netloc, path, "***" if parts.query else "", ""))
+        path = "/v2/***" if path.startswith("/v2/") else "/***"
+    authority = parts.netloc.rsplit("@", 1)[-1]
+    return urlunsplit((parts.scheme, authority, path, "***" if parts.query else "", ""))
 
 
 WSOL = "So11111111111111111111111111111111111111112"
@@ -251,7 +375,7 @@ def _rpc_meter(method: str, err: bool = False) -> None:
     _rpc_errs_prev.update(_rpc_errs)
 
 
-def rpc(method, params):
+def rpc(method, params, *, preferred_endpoint: str | None = None):
     global _rpc_rr
     # Round-robin trên các endpoint CHÍNH (bỏ defaults) rồi mới tới defaults làm
     # fallback cuối — trước đây luôn thử RPCS[0] trước nên 5/6 key Helius nằm không.
@@ -259,16 +383,43 @@ def rpc(method, params):
     start = _rpc_rr % len(prim)
     _rpc_rr += 1
     order = prim[start:] + prim[:start] + [d for d in RPC_DEFAULTS if d not in prim]
-    last = RuntimeError("no endpoint tried")
+    if preferred_endpoint and preferred_endpoint in order:
+        order = [preferred_endpoint] + [ep for ep in order if ep != preferred_endpoint]
+    try:
+        from watchers.common import helius_pool
+    except Exception:
+        helius_pool = None
+    last = RuntimeError("no eligible endpoint (credit cooldown)")
     for ep in order:
+        wait, probe = rpc_credit_slot(ep)
+        if wait:
+            continue
+        if helius_pool is not None and helius_pool.key_status(ep) == "INVALID":
+            finish_rpc_probe(probe)
+            continue
+        recovered = False
+        t0 = time.monotonic()
         try:
             out = http_json(
                 ep, {"jsonrpc": "2.0", "id": 1, "method": method, "params": params}
             )
             if "error" in out:
+                if retire_rpc_credit(ep, out["error"]):
+                    _rpc_meter(method, err=True)
+                    last = RuntimeError("RPC credit exhausted")
+                    continue
                 raise RuntimeError(str(out["error"].get("message")))
             _rpc_meter(method)
-            return out["result"]
+            result = out["result"]
+            recovered = True
+            if helius_pool is not None:
+                try:
+                    dt_ms = (time.monotonic() - t0) * 1000.0
+                    rtt = dt_ms if isinstance(dt_ms, (int, float)) and dt_ms > 0 else None
+                except TypeError:
+                    rtt = None
+                helius_pool.record_success(ep, rtt)
+            return result
         except (
             urllib.error.URLError,
             urllib.error.HTTPError,
@@ -283,5 +434,23 @@ def rpc(method, params):
         ) as e:
             last = e
             _rpc_meter(method, err=True)
-            time.sleep(0.7)
+            if isinstance(e, urllib.error.HTTPError):
+                if e.code in (401, 403):
+                    if helius_pool is not None:
+                        helius_pool.record_invalid(ep, f"HTTP {e.code}")
+                    continue
+                if e.code == 429:
+                    with e:
+                        try:
+                            body = e.read(4096)
+                        except (OSError, http.client.HTTPException):
+                            body = b""  # unreadable is not evidence of exhausted credits
+                    if retire_rpc_credit(ep, body):
+                        last = RuntimeError("RPC credit exhausted")
+                        continue
+                    if helius_pool is not None:
+                        helius_pool.record_rate_limited(ep, body.decode("utf-8", errors="replace")[:80])
+        finally:
+            finish_rpc_probe(probe, recovered=recovered)
+        time.sleep(0.2)
     raise RuntimeError(f"RPC fail {method}: {last}")

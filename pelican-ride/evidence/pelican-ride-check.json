@@ -1,0 +1,26 @@
+{
+  "artifact": "pelican-ride.html",
+  "browser": "HeadlessChrome/140.0.7339.0",
+  "checks": [
+    "WebGL 2 scene rendered from the local HTML offline",
+    "Rider, wheels and scene change between riding frames",
+    "Pause sets zero speed and freezes the rendered scene",
+    "Dragging orbits the paused 3D scene",
+    "Reset restores the original camera framing without advancing the pedals",
+    "Zoom in changes the rendered framing",
+    "Zoom out reverses the zoom control",
+    "Mouse wheel zooms on the canvas",
+    "Arrow keys orbit a focused canvas",
+    "Resume restores the selected riding speed",
+    "Maximum speed is 36 km/h at 105 crank rpm",
+    "Minimum speed stops the crank at 0 rpm",
+    "Reduced-motion preference starts the rider stationary",
+    "All controls fit the mobile viewport",
+    "Two-finger pinch changes the mobile camera zoom",
+    "No external requests or browser errors (offline)"
+  ],
+  "screenshots": [
+    "pelican-ride-desktop.png",
+    "pelican-ride-mobile.png"
+  ]
+}

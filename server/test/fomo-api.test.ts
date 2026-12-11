@@ -387,6 +387,44 @@ test('FOMO health-down skips the bridge request', async () => {
   }
 });
 
+test('only verified local quota is reported; quota does not change request or retry decisions', async () => {
+  const oldUrl = config.fomoProdUrl;
+  const oldFetch = globalThis.fetch;
+  const cases = [
+    [503, 'budget_exhausted', 60, 'budget_exhausted'],
+    [503, 'budget_exhausted', 0, 'down'],
+    [503, 'budget_exhausted', null, 'down'],
+    [503, 'budget_exhausted', '60', 'down'],
+    [503, 'cooldown', 60, 'down'],
+    [500, 'budget_exhausted', 60, 'down'],
+  ] as const;
+  try {
+    for (const [index, [status, state, tokenExpiresInSeconds, expected]] of cases.entries()) {
+      config.fomoProdUrl = `https://quota-${index}.test`;
+      const urls: string[] = [];
+      globalThis.fetch = async input => {
+        urls.push(String(input));
+        return Response.json({ ok: false, guard: { state }, tokenExpiresInSeconds }, { status });
+      };
+      for (const fetchEndpoint of [fetchFomoBalances, fetchFomoSwaps]) {
+        const result = await fetchEndpoint('stable-fomo-id');
+        assert.equal(result.outcome, 'upstream_down');
+        assert.equal(result.value, null);
+        assert.equal(result.attempts, 0);
+        assert.equal(result.retryAfterMs, null);
+      }
+      const { upstream } = getFomoApiUsageSnapshot();
+      assert.equal(upstream.apiStatus, expected);
+      assert.equal(upstream.liveDataStatus, expected);
+      assert.equal(getFomoApiUsageSnapshot(upstream.checkedAtMs! + 60_001).upstream.apiStatus, 'unknown');
+      assert.deepEqual(urls, [`${config.fomoProdUrl}/health`]);
+    }
+  } finally {
+    config.fomoProdUrl = oldUrl;
+    globalThis.fetch = oldFetch;
+  }
+});
+
 test('FOMO 429 honors Retry-After without inline retry', async () => {
   let bridgeAttempts = 0;
   await withBridge(() => {

@@ -146,6 +146,8 @@ test('volume-details body + parser: buy/sell recent only', () => {
   });
   assert.deepEqual(v, { buy: 1000, sell: 400 });
   assert.throws(() => parseVolumeDetails({ data: [] }));
+  assert.throws(() => parseVolumeDetails({ data: [{ buyVolumeUsdRecent: 12 }] }), /incomplete/);
+  assert.deepEqual(parseVolumeDetails({ data: [{ buyVolumeUsdRecent: 0, sellVolumeUsdRecent: '0' }] }), { buy: 0, sell: 0 });
 });
 
 test('volume-details: intervalSec is the window knob (24h default, 3600 for the 1H column)', () => {
@@ -475,12 +477,18 @@ const STUB_HELD: Record<string, string> = { ca1: '1500', ca3: '250.5' };
 
 type RpcCall = { wallet: string; mint: string; programId: string };
 
-/** Stub endpoint: per-pair mint filter. Records exactly what filter the client sent. */
+/** Stub endpoint: supports both per-pair mint filter and programId batch scan. */
 function stubSolanaRpc(calls: RpcCall[]): typeof fetch {
   return (async (_url: unknown, init?: { body?: string }) => {
     const body = JSON.parse(String(init?.body)) as { params: [string, { mint?: string; programId?: string }] };
     const f = body.params[1];
     calls.push({ wallet: body.params[0], mint: f.mint ?? '', programId: f.programId ?? '' });
+    if (f.programId !== undefined) {
+      const value = f.programId === 'TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA'
+        ? Object.entries(STUB_HELD).map(([mint, amt]) => solanaAccount(mint, amt))
+        : [];
+      return new Response(JSON.stringify({ jsonrpc: '2.0', id: 1, result: { value } }), { status: 200 });
+    }
     const amount = f.mint === undefined ? undefined : STUB_HELD[f.mint];
     const value = amount === undefined ? [] : [solanaAccount(f.mint as string, amount)];
     return new Response(JSON.stringify({ jsonrpc: '2.0', id: 1, result: { value } }), { status: 200 });
@@ -489,19 +497,32 @@ function stubSolanaRpc(calls: RpcCall[]): typeof fetch {
 
 const SOL_CAS = ['ca1', 'ca2', 'ca3', 'ca4', 'ca5'].map((address) => ({ address, chain: 'sol' as const }));
 
-test('walletTokenHoldings (sol): ONE mint-filtered call per (CA, wallet) pair — never a whole-program scan', async () => {
+test('walletTokenHoldings (sol): mint-filtered for <=2 CAs and 2-call program batch for >2 CAs', async () => {
   const origFetch = globalThis.fetch;
   const calls: RpcCall[] = [];
   try {
     globalThis.fetch = stubSolanaRpc(calls);
     const p = new NansenMarketProvider(async () => ({ status: 200, json: {} }), null, () => SOL_CAS, new SolanaRpcClient(['https://rpc.test']));
-    // ca2 is tracked but not held → must still come back, as 0, so the writer deletes the stale row
-    const rows = await p.walletTokenHoldings('WALLET', 'sol', ['ca1', 'ca3', 'ca2']);
-    assert.deepEqual(rows, [{ ca: 'ca1', amount: 1500 }, { ca: 'ca3', amount: 250.5 }, { ca: 'ca2', amount: 0 }]);
-    assert.equal(calls.length, 3);
-    assert.deepEqual(calls.map((c) => c.wallet), ['WALLET', 'WALLET', 'WALLET']);
-    assert.deepEqual(calls.map((c) => c.mint), ['ca1', 'ca3', 'ca2']);
-    assert.deepEqual(calls.map((c) => c.programId), ['', '', '']); // the mint filter covers both token programs
+    // <= 2 CAs: mint-filtered (1 call per CA)
+    const small = await p.walletTokenHoldings('WALLET', 'sol', ['ca1', 'ca2']);
+    assert.deepEqual(small, [{ ca: 'ca1', amount: 1500 }, { ca: 'ca2', amount: 0 }]);
+    assert.equal(calls.length, 2);
+    assert.deepEqual(calls.map((c) => c.mint), ['ca1', 'ca2']);
+    assert.deepEqual(calls.map((c) => c.programId), ['', '']);
+
+    // > 2 CAs: batched into 2 programId calls (SPL + Token-2022) instead of N mint calls
+    calls.length = 0;
+    const rows = await p.walletTokenHoldings('WALLET', 'sol', ['ca1', 'ca3', 'ca2', 'ca4', 'ca5']);
+    assert.deepEqual(rows, [
+      { ca: 'ca1', amount: 1500 },
+      { ca: 'ca3', amount: 250.5 },
+      { ca: 'ca2', amount: 0 },
+      { ca: 'ca4', amount: 0 },
+      { ca: 'ca5', amount: 0 },
+    ]);
+    assert.equal(calls.length, 2);
+    assert.deepEqual(calls.map((c) => c.mint), ['', '']);
+    assert.ok(calls.every((c) => c.programId !== ''));
   } finally {
     globalThis.fetch = origFetch;
   }

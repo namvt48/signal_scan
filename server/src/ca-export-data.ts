@@ -77,6 +77,7 @@ function collectIdentities(): Map<string, TrackedCaRow> {
       chain: row.chain,
       note: '',
       user_note: '',
+      vision_note: '',
       added_at: '',
       status: 'untracked',
       entry_usd: null,

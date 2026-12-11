@@ -1,6 +1,5 @@
 import { canonicalCa, CHAINS, type Chain } from './shared/chain.js';
 import { findTrackedCa, getDb, getLatestAlertMetricObservationId, getTokenState, hasPublicTokenData, isPassTier } from './db.js';
-import { isGmgnFwCurrent } from './gmgn-fw.js';
 import {
   exportActivity,
   exportAlerts,
@@ -16,6 +15,7 @@ import {
   exportTrackedFomoToken,
   exportTrackedToken,
   exportWallets,
+  isPublicFreshCurrent,
   readPublicFresh,
 } from './public-export.js';
 import { assemblePublicCaSignal, assemblePublicSignals, type TokenSignal } from './signals.js';
@@ -94,7 +94,7 @@ export function diagnosePublicExportNotFound(chain: Chain, ca: string, resource:
     if (state.genesis_bal == null) missingFields.push('genesis');
     const fw = readPublicFresh(state, now);
     if (!fw) missingFields.push('fresh');
-    else if (!isGmgnFwCurrent(fw.t, now)) missingFields.push('fresh_current');
+    else if (!isPublicFreshCurrent(fw, chain, now)) missingFields.push('fresh_current');
   }
   return { resource, chain, ca, reason: missingFields.includes('fresh_current') ? 'stale' : 'incomplete', missingFields };
 }

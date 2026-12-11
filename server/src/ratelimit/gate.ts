@@ -2,6 +2,14 @@ import type { GateSpec } from './types.js';
 
 const MARGIN_MS = 2_000;
 
+/** Retry-After is delay-seconds or an HTTP-date, unlike an epoch-second reset header. */
+function retryAfterAt(header: string | null, now: number): number {
+  const value = header?.trim();
+  if (!value) return NaN;
+  if (/^\d+$/.test(value)) return new Date(now + Number(value) * 1_000).getTime();
+  return /^[a-z]{3,9},? /i.test(value) ? Date.parse(value) : NaN;
+}
+
 export class Gate {
   private untilMs = 0;
 
@@ -26,9 +34,10 @@ export class Gate {
     }
     if (!this.spec.statuses.includes(status)) return;
 
-    const resetSec = headerVal === null ? NaN : Number(headerVal);
-    const resetMs = resetSec * 1000 + this.marginMs;
-    if (Number.isFinite(resetSec) && resetMs > now) {
+    const resetMs = this.spec.header === 'retry-after'
+      ? retryAfterAt(headerVal, now)
+      : headerVal === null ? NaN : Number(headerVal) * 1_000 + this.marginMs;
+    if (Number.isFinite(resetMs) && resetMs > now) {
       this.untilMs = Math.max(this.untilMs, resetMs);
       return;
     }

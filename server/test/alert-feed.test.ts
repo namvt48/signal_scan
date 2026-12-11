@@ -41,6 +41,7 @@ test('Fresh cache success and observation commit atomically with exact snapshot 
       BEGIN SELECT RAISE(ABORT, 'test rollback'); END`);
     assert.throws(() => cacheGmgnFw(ca, 'sol', 1000, 42), /test rollback/);
     assert.equal(getMetricPollCache(ca, 'sol', 'gmgnFw'), undefined, 'cache upsert rolled back with observation failure');
+    assert.equal(db.prepare('SELECT first_pct FROM fresh_first_observations WHERE ca=?').get(ca), undefined);
     assert.deepEqual(getAlertMetricObservations(0, 10), []);
 
     db.exec('DROP TRIGGER reject_alert_observation');
@@ -61,6 +62,8 @@ test('Fresh cache success and observation commit atomically with exact snapshot 
     );
     assert.equal(observations[0]?.snapshot.freshPct, 42);
     assert.equal(observations[0]?.snapshot.freshSource, 'gmgn');
+    assert.equal(observations[0]?.snapshot.freshFirst, 42);
+    assert.equal(observations[0]?.snapshot.firstObservedAt, 1000);
     assert.equal(observations[0]?.snapshot.t100Multiple, 1.5);
     assert.equal(observations[0]?.snapshot.holders, 123);
     assert.equal(observations[0]?.snapshot.trackedHoldingPct, 12.5);
@@ -109,12 +112,103 @@ test('T100 baseline stays at the first recorded observation after history prunin
     const t100 = getAlertMetricObservations(0, 10).filter((observation) => observation.metric === 't100');
     assert.deepEqual(t100.map((observation) => observation.snapshot.t100First), [1.25, 1.25]);
     assert.deepEqual(
-      db.prepare('SELECT first_multiple FROM t100_first_observations WHERE ca = ? AND chain = ?')
+      db.prepare('SELECT first_multiple, recorded_at FROM t100_first_observations WHERE ca = ? AND chain = ?')
         .get(ca, 'sol'),
-      { first_multiple: 1.25 },
+      { first_multiple: 1.25, recorded_at: 1_000 },
     );
   } finally {
     getDb().close();
+    open(':memory:');
+  }
+});
+
+test('Fresh keeps independent dated firsts across cache eviction, acknowledgements and source switches', () => {
+  resetDb();
+  const ca = 'FW';
+  cacheGmgnFw(ca, 'sol', 10, 0);
+  saveMetricPollResponse(ca, 'sol', 'gini', 20, 30, {}, { source: 'nansen', pct: 8 });
+  assert.ok(acknowledgeAlertMetricObservations(2));
+  getDb().prepare('DELETE FROM metric_poll_cache WHERE ca=?').run(ca);
+  cacheGmgnFw(ca, 'sol', 30, 11);
+  saveMetricPollResponse(ca, 'sol', 'gini', 40, 50, {}, { source: 'nansen', pct: 9 });
+  cacheGmgnFw(ca, 'base', 50, 5);
+  assert.deepEqual(getAlertMetricObservations(2, 10).map(({ snapshot: s }) =>
+    [s.freshSource, s.freshFirst, s.firstObservedAt]), [['gmgn', 0, 10], ['nansen', 8, 20], ['gmgn', 5, 50]]);
+});
+
+test('upgrade repairs a later T100 anchor and recovers only corroborated, attributed FW firsts', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'first-observation-'));
+  const path = join(dir, 'v3.db');
+  try {
+    open(path);
+    const db = getDb();
+    const queue = db.prepare("INSERT INTO alert_metric_observations (ca,chain,metric,value,response_at,snapshot_json) VALUES (?,'sol',?,?,?,?)");
+    const cache = db.prepare("INSERT INTO metric_poll_cache (ca,chain,kind,last_attempt_at,response_at,next_allowed_at,response_json) VALUES (?,'sol',?,1,10,20,?)");
+    for (const ca of ['known', 'unknown-source', 'capped', 'estimate']) {
+      const point = { t: 10, value: 0 };
+      const source = ca === 'estimate' ? 'solanaFw' : 'gmgn';
+      if (ca === 'unknown-source') queue.run(ca, 'fresh', 3, 9, '{}');
+      queue.run(ca, 'fresh', 0, 10, JSON.stringify({ freshSource: source }));
+      const history = ca === 'capped' ? Array.from({ length: 336 }, (_, i) => ({ t: 10 + i, value: i % 100 })) : [point];
+      cache.run(ca, source === 'gmgn' ? 'gmgnFw' : source, JSON.stringify(ca === 'estimate'
+        ? { history: [], estimatedHistory: [{ ...point, supplyGapPct: 0.5 }] } : { history }));
+    }
+    db.prepare("INSERT INTO token_state (ca,chain,t100_history_json) VALUES ('LEAN','sol',?)")
+      .run(JSON.stringify([{ t: 10, value: 1 }, { t: 30, value: 1.15 }]));
+    db.prepare("INSERT INTO t100_first_observations VALUES ('LEAN','sol',1.15,30)").run();
+    db.prepare(`INSERT INTO t100_fetch_evidence VALUES ('lean-earlier','LEAN','sol',10,'baseline',?),
+        ('lean-readmitted','LEAN','sol',30,'baseline',?)`).run('{"drawdown":{"multiple":1}}', '{"drawdown":{"multiple":1.15}}');
+    db.prepare("INSERT INTO token_state (ca,chain,t100_history_json) VALUES ('chart-only','sol',?)")
+      .run(JSON.stringify([{ t: 4, value: 2 }]));
+    for (const ca of ['corroborated', 'revised']) {
+      db.prepare("INSERT INTO token_state (ca,chain,t100_history_json) VALUES (?,'sol',?)")
+        .run(ca, JSON.stringify([{ t: 20, value: 4 }, { t: 30, value: 5 }]));
+      queue.run(ca, 't100', 4, 20, '{"t100First":4}');
+    }
+    db.prepare("INSERT INTO t100_fetch_evidence VALUES ('rev','revised','sol',20,'review','{}')").run();
+    queue.run('LEAN', 't100', 1.4, 40, JSON.stringify({ t100First: 1.15, t100HistoryWarning: 'revised' }));
+    db.pragma('user_version = 3');
+    db.close();
+    open(path);
+    const events = getAlertMetricObservations(0, 20);
+    assert.deepEqual(events.filter(e => e.metric === 'fresh' && e.snapshot.freshFirst !== undefined)
+      .map(e => [e.ca, e.snapshot.freshFirst, e.snapshot.firstObservedAt]), [['known', 0, 10]]);
+    assert.deepEqual(events.at(-1)?.snapshot, { t100First: 1, t100HistoryWarning: 'revised', firstObservedAt: 10 });
+    assert.equal(getDb().prepare("SELECT first_multiple FROM t100_first_observations WHERE ca='chart-only'").get(), undefined);
+    const t100 = getDb().prepare('SELECT first_multiple FROM t100_first_observations WHERE ca=?').pluck();
+    assert.equal(t100.get('corroborated'), 4);
+    assert.equal(t100.get('revised'), undefined);
+    cacheGmgnFw('known', 'sol', 100, 45);
+    assert.equal(getAlertMetricObservations(events.at(-1)!.id, 1)[0]?.snapshot.freshFirst, 0);
+  } finally {
+    getDb().close();
+    rmSync(dir, { recursive: true, force: true });
+    open(':memory:');
+  }
+});
+
+test('an acknowledged legacy suffix cannot promote a matching shortened FW cache to the original first', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'fw-compacted-'));
+  const path = join(dir, 'legacy.db');
+  try {
+    open(path);
+    const db = getDb();
+    const event = db.prepare("INSERT INTO alert_metric_observations(ca,chain,metric,value,response_at,snapshot_json) VALUES ('mint','sol','fresh',?,?,?)");
+    event.run(4, 10, '{"freshSource":"gmgn"}');
+    event.run(9, 20, '{"freshSource":"gmgn"}');
+    assert.ok(acknowledgeAlertMetricObservations(1));
+    saveMetricPollResponse('mint', 'sol', 'gmgnFw', 20, 30, { history: [{ t: 20, value: 9 }] });
+    db.pragma('user_version = 3');
+    db.close();
+    open(path);
+    assert.equal(getAlertMetricObservations(1, 1)[0]?.snapshot.freshFirst, undefined);
+    cacheGmgnFw('mint', 'sol', 30, 11);
+    const snapshot = getAlertMetricObservations(2, 1)[0]?.snapshot;
+    assert.equal(snapshot?.freshFirst, 11);
+    assert.equal(snapshot?.firstObservedAt, 30);
+  } finally {
+    getDb().close();
+    rmSync(dir, { recursive: true, force: true });
     open(':memory:');
   }
 });

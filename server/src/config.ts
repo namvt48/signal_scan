@@ -16,6 +16,13 @@ function str(name: string, def: string): string {
   return process.env[name] || def;
 }
 
+function fwAlchemyLimit(): number | null {
+  const raw = process.env.EVM_FW_ALCHEMY_DAILY_CU;
+  if (raw === undefined) return null;
+  if (!/^\d{1,12}$/.test(raw)) throw new Error('EVM_FW_ALCHEMY_DAILY_CU must be a non-negative integer');
+  return Number(raw);
+}
+
 function integerList(name: string, fallback: string): number[] {
   return str(name, fallback).split(/[\s,]+/)
     .filter((value) => value !== '')
@@ -35,6 +42,7 @@ function posNum(name: string, def: number): number {
  * source of the literal: gateway/main.ts re-exports this so the entrypoint and
  * config cannot drift. */
 export const DEFAULT_GATEWAY_PORT = 8130;
+export const DEFAULT_SOLANA_RPC_URL = 'https://api.mainnet-beta.solana.com';
 
 export type ProviderMode = 'mock' | 'nansen' | 'gmgn';
 
@@ -81,6 +89,14 @@ export const config = {
    * Setup and flows queues are serviced by the gateway limits, not spread
    * across these freshness intervals. */
   pollSetupMs: num('POLL_SETUP_MS', 10_800_000),
+  gmgnFwEnabled: str('GMGN_FW_ENABLED', 'on') !== 'off',
+  solanaFwMode: str('SOLANA_FW_MODE', 'off'),
+  solanaFwIntervalMs: posNum('SOLANA_FW_INTERVAL_MS', 10_800_000),
+  evmFwMode: str('EVM_FW_MODE', 'off'),
+  evmFwIntervalMs: posNum('EVM_FW_INTERVAL_MS', 10_800_000),
+  evmFwAlchemyDailyCu: fwAlchemyLimit(),
+  /** Shared age threshold for self-computed FW, in whole days. */
+  fwWalletAgeDays: posNum('FW_WALLET_AGE_DAYS', 30),
   /** Bound one free Gini provider call so a stuck request cannot stall the metric queue. */
   giniMetricTimeoutMs: posNum('GINI_METRIC_TIMEOUT_MS', 30_000),
   /** setupSweep scheduler cadence; independent of failed-field retry backoff. */
@@ -136,20 +152,28 @@ export const config = {
   // Solana JSON-RPC endpoint(s) for wallet holdings — comma/whitespace separated,
   // tried in order (same convention as scripts/wallet_watch.py: SOLANA_RPC_URL
   // → RPC_HTTP). No hardcoded endpoint in the provider.
-  solanaRpcUrl: str('SOLANA_RPC_URL', str('RPC_HTTP', 'https://api.mainnet-beta.solana.com')),
+  solanaRpcUrl: str('SOLANA_RPC_URL', str('RPC_HTTP', DEFAULT_SOLANA_RPC_URL)),
+  /** Optional file containing Solana RPC URLs (one per line or comma-separated; # comments ignored).
+   *  Hot-reloaded every ~10s so new keys take effect without restarting containers. */
+  solanaRpcFile: str('SOLANA_RPC_FILE', ''),
   /** Solana RPC rate limit: minimum ms between request STARTS — ONE client-wide
    * FIFO, so concurrent callers queue instead of bursting. Raise it when the
    * endpoint 429s (the public mainnet endpoint is the aggressive one). */
   solanaRpcMinIntervalMs: num('SOLANA_RPC_MIN_INTERVAL_MS', 600),
+  /** Per-active-key target interval (ms); effective global minIntervalMs scales as
+   *  max(25, round(perKey / activeKeys)) and adapts automatically when keys are added or retired. */
+  solanaRpcPerKeyMinIntervalMs: posNum('SOLANA_RPC_PER_KEY_MIN_INTERVAL_MS', 600),
   /** Solana RPC 429 retry budget per logical call: one backoff entry per retry
    * (400·2^n), so a transient 429 is absorbed instead of dropping the request.
    * A persistent 429 still rejects — the next wallet sweep is the durable retry,
    * so a huge budget would only stall the sweep. */
   solanaRpcMaxRetries: num('SOLANA_RPC_MAX_RETRIES', 3),
   /** Cooldown (ms) for an endpoint that reported Helius credit exhaustion
-   * (JSON-RPC -32429 "max usage reached") — retired in-memory per client until
-   * now + this, so a dead key is skipped instead of re-burned every sweep. */
-  solanaRpcRetireMs: posNum('SOLANA_RPC_RETIRE_MS', 3_600_000),
+   * (JSON-RPC -32429 "max usage reached"). All clients in this process skip
+   * that key, even when every key is exhausted. */
+  solanaRpcRetireMs: posNum('SOLANA_RPC_RETIRE_MS', 6 * 3_600_000),
+  /** Auth failures keep the old one-hour default and any explicit retirement override. */
+  solanaRpcAuthRetireMs: posNum('SOLANA_RPC_RETIRE_MS', 3_600_000),
 
   // EVM JSON-RPC primaries (plan evm-base-bsc D3): env override per chain (e.g. a
   // shared Alchemy URL). Empty → the keyless public endpoint in providers/evm.ts
@@ -206,7 +230,7 @@ export const config = {
   /** Static Bearer token for the wallet_watch daemon (role 'service'). A long
    * random secret; compared in constant time (auth.ts matchServiceToken). */
   serviceToken: str('SERVICE_TOKEN', ''),
-  /** Helius usage project IDs aligned by index with SOLANA_RPC_URL endpoints. */
+  /** Project IDs aligned with the full Solana RPC list, or just its Helius entries in order. */
   heliusProjectIds: str('HELIUS_PROJECT_IDS', '').split(',').map((id) => id.trim()).filter(Boolean),
   showFomo: str('SHOW_FOMO', '') === 'on',
   fomoAlitaSync: str('FOMO_ALITA_SYNC', '') === 'on',

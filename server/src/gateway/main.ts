@@ -17,7 +17,7 @@ import { NansenApiClient, NansenMarketProvider, NANSEN_HOLDERS_GINI_URL } from '
 import type { MarketDataProvider } from '../providers/provider.js';
 import { startPoller, kickCAs, refreshSeries } from '../poller.js';
 import { mergeSetupCacheFiles } from '../setup-cache.js';
-import { migrateLegacyMarketDatabases } from '../market-data-migration.js';
+import { migrateLegacyMarketDatabases, restoreLegacySolLf } from '../market-data-migration.js';
 import { pruneT100Evidence } from '../t100-evidence.js';
 import { browserPostJson, freshWalletBrowserPostJson } from './door.js';
 import { createGatewayApp } from './app.js';
@@ -123,11 +123,12 @@ function main(): void {
     { id: 'a', path: process.env.MARKET_LEGACY_A_DB_PATH ?? '/legacy-a/signal_scan.db' },
     { id: 'b', path: process.env.MARKET_LEGACY_B_DB_PATH ?? '/legacy-b/signal_scan.db' },
   ]);
-  mergeSetupCacheFiles(
+  const setupCache = mergeSetupCacheFiles(
     [process.env.MARKET_LEGACY_A_CACHE_PATH ?? '/legacy-a/nansen-cache.json',
       process.env.MARKET_LEGACY_B_CACHE_PATH ?? '/legacy-b/nansen-cache.json'],
     config.setupCacheFile,
   );
+  restoreLegacySolLf(setupCache.values());
 
   const server = createServer(createGatewayApp({
     onMarketTargetsAdded: kickCAs,

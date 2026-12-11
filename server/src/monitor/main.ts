@@ -11,6 +11,7 @@ import { renderCaIdenticon } from '../token-avatar.js';
 import { MonitorStore } from './store.js';
 import { PeriodicScanRunner } from './periodic-scan.js';
 import { ResourceAlerts } from './resource-alerts.js';
+import { OpsAlerts } from './ops-alerts.js';
 import { NansenDailyReport } from './nansen-daily-report.js';
 import type { Chain } from '../shared/chain.js';
 
@@ -54,10 +55,12 @@ function main(): void {
     },
     config.telegramPeriodicChatId,
     config.telegramResourceChatId,
+    config.telegramOpsChatId,
   );
   const alerts = new MonitorAlerts(store, config, telegramBot);
   const periodicScan = new PeriodicScanRunner(store, config, telegramBot);
   const resourceAlerts = new ResourceAlerts(store, config, telegramBot);
+  const opsAlerts = new OpsAlerts(store, config, telegramBot);
   const nansenDailyReport = new NansenDailyReport(store, config, telegramBot);
   const server = createServer(createMonitorApp({ config, store, notifications }));
   let collecting = false;
@@ -70,6 +73,7 @@ function main(): void {
       await periodicScan.tick();
       await alerts.tick();
       await resourceAlerts.tick();
+      await opsAlerts.tick();
       await nansenDailyReport.tick();
     } catch (error) {
       const kind = error instanceof Error ? error.name : 'Error';

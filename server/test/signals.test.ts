@@ -500,16 +500,16 @@ test('tracked activity matches visible wallet rows and stays scoped to chain', (
   insertTrackedCa({ address: CA_SHARED, chain: 'base', note: '' });
   insertTrackedCa({ address: CA_SHARED, chain: 'bsc', note: '' });
 
-  const hidden = insertWallet({ address: 'wallet-hidden-order', name: 'Hidden', tags: [], chain: 'sol', source: 'watch' });
+  const exited = insertWallet({ address: 'wallet-zero-order', name: 'Exited', tags: [], chain: 'sol', source: 'watch' });
   const visible = insertWallet({ address: 'wallet-visible-order', name: 'Visible', tags: [], chain: 'sol', source: 'watch' });
-  insertTrades(hidden.id, [activity('tx-hidden-new', 'buy', 16, NOW - 1_000, CA_VISIBLE)], 'watch');
+  insertTrades(exited.id, [activity('tx-zero-new', 'buy', 16, NOW - 1_000, CA_VISIBLE)], 'watch');
   insertTrades(visible.id, [
     activity('tx-visible-old', 'buy', 10, NOW - 2 * DAY, CA_VISIBLE),
     activity('tx-visible-sell', 'sell', 3, NOW - 3_600_000, CA_VISIBLE),
   ], 'watch');
   getDb()
     .prepare("INSERT INTO zero_holdings (member_type, member_id, ca, chain, zero_at) VALUES ('wallet', ?, ?, 'sol', ?)")
-    .run(hidden.id, CA_VISIBLE, NOW - DAY - 1);
+    .run(exited.id, CA_VISIBLE, NOW - DAY - 1);
 
   for (const [chain, ts] of [['base', NOW - 2_000], ['bsc', NOW - 3_000]] as const) {
     const wallet = insertWallet({ address: 'wallet-shared-chain', name: chain, tags: [], chain, source: 'watch' });
@@ -527,10 +527,11 @@ test('tracked activity matches visible wallet rows and stays scoped to chain', (
   const signals = assembleSignals(NOW, true);
   const visibleSignal = signals.find((signal) => signal.ca === CA_VISIBLE && signal.chain === 'sol');
   assert.ok(visibleSignal);
-  assert.deepEqual(visibleSignal.trackedWallets.map((wallet) => wallet.name), ['Visible']);
-  assert.equal(visibleSignal.trackedWallets[0]?.buys, 0);
-  assert.equal(visibleSignal.trackedWallets[0]?.sells, 1);
-  assert.equal(visibleSignal.trackedActivityAt, NOW - 3_600_000);
+  assert.deepEqual(visibleSignal.trackedWallets.map((wallet) => wallet.name), ['Exited', 'Visible']);
+  assert.equal(visibleSignal.trackedWallets[0]?.balUsd, 0);
+  assert.equal(visibleSignal.trackedWallets[1]?.buys, 0);
+  assert.equal(visibleSignal.trackedWallets[1]?.sells, 1);
+  assert.equal(visibleSignal.trackedActivityAt, NOW - 1_000);
 
   assert.equal(signals.find((signal) => signal.ca === CA_SHARED && signal.chain === 'base')?.trackedActivityAt, NOW - 2_000);
   assert.equal(signals.find((signal) => signal.ca === CA_SHARED && signal.chain === 'bsc')?.trackedActivityAt, NOW - 3_000);
@@ -612,11 +613,11 @@ test('updateTokenAnalytics: authoritative write — undefined clears stale windo
   const CA_D = 'caD-auth-006';
   insertTrackedCa({ address: CA_D, chain: 'sol', note: '', entryUsd: 60 });
   upsertTokenInfo(token(CA_D, { genesisBal: 5e8 }), { t100Pct: 9, bal: { d1: { peak: 1, trough: 1 }, d7: { peak: 2, trough: 1 } } });
-  // next sweep loses 7d coverage + t100 pair + genesis_bal -> those must CLEAR, d1 stays
+  // Lost T100/window coverage clears those fields, not the independent Sol LF.
   updateTokenAnalytics(CA_D, 'sol', { bal: { d1: { peak: 3, trough: 1 } } });
   const st = getTokenState(CA_D, 'sol');
   assert.equal(st?.t100_pct, null);
-  assert.equal(st?.genesis_bal, null);
+  assert.equal(st?.genesis_bal, 5e8);
   assert.equal(st?.bal_peak_24h, 3);
   assert.equal(st?.bal_peak_7d, null);
 });
@@ -635,18 +636,19 @@ test('assembleSignals: t100 multiple + genesis_bal pass through from token_state
   assert.equal(sig.nansen.score, 2); // t100 multiple 1.667>=1.2 + lf 4e7 in band; fresh absent
 });
 
-test('assembleSignals LF gate: failing value hidden at default, revealed by allFactors; below band floor → no pass', () => {
+test('assembleSignals LF gate: Sol LF remains visible outside the band in normal and allFactors views', () => {
   const CA_H = 'caH-lfhigh-011';
   insertTrackedCa({ address: CA_H, chain: 'sol', note: '', entryUsd: 60 });
   upsertTokenInfo(token(CA_H, { genesisBal: 3.1e8 })); // above lfMax 3e8 → fails the band
 
-  // Default (allFactors=false): a gate-FAILING factor is hidden; score still reflects the failure.
+  // A failed Sol LF threshold changes the score, not the observed balance.
   let sig = assembleSignals(NOW).find((s) => s.ca === CA_H);
-  assert.equal(sig?.nansen.lf, undefined);
+  assert.equal(sig?.nansen.lf, 3.1e8);
+  assert.equal(sig?.nansen.lfDetails, undefined, 'a legacy scalar has no fabricated proof');
   assert.equal(sig?.nansen.score, 0); // lf outside band → not counted
-  assert.equal(sig?.nansen.pass.lf, false); // the flag is what the FE strikes through, even while hidden
+  assert.equal(sig?.nansen.pass.lf, false);
 
-  // allFactors=true: the failing factor is revealed in token units; score is display-only → unchanged.
+  // allFactors does not change the score or LF.
   setDebugAllFactors(true);
   sig = assembleSignals(NOW).find((s) => s.ca === CA_H);
   assert.equal(sig?.nansen.lf, 3.1e8);
@@ -682,7 +684,7 @@ test('assembleSignals: pass flags track the live thresholds — a PUT re-scores 
   assert.equal(sig?.nansen.score, 0);
   assert.deepEqual(
     [sig?.nansen.fresh, sig?.nansen.t100, sig?.nansen.lf],
-    [undefined, undefined, undefined], // display gate hides every failing factor
+    [undefined, undefined, 4e7], // only the Sol LF reading is ungated
   );
 
   updateThresholds({ freshMinPct: 10, t100MinMultiple: 1.2, lfMin: 1e6, lfMax: 3e8 });
@@ -743,6 +745,8 @@ test('upsertTokenInfo: genesis_bal COALESCE — Nansen pass (omitted) keeps the 
   insertTrackedCa({ address: CA_G, chain: 'sol', note: '', entryUsd: 60 });
   upsertTokenInfo(token(CA_G, { genesisBal: 2e8 })); // mock-style write
   upsertTokenInfo(token(CA_G, { price: 3 })); // Nansen-style: genesisBal omitted
+  upsertTokenInfo(token(CA_G, { genesisBal: 9 })); // stale mock cannot replace an established LF
+  updateTokenAnalytics(CA_G, 'sol', { genesisBal: 11 }); // nor can a racing series pass
   assert.equal(getTokenState(CA_G, 'sol')?.genesis_bal, 2e8);
 });
 

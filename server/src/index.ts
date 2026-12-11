@@ -13,6 +13,7 @@ import { parseDoorClassification, type DoorClassification } from './shared/nanse
 import type { MarketDataProvider } from './providers/provider.js';
 import { startPoller } from './poller.js';
 import { cacheKey, loadSetupCache, pruneSetupCache } from './setup-cache.js';
+import { restoreLegacySolLf } from './market-data-migration.js';
 import { createApp } from './api.js';
 import { cohortLabelIndex } from './cohort-labels.js';
 import { startSolWalletSync } from './sol-wallet-schedule.js';
@@ -24,6 +25,7 @@ if (config.marketDbPath === '') seedIfEmpty();
 
 if (config.marketDbPath === '') {
   const setupCache = loadSetupCache();
+  restoreLegacySolLf(setupCache.values());
   const setupPruned = pruneSetupCache(Date.now(), new Set(listTrackedCas().map((r) => cacheKey(r.address, r.chain))));
   log.info(`[setup-cache] loaded ${setupCache.size} entries from ${config.setupCacheFile} (pruned ${setupPruned})`);
 }
@@ -72,6 +74,12 @@ function buildProvider(): MarketDataProvider {
 }
 
 const provider = buildProvider();
+const app = createApp(
+  provider.name,
+  undefined,
+  true,
+  config.mode !== 'mock' && gateway !== null ? (ca, chain) => gmgnApi.refreshTokenInfo(ca, chain) : undefined,
+);
 
 if (config.marketDbPath === '') {
   startPoller(
@@ -85,8 +93,10 @@ if (config.marketDbPath === '') {
   if (gateway === null) throw new Error('MARKET_DB_PATH requires GATEWAY_URL');
   startPoller(provider, nansenApi, undefined, 'wallets');
   const syncMarketTargets = async (): Promise<void> => {
+    const missing = app.missingDashboardSolFw();
     await gateway.call(GW_MARKET_SUBSCRIPTIONS_PATH, {
-      tokens: listTrackedCas().map(({ address, chain }) => ({ ca: address, chain })),
+      tokens: listTrackedCas().map(({ address: ca, chain }) => chain === 'sol' && missing.has(ca)
+        ? { ca, chain, dashboardFwMissing: true } : { ca, chain }),
     });
     await gateway.call(GW_MARKET_ALERT_ACK_PATH, { throughId: sharedAlertMetricImportCursor() });
   };
@@ -110,7 +120,7 @@ const stopBackgroundSchedules = () => {
 process.once('SIGTERM', stopBackgroundSchedules);
 process.once('SIGINT', stopBackgroundSchedules);
 
-createApp(provider.name, undefined, true).listen(config.port, () => {
+app.listen(config.port, () => {
   log.info(
     `[index] listening on :${config.port} mode=${config.mode} provider=${provider.name}` +
       ` nansenApi=${nansenApi ? 'on' : 'off'} gmgnApi=${gmgnApi ? 'on' : 'off'} gateway=${gateway ? 'on' : 'off'}` +

@@ -2,6 +2,7 @@
 // frontend never imports server modules, so the small shape is duplicated on
 // purpose — keep the two in sync when the contract changes).
 
+import { hasIncompleteFwCoverage } from './gmgn-fw.js';
 import { T100_WINDOW_MS, config } from './config.js';
 import {
   allTokenStates,
@@ -27,45 +28,33 @@ import type { HolderRow } from './providers/provider.js';
 import { canonicalCa, type Chain } from './shared/chain.js';
 import type { Tier } from './shared/tier.js';
 import type { AlertTrackedMetadata } from './alert-feed.js';
-import { GMGN_FW_CACHE_KIND, readGmgnFw, type GmgnFw } from './gmgn-fw.js';
+import { GMGN_FW_CACHE_KIND, readDashboardSolanaFw, readGmgnFw, selectDashboardFw, type GmgnFw } from './gmgn-fw.js';
+import { SOLANA_FW_CACHE_KIND, solanaFwForDisplay } from './solana-fw.js';
+import { EVM_FW_CACHE_KIND, readPreferredEvmFw } from './evm-fw-policy.js';
+import { snapshotFomoWalletOwners, type FomoWalletOwnerLookup } from './fomo-wallet-owners.js';
+import { nativeNameFomoHandle, normalizeFomoIdentity } from './fomo-native-aliases.js';
+import type { SolLfDetails } from './public-api-contract.js';
 
-// Explicit native display-name → FOMO-handle identities from the maintained wallet list.
-const FOMO_HANDLE_BY_NATIVE_NAME: Readonly<Record<string, string>> = {
-  'midcurver | ăn 1m con ai': 'midcurver',
-  'remus |. sped': 'remusofmars',
-  'insentos | grand': 'insentos',
-  'frank degod': 'frankdegods',
-  '1aboc | conviction': '1aboc',
-  bluntz: 'bluntz_capital',
-  'bull_path | conviction': 'bull_path',
-  'poorgoat | conviction': 'poorgoat_',
-  'boosteryting | conviction': 'boosteryting',
-  'đại ca aurelius0121': 'aurelius0121',
-  dumbcrayoneater: 'dumbcrayoneater',
-  'quanterty | grand': 'quanterty',
-  'resellcalendar | sped': 'resellcalendar',
-  'rowdy | fantom troupe': 'rowdy',
-  cryptoolin: 'cryptoolin',
-  nastyxminh: 'minhxdynasty',
-  cryptoman: 'cryptotalkman',
-  upnext: 'upnext',
-  'theveeman | dabal': 'theveeman',
-  'the solstic| cookhouse': 'the__solstice',
-  navi: 'navi9000x',
-  'ether_monk | cookhouse': 'ether_monk',
-};
-
-function normalizeFomoIdentity(value: string): string {
-  return value.trim().replace(/^@/, '').toLowerCase();
-}
-
-function withoutFomoDuplicates(wallets: TrackedWalletStat[], users: FomoUserStat[]): TrackedWalletStat[] {
-  if (users.length === 0) return wallets;
-  const handles = new Set(users.map((user) => normalizeFomoIdentity(user.handle)).filter(Boolean));
-  return wallets.filter((wallet) => {
-    const mapped = FOMO_HANDLE_BY_NATIVE_NAME[normalizeFomoIdentity(wallet.name)];
-    return !(mapped && handles.has(mapped)) &&
-      !wallet.tags?.some((tag) => handles.has(normalizeFomoIdentity(tag)));
+function withoutWalletDuplicates(
+  users: FomoUserStat[], wallets: TrackedWalletStat[], chain: Chain, ownerOf: FomoWalletOwnerLookup,
+): FomoUserStat[] {
+  if (!users.length || !wallets.length) return users;
+  const ownedHandles = new Set<string>();
+  const normalizedHandles = new Set<string>();
+  for (const wallet of wallets) {
+    const owner = ownerOf(chain, wallet.address);
+    if (owner) ownedHandles.add(owner);
+    const mapped = nativeNameFomoHandle(wallet.name);
+    if (mapped) normalizedHandles.add(mapped);
+    for (const tag of wallet.tags ?? []) {
+      const normalized = normalizeFomoIdentity(tag);
+      if (normalized) normalizedHandles.add(normalized);
+    }
+  }
+  return users.filter((user) => {
+    if (ownedHandles.has(user.handle)) return false;
+    const normalized = normalizeFomoIdentity(user.handle);
+    return !(normalized && normalizedHandles.has(normalized));
   });
 }
 
@@ -98,11 +87,10 @@ export interface NansenSetup {
   rawFresh?: number;
   /** Genesis-to-trough: pct = (A−B)/A×100, multiple = A/B (absent until a genesis write lands). */
   t100?: { pct: number; multiple?: number };
-  /**
-   * Low float: the top-100 cohort balance AT price=0 (genesis series A), in
-   * TOKEN UNITS — not a market cap. FE renders `LF ${compact(value)}`.
-   */
+  /** Low float in token units. Known Sol values are shown regardless of pass.lf. */
   lf?: number;
+  /** Accepted on-chain evidence, absent for unknown LF and legacy Nansen scalars. */
+  lfDetails?: SolLfDetails;
 }
 
 /** Per-wallet tracked activity for one CA (mirrors src/types.ts). */
@@ -181,13 +169,16 @@ export interface TokenSignal {
   /** FOMO watch-list users who EVER bought this (ca, chain); stats use the existing 24h window. */
   fomoUsers: FomoUserStat[];
   note?: string;
+  visionNote?: string;
   /** Gross DEX buy/sell volume in the trailing 24h, when measured. */
   buyVol24h?: number;
   sellVol24h?: number;
   nansen: NansenSetup & { freshHistory?: { t: number; value: number }[]; freshUpdatedAt?: number };
   /** Legacy Gini reading paired with its cache timestamp for public exports. */
   publicLegacyNansenFresh?: { t: number; value: number };
-  gmgnFw?: GmgnFw;
+  gmgnFw?: GmgnFw & { source?: typeof EVM_FW_CACHE_KIND };
+  /** Full-history exports may reuse this signal after its preferred EVM reading expires. */
+  publicGmgnFwFallback?: GmgnFw | null;
   holdersHistory?: { t: number; value: number }[];
   holders: number;
   /** Market cap USD (price × circulating supply); absent until a sweep writes one. */
@@ -269,14 +260,24 @@ function supplyShare(holdingAmount: number | null, supply: number | null): numbe
   return Number.isFinite(pct) ? pct : undefined;
 }
 
+/** Keep the existing SQL tie order for recent trades; rank inactive members by Bal, then name. */
+function compareTrackedMembers(
+  a: { lastTs: number; name?: string; handle?: string; balUsd?: number },
+  b: { lastTs: number; name?: string; handle?: string; balUsd?: number },
+): number {
+  if (a.lastTs || b.lastTs) return b.lastTs - a.lastTs;
+  const aBal = a.balUsd != null && Number.isFinite(a.balUsd) && a.balUsd > 0 ? a.balUsd : 0;
+  const bBal = b.balUsd != null && Number.isFinite(b.balUsd) && b.balUsd > 0 ? b.balUsd : 0;
+  return bBal - aBal || (a.name || a.handle || '').localeCompare(b.name || b.handle || '');
+}
+
 /**
  * Per-wallet tracked stats for one CA — ONE query replacing the former
  * name-list + gross-buy-sum pair (contract change 2026-09-24: the FE
  * renders per-wallet rows, and inflow goes NET = buys − sells).
  *
- * MEMBERSHIP comes from an ever-observed watch BUY, a SOL holding snapshot, or
- * a positive measured wallet balance. Discovery can list existing holders with
- * zero buys, sells, and trades; it does not backfill or fabricate trade history.
+ * MEMBERSHIP comes from an ever-observed watch BUY or an observed holding,
+ * including after a confirmed exit. Discovery never fabricates trade history.
  *
  * The stats (inflow/buys/sells/lastTs) cover the 24h inflow window — NARROWER
  * than membership, so a member whose newest buy is older appears with zero
@@ -286,8 +287,8 @@ function supplyShare(holdingAmount: number | null, supply: number | null): numbe
  * absent amounts or a missing/zero supply omit the field.
  *
  * Rows are ordered newest-trade-first (user 2026-09-24), so the wallet that just
- * bought OR sold leads its CA's list; a member with no trade inside the stats
- * window (lastTs 0) sinks below the active ones.
+ * bought OR sold leads its CA's list. Outside that window, positive Bal sorts
+ * descending and remaining members sort by name.
  *
  * Scoped to ONE (chain, ca) identity (user 2026-09-28): tracked_cas is
  * UNIQUE(address, chain), so the same address tracked on two chains must not pool
@@ -320,17 +321,13 @@ export function trackedWalletStats(ca: string, chain: string, now: number): Trac
          WHERE w.tracking_active = 1 AND (
            EXISTS (SELECT 1 FROM wallet_trades b
                     WHERE b.wallet_id = w.id AND b.ca = @ca AND b.chain = @chain
-                      AND b.side = 'buy' AND b.source = 'watch'
-                      AND NOT EXISTS (
-                        SELECT 1 FROM zero_holdings zh
-                         WHERE zh.member_type = 'wallet' AND zh.member_id = b.wallet_id
-                           AND zh.ca = b.ca AND zh.chain = b.chain AND zh.zero_at <= @statSince
-                      ))
+                      AND b.side = 'buy' AND b.source = 'watch')
            OR (@chain = 'sol' AND EXISTS (
              SELECT 1 FROM sol_wallet_holding_membership h
               WHERE h.wallet_id = w.id AND h.ca = @ca AND h.chain = 'sol'
            ))
            OR s.token_amount > 0
+           OR (w.chain = @chain AND zh.was_member = 1)
          )
          GROUP BY w.id
          ORDER BY lastTs DESC, w.name`,
@@ -353,7 +350,7 @@ export function trackedWalletStats(ca: string, chain: string, now: number): Trac
       ...(holdingAmount != null ? { holdingAmount } : {}),
       ...(holdingPct !== undefined ? { holdingPct } : {}),
     };
-  });
+  }).sort(compareTrackedMembers);
 }
 
 /**
@@ -377,11 +374,6 @@ export function trackedWalletStatsByCa(now: number, tokens?: readonly AlertToken
          SELECT DISTINCT b.chain AS chain, b.ca AS ca, b.wallet_id AS wallet_id
            FROM wallet_trades b
           WHERE b.side = 'buy' AND b.source = 'watch'${scopedMembers('b', tokens)}
-            AND NOT EXISTS (
-              SELECT 1 FROM zero_holdings zh
-               WHERE zh.member_type = 'wallet' AND zh.member_id = b.wallet_id
-                 AND zh.ca = b.ca AND zh.chain = b.chain AND zh.zero_at <= @statSince
-            )
          UNION
          SELECT h.chain, h.ca, h.wallet_id FROM sol_wallet_holding_membership h
           JOIN wallets hw ON hw.id = h.wallet_id AND hw.chain = 'sol'
@@ -390,6 +382,10 @@ export function trackedWalletStatsByCa(now: number, tokens?: readonly AlertToken
          SELECT s.chain, s.ca, s.wallet_id FROM wallet_token_state s
           JOIN wallets hw ON hw.id = s.wallet_id AND hw.chain = s.chain
          WHERE s.token_amount > 0${scopedMembers('s', tokens)}
+         UNION
+         SELECT z.chain, z.ca, z.member_id FROM zero_holdings z
+          JOIN wallets hw ON hw.id = z.member_id AND hw.chain = z.chain
+          WHERE z.member_type = 'wallet' AND z.was_member = 1${scopedMembers('z', tokens)}
        )
        SELECT m.chain AS chain,
               m.ca AS ca,
@@ -418,7 +414,7 @@ export function trackedWalletStatsByCa(now: number, tokens?: readonly AlertToken
         GROUP BY m.chain, m.ca, m.wallet_id
         ORDER BY m.chain, m.ca, lastTs DESC, w.name`,
     )
-    .all(...pairs, ...pairs, ...pairs, { statSince: now - 86_400_000 }) as (TrackedWalletRow & { ca: string; chain: string })[];
+    .all(...pairs, ...pairs, ...pairs, ...pairs, { statSince: now - 86_400_000 }) as (TrackedWalletRow & { ca: string; chain: string })[];
   const out = new Map<string, TrackedWalletStat[]>();
   for (const { address, chain, ca, name, clan, tags, inflow, unpriced, estimated, buys, sells, lastTs, balUsd, holdingAmount, supply } of rows) {
     const holdingPct = supplyShare(holdingAmount, supply);
@@ -442,6 +438,7 @@ export function trackedWalletStatsByCa(now: number, tokens?: readonly AlertToken
     if (list) list.push(stat);
     else out.set(key, [stat]);
   }
+  for (const list of out.values()) list.sort(compareTrackedMembers);
   return out;
 }
 
@@ -511,6 +508,24 @@ function fomoPositionMetrics(
   };
 }
 
+const FOMO_POSITION_MEMBER_SQL = `(p.cost_basis_usd > 0 OR p.amount > 0 OR p.ever_positive = 1
+  OR (p.status = 'closed' AND p.amount = 0 AND p.trade_id IS NOT NULL))`;
+
+const FOMO_HOLDING_AMOUNT_SQL = `CASE
+  WHEN a.fomo_user_id IS NOT NULL AND a.captured_at >= @apiSince AND s.captured_at = a.captured_at AND s.available != 0
+    AND (p.amount IS NULL OR p.verified_at IS NULL OR p.verified_at < @apiSince OR a.captured_at >= p.verified_at)
+    THEN a.amount
+  WHEN p.amount IS NOT NULL AND p.verified_at >= @apiSince THEN p.amount
+  WHEN h.amount IS NOT NULL AND h.measured_at >= @apiSince THEN h.amount
+  WHEN p.status = 'closed' AND p.amount = 0
+    AND NOT COALESCE(a.amount > 0 AND a.captured_at >= p.verified_at, 0)
+    AND NOT COALESCE(h.amount > 0 AND h.measured_at > p.verified_at, 0)
+    AND NOT EXISTS (
+      SELECT 1 FROM fomo_trades b WHERE b.fomo_user_id = p.fomo_user_id AND b.ca = p.ca AND b.chain = p.chain
+        AND b.type = 'buy' AND b.ts > p.verified_at
+    ) THEN 0
+END AS holdingAmount`;
+
 /**
  * Per-user FOMO stats for one CA — the fomo mirror of trackedWalletStats, with
  * the same membership-vs-stats-window split.
@@ -535,9 +550,8 @@ function fomoPositionMetrics(
  * balUsd is the current position value: measured token amount × the shared
  * chain-scoped token_state price. holdingPct divides that value by
  * token_state.market_cap — a share of the CA's market cap.
- * Rows are ordered newest-trade-first, so a member with no trade inside the
- * stats window (lastTs 0) sinks below the active ones. name '' / clan NULL
- * omit their keys (FE renders the handle alone).
+ * Ordering mirrors wallet stats, falling back to the handle when name is unset.
+ * An old or unavailable snapshot stays unknown unless closure was confirmed.
  */
 export function fomoUserStats(ca: string, chain: string, now: number): FomoUserStat[] {
   const rows = getDb()
@@ -552,10 +566,7 @@ export function fomoUserStats(ca: string, chain: string, now: number): FomoUserS
               SUM(CASE WHEN t.type = 'sell' THEN 1 ELSE 0 END) AS sells,
               COUNT(t.id) AS trades,
               COALESCE(MAX(t.ts), 0) AS lastTs,
-              CASE WHEN a.fomo_user_id IS NOT NULL AND a.captured_at >= @apiSince AND s.captured_at = a.captured_at AND s.available != 0
-                         AND (p.amount IS NULL OR p.verified_at IS NULL OR p.verified_at < @apiSince OR a.captured_at >= p.verified_at) THEN a.amount
-                   WHEN p.amount IS NOT NULL AND p.verified_at >= @apiSince THEN p.amount
-                   WHEN h.measured_at >= @apiSince THEN h.amount END AS holdingAmount,
+              ${FOMO_HOLDING_AMOUNT_SQL},
               MAX(state.price) AS tokenPrice,
               MAX(state.market_cap) AS marketCap
          FROM fomo_users u
@@ -570,51 +581,17 @@ export function fomoUserStats(ca: string, chain: string, now: number): FomoUserS
          LEFT JOIN token_state state
            ON state.ca = @ca AND state.chain = @chain
          LEFT JOIN (
-           SELECT p.fomo_user_id, p.ca, p.chain, p.trade_id, p.status, p.amount, p.cost_basis_usd,
-                  p.avg_entry_price, p.price_usd, p.realized_pnl_usd, p.unrealized_pnl_usd,
-                  p.fetched_at, COALESCE(p.verified_at, p.fetched_at) AS verified_at
+           SELECT p.fomo_user_id, p.ca, p.chain, p.trade_id, p.status, p.amount, p.cost_basis_usd, p.ever_positive,
+                  COALESCE(p.verified_at, p.fetched_at) AS verified_at
              FROM fomo_positions p
              LEFT JOIN fomo_position_snapshots ps ON ps.fomo_user_id = p.fomo_user_id
          ) p
            ON p.fomo_user_id = u.id AND p.ca = @ca AND p.chain = @chain
-         WHERE (EXISTS (SELECT 1 FROM fomo_trades b
+         WHERE EXISTS (SELECT 1 FROM fomo_trades b
                         WHERE b.fomo_user_id = u.id AND b.ca = @ca AND b.chain = @chain
-                          AND b.type = 'buy'
-                          AND NOT EXISTS (
-                            SELECT 1 FROM zero_holdings zh
-                             WHERE zh.member_type = 'fomo'
-                               AND zh.member_id = b.fomo_user_id
-                               AND zh.ca = b.ca
-                               AND zh.chain = b.chain
-                               AND zh.zero_at <= @statSince
-                          )
-                          AND NOT EXISTS (
-                            SELECT 1 FROM fomo_positions closed
-                             WHERE closed.fomo_user_id = b.fomo_user_id
-                               AND closed.ca = b.ca
-                               AND closed.chain = b.chain
-                               AND closed.status = 'closed'
-                               AND COALESCE(closed.amount, 0) <= 0
-                               AND COALESCE(closed.verified_at, closed.fetched_at) >= b.ts
-                          )
-                          )
-            OR EXISTS (SELECT 1 FROM fomo_positions bp
-                        WHERE bp.fomo_user_id = u.id AND bp.ca = @ca AND bp.chain = @chain
-                          AND (bp.cost_basis_usd > 0 OR bp.amount > 0)
-                          AND NOT (bp.status = 'closed' AND COALESCE(bp.amount, 0) <= 0)
-                          AND NOT EXISTS (
-                            SELECT 1 FROM zero_holdings zh
-                             WHERE zh.member_type = 'fomo'
-                               AND zh.member_id = bp.fomo_user_id
-                               AND zh.ca = bp.ca
-                               AND zh.chain = bp.chain
-                               AND zh.zero_at <= @statSince
-                          )))
-            OR EXISTS (SELECT 1 FROM fomo_api_holdings ah
-                         JOIN fomo_api_balance_snapshots aps
-                           ON aps.fomo_user_id = ah.fomo_user_id AND aps.captured_at = ah.captured_at
-                        WHERE ah.fomo_user_id = u.id AND ah.ca = @ca AND ah.chain = @chain
-                          AND ah.amount > 0 AND ah.captured_at >= @apiSince AND aps.available != 0)
+                          AND b.type = 'buy')
+            OR ${FOMO_POSITION_MEMBER_SQL}
+            OR a.amount > 0 OR a.ever_positive = 1
         GROUP BY u.id
         ORDER BY lastTs DESC, u.handle`,
     )
@@ -636,22 +613,16 @@ export function fomoUserStats(ca: string, chain: string, now: number): FomoUserS
       ...(holdingAmount != null ? { holdingAmount } : {}),
       ...metrics,
     };
-  });
+  }).sort(compareTrackedMembers);
 }
 
 /**
  * Batched fomoUserStats for the /api/signals pass (N+1 fix): ONE query for
  * every CA, keyed `${chain}:${ca}` — the same identity tracked_cas is unique
  * on, and the same equality the per-CA `@ca`/`@chain` binds use.
- * Membership comes from a `members` CTE — NOT from joining the windowed trades —
- * and is ever-bought (no time window): a type='buy' fomo_trades row OR a
- * fomo_positions row with positive amount or cost basis (a buy whose firehose
- * alert never arrived — see fomoUserStats), so a member with no trade inside the 24h
- * stat window keeps its zero-stat row, exactly like the per-CA LEFT JOIN.
- * Per-CA row order (lastTs DESC, u.handle) is preserved via ORDER BY m.chain,
- * m.ca first, then the split into per-CA arrays. A CA with no members is
- * ABSENT — callers read `map.get(`${chain}:${ca}`) ?? []`, matching the per-CA
- * empty list.
+ * Membership comes from a `members` CTE, independent of the 24h trade window.
+ * BUY history, position evidence and observed positive holdings survive exits.
+ * A CA without members is absent; callers default to [].
  */
 export function fomoUserStatsByCa(now: number, tokens?: readonly AlertToken[]): Map<string, FomoUserStat[]> {
   if (tokens?.length === 0) return new Map();
@@ -662,42 +633,14 @@ export function fomoUserStatsByCa(now: number, tokens?: readonly AlertToken[]): 
          SELECT DISTINCT b.chain AS chain, b.ca AS ca, b.fomo_user_id AS fomo_user_id
            FROM fomo_trades b
           WHERE b.type = 'buy'${scopedMembers('b', tokens)}
-            AND NOT EXISTS (
-              SELECT 1 FROM zero_holdings zh
-               WHERE zh.member_type = 'fomo'
-                 AND zh.member_id = b.fomo_user_id
-                 AND zh.ca = b.ca
-                 AND zh.chain = b.chain
-                 AND zh.zero_at <= @statSince
-            )
-            AND NOT EXISTS (
-              SELECT 1 FROM fomo_positions closed
-               WHERE closed.fomo_user_id = b.fomo_user_id
-                 AND closed.ca = b.ca
-                 AND closed.chain = b.chain
-                 AND closed.status = 'closed'
-                 AND COALESCE(closed.amount, 0) <= 0
-                 AND COALESCE(closed.verified_at, closed.fetched_at) >= b.ts
-            )
           UNION
          SELECT DISTINCT p.chain, p.ca, p.fomo_user_id
            FROM fomo_positions p
-          WHERE (p.cost_basis_usd > 0 OR p.amount > 0)${scopedMembers('p', tokens)}
-            AND NOT (p.status = 'closed' AND COALESCE(p.amount, 0) <= 0)
-            AND NOT EXISTS (
-              SELECT 1 FROM zero_holdings zh
-               WHERE zh.member_type = 'fomo'
-                 AND zh.member_id = p.fomo_user_id
-                 AND zh.ca = p.ca
-                 AND zh.chain = p.chain
-                 AND zh.zero_at <= @statSince
-            )
+          WHERE ${FOMO_POSITION_MEMBER_SQL}${scopedMembers('p', tokens)}
           UNION
          SELECT DISTINCT a.chain, a.ca, a.fomo_user_id
            FROM fomo_api_holdings a
-           JOIN fomo_api_balance_snapshots s
-             ON s.fomo_user_id = a.fomo_user_id AND s.captured_at = a.captured_at
-          WHERE a.amount > 0 AND a.captured_at >= @apiSince AND s.available != 0${scopedMembers('a', tokens)})
+          WHERE (a.amount > 0 OR a.ever_positive = 1)${scopedMembers('a', tokens)})
        SELECT m.chain AS chain,
               m.ca AS ca,
               u.handle AS handle,
@@ -710,10 +653,7 @@ export function fomoUserStatsByCa(now: number, tokens?: readonly AlertToken[]): 
               SUM(CASE WHEN t.type = 'sell' THEN 1 ELSE 0 END) AS sells,
               COUNT(t.id) AS trades,
               COALESCE(MAX(t.ts), 0) AS lastTs,
-              CASE WHEN a.fomo_user_id IS NOT NULL AND a.captured_at >= @apiSince AND s.captured_at = a.captured_at AND s.available != 0
-                         AND (p.amount IS NULL OR p.verified_at IS NULL OR p.verified_at < @apiSince OR a.captured_at >= p.verified_at) THEN a.amount
-                   WHEN p.amount IS NOT NULL AND p.verified_at >= @apiSince THEN p.amount
-                   WHEN h.measured_at >= @apiSince THEN h.amount END AS holdingAmount,
+              ${FOMO_HOLDING_AMOUNT_SQL},
               MAX(state.price) AS tokenPrice,
               MAX(state.market_cap) AS marketCap
          FROM members m
@@ -725,9 +665,8 @@ export function fomoUserStatsByCa(now: number, tokens?: readonly AlertToken[]): 
          LEFT JOIN fomo_api_holdings a
            ON a.fomo_user_id = m.fomo_user_id AND a.ca = m.ca AND a.chain = m.chain
          LEFT JOIN (
-           SELECT p.fomo_user_id, p.ca, p.chain, p.trade_id, p.status, p.amount, p.cost_basis_usd,
-                  p.avg_entry_price, p.price_usd, p.realized_pnl_usd, p.unrealized_pnl_usd,
-                  p.fetched_at, COALESCE(p.verified_at, p.fetched_at) AS verified_at
+           SELECT p.fomo_user_id, p.ca, p.chain, p.status, p.amount,
+                  COALESCE(p.verified_at, p.fetched_at) AS verified_at
              FROM fomo_positions p
              LEFT JOIN fomo_position_snapshots ps ON ps.fomo_user_id = p.fomo_user_id
             WHERE 1${scopedMembers('p', tokens)}
@@ -765,6 +704,7 @@ export function fomoUserStatsByCa(now: number, tokens?: readonly AlertToken[]): 
     if (list) list.push(stat);
     else out.set(key, [stat]);
   }
+  for (const list of out.values()) list.sort(compareTrackedMembers);
   return out;
 }
 
@@ -787,9 +727,12 @@ export function alertSignalMetadata(tokens: readonly AlertToken[], now: number) 
   }
   const wallets = trackedWalletStatsByCa(now, eligible);
   const fomo = config.showFomo ? fomoUserStatsByCa(now, eligible) : undefined;
-  for (const [key, entry] of metadata) {
-    const users = fomo?.get(key) ?? [];
-    const native = withoutFomoDuplicates(wallets.get(key) ?? [], users);
+  const ownerOf = snapshotFomoWalletOwners();
+  for (const { ca, chain } of eligible) {
+    const key = `${chain}:${ca}`;
+    const entry = metadata.get(key)!;
+    const native = wallets.get(key) ?? [];
+    const users = withoutWalletDuplicates(fomo?.get(key) ?? [], native, chain, ownerOf);
     entry.tracked = {
       count: native.length + users.length,
       wallets: { names: native.map((wallet) => wallet.name.trim().slice(0, 128)), total: native.length },
@@ -985,12 +928,14 @@ export function nansenScore(
     freshUpdatedAt <= now &&
     now - freshUpdatedAt < config.pollSetupMs;
   const lf = st?.genesis_bal != null ? st.genesis_bal : undefined;
+  // Worker-proven reserves are a subtotal, not an upper bound on the token's float.
+  const measuredLf = lf !== undefined && (st?.chain !== 'sol' || st.sol_lf_json == null);
   const t100Multiple = st?.t100_multiple != null ? st.t100_multiple : undefined;
 
   // score counts factors that PASS, not merely present (Metis; thresholds runtime-adjustable via /api/settings).
   const freshPass = freshCurrent && fresh !== undefined && fresh >= th.freshMinPct;
   const t100Pass = t100Multiple !== undefined && t100Multiple >= th.t100MinMultiple;
-  const lfPass = lf !== undefined && lf >= th.lfMin && lf <= th.lfMax;
+  const lfPass = measuredLf && lf >= th.lfMin && lf <= th.lfMax;
   let score = 0;
   if (freshPass) score += 1;
   if (t100Pass) score += 1;
@@ -1005,12 +950,40 @@ export function nansenScore(
     freshCurrent &&
     st.nansen_fresh_pct != null &&
     st.t100_multiple != null &&
-    st.genesis_bal != null;
+    measuredLf;
 
   return { fresh, freshUpdatedAt, freshCurrent, t100Multiple, lf, freshPass, t100Pass, lfPass, score, complete };
 }
 
 
+
+function mergeFwHistory(
+  preferred: TokenSignal['gmgnFw'],
+  gmgn: GmgnFw | undefined,
+  nansen: { t: number; value: number } | undefined,
+  downsample: boolean,
+): TokenSignal['gmgnFw'] {
+  const primary = selectDashboardFw(preferred, gmgn, nansen?.t);
+  if (!primary) {
+    return nansen ? { pct: nansen.value, updatedAt: nansen.t, current: false, history: [nansen] } : undefined;
+  }
+  const older: { t: number; value: number }[] = [];
+  const primaryStart = primary.history[0]?.t ?? primary.updatedAt;
+  if (primary === preferred && gmgn) {
+    for (const p of gmgn.history) {
+      if (p.t < primaryStart) older.push(p);
+    }
+  }
+  const earliest = older[0]?.t ?? primaryStart;
+  if (nansen && nansen.t < earliest) {
+    older.unshift(nansen);
+  }
+  const combined = older.length > 0 ? [...older, ...primary.history] : primary.history;
+  return {
+    ...primary,
+    history: downsample ? downsampleHistory(combined, LIST_HISTORY_POINTS) : combined,
+  };
+}
 
 /**
  * Sparklines in the list view aggregate to 32 points in the browser anyway
@@ -1073,12 +1046,12 @@ export function assemblePublicCaSignal(ca: string, chain: Chain, now = Date.now(
     const address = canonicalCa(ca, chain);
     const tracked = findTrackedCa(address, chain, true);
     if (!tracked && !hasPublicTokenData(address, chain)) return null;
-    const row = tracked ?? { address, chain, user_note: '', entry_usd: null };
+    const row = tracked ?? { address, chain, user_note: '', vision_note: '', entry_usd: null };
     return assembleSignalsInSnapshot(now, true, { rows: [row], selectedRow: true, fullGmgnFwHistory: true })[0] ?? null;
   })();
 }
 
-type SignalCaRow = Pick<TrackedCaRow, 'address' | 'chain' | 'user_note' | 'entry_usd'>;
+type SignalCaRow = Pick<TrackedCaRow, 'address' | 'chain' | 'user_note' | 'vision_note' | 'entry_usd'>;
 
 function assembleSignalsInSnapshot(
   now: number,
@@ -1106,6 +1079,7 @@ function assembleSignalsInSnapshot(
   const fomoStatsByCa = selected
     ? new Map([[`${selected.chain}:${selected.address}`, fomoUserStats(selected.address, selected.chain, now)]])
     : fomoUserStatsByCa(now);
+  const ownerOf = snapshotFomoWalletOwners();
   const activityScope = selected ? ' AND t.chain = @chain AND t.ca = @ca' : '';
   const fomoActivityQuery = `SELECT chain, ca, MAX(ts) AS ts FROM (
     SELECT t.chain, t.ca, t.ts
@@ -1124,6 +1098,7 @@ function assembleSignalsInSnapshot(
   const fomoActivityAt = new Map(fomoActivity.map((row) => [`${row.chain}:${row.ca}`, row.ts]));
   const dataUpdatedAtByCa = new Map<string, NonNullable<TokenSignal['dataUpdatedAt']>>();
   const gmgnFwByCa = new Map<string, GmgnFw>();
+  const preferredFwByCa = new Map<string, NonNullable<TokenSignal['gmgnFw']>>();
   const legacyNansenFreshByCa = new Map<string, NonNullable<TokenSignal['publicLegacyNansenFresh']>>();
   const setTimestamp = (key: string, field: keyof NonNullable<TokenSignal['dataUpdatedAt']>, at: number) => {
     const current = dataUpdatedAtByCa.get(key) ?? {};
@@ -1135,6 +1110,11 @@ function assembleSignalsInSnapshot(
     ? listMetricPollCache(undefined, selected.chain, selected.address)
     : listMetricPollCache()) {
     if (poll.response_at === null || poll.response_json === null) continue;
+    if (poll.kind === EVM_FW_CACHE_KIND) {
+      const fw = !options.exportMode && readPreferredEvmFw(poll, now);
+      if (fw) preferredFwByCa.set(`${poll.chain}:${poll.ca}`, fw);
+      continue;
+    }
     let payload: Record<string, unknown>;
     try {
       const parsed: unknown = JSON.parse(poll.response_json);
@@ -1143,6 +1123,7 @@ function assembleSignalsInSnapshot(
     } catch {
       continue;
     }
+    if (hasIncompleteFwCoverage(poll.kind, payload)) continue;
     const key = `${poll.chain}:${poll.ca}`;
     if (poll.kind === 'essential') {
       if (payload.marketCap !== undefined) setTimestamp(key, 'marketCap', poll.response_at);
@@ -1165,7 +1146,12 @@ function assembleSignalsInSnapshot(
       if (payload.iconUrl !== undefined) setTimestamp(key, 'icon', poll.response_at);
     } else if (poll.kind === GMGN_FW_CACHE_KIND) {
       const fw = readGmgnFw(payload, poll.response_at, now);
-      if (fw) gmgnFwByCa.set(key, options.fullGmgnFwHistory ? fw : { ...fw, history: downsampleHistory(fw.history, LIST_HISTORY_POINTS) });
+      if (fw) gmgnFwByCa.set(key, fw);
+    } else if (poll.kind === SOLANA_FW_CACHE_KIND && poll.chain === 'sol' && config.solanaFwMode === 'prefer' &&
+        !options.exportMode) {
+      const readFw = options.fullGmgnFwHistory ? readGmgnFw : readDashboardSolanaFw;
+      const fw = solanaFwForDisplay(readFw(payload, poll.response_at, now), now);
+      if (fw && (fw.current || !options.fullGmgnFwHistory)) preferredFwByCa.set(key, fw);
     }
   }
   for (const c of options.rows ?? listTrackedCas()) {
@@ -1195,9 +1181,9 @@ function assembleSignalsInSnapshot(
     const t100Pct = st?.t100_pct ?? undefined;
     // The token total is the sum of displayed member rows, preserving unknown
     // if any included member lacks a measured amount or usable supply.
-    const fomoUsers = fomoStatsByCa.get(`${c.chain}:${c.address}`) ?? [];
+    const trackedWallets = walletStatsByCa.get(`${c.chain}:${c.address}`) ?? [];
+    const fomoUsers = withoutWalletDuplicates(fomoStatsByCa.get(`${c.chain}:${c.address}`) ?? [], trackedWallets, c.chain, ownerOf);
     const includedFomoUsers = options.exportMode || config.showFomo ? fomoUsers : [];
-    const trackedWallets = withoutFomoDuplicates(walletStatsByCa.get(`${c.chain}:${c.address}`) ?? [], includedFomoUsers);
     const trackedActivityAt = trackedWallets.reduce((latest, wallet) => Math.max(latest, wallet.lastTs), 0);
     const trackedInflowEstimated = trackedWallets.some((wallet) => wallet.inflowEstimated);
     const trackedInflow = trackedWallets.some((wallet) => wallet.inflow === null)
@@ -1222,7 +1208,23 @@ function assembleSignalsInSnapshot(
     // poller's zero-score rejection gate) — output unchanged.
     const freshTimestamp = dataUpdatedAtByCa.get(`${c.chain}:${c.address}`)?.fresh ?? st?.fresh_updated_at ?? null;
     const ns = nansenScore(st, th, now, freshTimestamp);
-    const gmgnFw = gmgnFwByCa.get(`${c.chain}:${c.address}`);
+    // Keep computed FW separate from Nansen's independent scoring inputs.
+    const fwKey = `${c.chain}:${c.address}`;
+    const nansenFwPoint = !options.fullGmgnFwHistory && !options.exportMode &&
+      st?.nansen_fresh_pct != null && freshTimestamp != null && Number.isFinite(freshTimestamp)
+      ? { t: freshTimestamp, value: st.nansen_fresh_pct }
+      : undefined;
+    const preferredFw = preferredFwByCa.get(fwKey);
+    const providerFw = gmgnFwByCa.get(fwKey);
+    const gmgnFw = mergeFwHistory(
+      preferredFw,
+      providerFw,
+      nansenFwPoint,
+      !options.fullGmgnFwHistory,
+    );
+    const providerTimestamps = dataUpdatedAtByCa.get(fwKey);
+    const dataUpdatedAt = gmgnFw?.source === EVM_FW_CACHE_KIND
+      ? { ...providerTimestamps, fresh: gmgnFw.updatedAt } : providerTimestamps;
     const publicLegacyNansenFresh = legacyNansenFreshByCa.get(`${c.chain}:${c.address}`);
 
     out.push({
@@ -1243,12 +1245,16 @@ function assembleSignalsInSnapshot(
         ...(t100Pct !== undefined && (allFactors || ns.t100Pass)
           ? { t100: { pct: t100Pct, ...(ns.t100Multiple !== undefined ? { multiple: ns.t100Multiple } : {}) } }
           : {}),
-        ...(ns.lf !== undefined && (allFactors || ns.lfPass) ? { lf: ns.lf } : {}),
+        ...(ns.lf !== undefined && (c.chain === 'sol' || allFactors || ns.lfPass) ? { lf: ns.lf } : {}),
+        ...(c.chain === 'sol' && ns.lf !== undefined && st?.sol_lf_json
+          ? { lfDetails: JSON.parse(st.sol_lf_json) as SolLfDetails } : {}),
         ...(st?.fresh_history_json ? { freshHistory: downsampleHistory(JSON.parse(st.fresh_history_json) as { t: number; value: number }[], LIST_HISTORY_POINTS) } : {}),
         ...(st?.t100_history_json ? { t100History: downsampleHistory(JSON.parse(st.t100_history_json) as { t: number; value: number; peakBalance?: number; troughBalance?: number }[], LIST_HISTORY_POINTS) } : {}),
         ...(ns.freshUpdatedAt !== undefined ? { freshUpdatedAt: ns.freshUpdatedAt } : {}),
       },
       ...(gmgnFw ? { gmgnFw } : {}),
+      ...(options.fullGmgnFwHistory && preferredFw?.source === EVM_FW_CACHE_KIND
+        ? { publicGmgnFwFallback: providerFw ?? null } : {}),
       ...(publicLegacyNansenFresh ? { publicLegacyNansenFresh } : {}),
       holders,
       ...(st?.holders_history_json ? { holdersHistory: downsampleHistory(JSON.parse(st.holders_history_json) as { t: number; value: number }[], LIST_HISTORY_POINTS) } : {}),
@@ -1262,10 +1268,9 @@ function assembleSignalsInSnapshot(
       volume24h: st?.volume24h ?? 0,
       ...(st?.buy_vol24h != null ? { buyVol24h: st.buy_vol24h } : {}),
       ...(st?.sell_vol24h != null ? { sellVol24h: st.sell_vol24h } : {}),
-      ...(dataUpdatedAtByCa.has(`${c.chain}:${c.address}`)
-        ? { dataUpdatedAt: dataUpdatedAtByCa.get(`${c.chain}:${c.address}`) }
-        : {}),
+      ...(dataUpdatedAt ? { dataUpdatedAt } : {}),
       ...(c.user_note !== '' ? { note: c.user_note } : {}),
+      ...(c.vision_note !== '' ? { visionNote: c.vision_note } : {}),
       ...(st?.vol_1h != null ? { volume1h: st.vol_1h } : {}),
       tier,
       ...(st?.bal_peak_24h != null && st.bal_trough_24h != null

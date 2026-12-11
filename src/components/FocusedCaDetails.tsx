@@ -1,7 +1,7 @@
 import type { ReactNode } from 'react';
 import { SHOW_FOMO } from '../config';
 import type { Tier, TokenSignal } from '../types';
-import { compact, pct, usd } from '../lib/format';
+import { pct, usd } from '../lib/format';
 import {
   holderCountClass,
   totalBalanceUsd,
@@ -17,6 +17,7 @@ import { T100Chart } from './T100Chart';
 import { HolderCountChart } from './HolderCountChart';
 import { MarketCapChart } from './MarketCapChart';
 import { Pill, TierBadge, TierSelect } from './ui';
+import { LowFloatValue } from './LowFloatValue';
 
 function DetailCell({ label, children, className = '' }: { label: string; children: ReactNode; className?: string }) {
   return (
@@ -71,10 +72,6 @@ function NamePreview({ names, count, label, singularLabel, onOpen }: MemberPrevi
   );
 }
 
-function PassValue({ value, pass }: { value: string; pass: boolean }) {
-  return <span className={`font-mono text-[13px] tabular-nums ${pass ? 'font-semibold text-pos' : 'font-normal text-ink2'}`}>{value}</span>;
-}
-
 function SignalMetrics({
   signal,
   isAdmin,
@@ -89,7 +86,7 @@ function SignalMetrics({
       <DetailCell label="Tier">{isAdmin ? <TierSelect tier={signal.tier} onChange={onTierChange} /> : <TierBadge tier={signal.tier} />}</DetailCell>
       <DetailCell label="Market cap"><MarketCapChart ca={signal.ca} symbol={signal.symbol} marketCap={signal.marketCap} history={signal.marketCapHistory} /></DetailCell>
       <DetailCell label="Top100 multiple"><T100Chart ca={signal.ca} symbol={signal.symbol} multiple={signal.nansen.t100?.multiple} pass={signal.nansen.pass.t100} history={signal.nansen.t100History} updatedAt={signal.nansen.t100History?.at(-1)?.t} /></DetailCell>
-      <DetailCell label="Low float"><PassValue value={signal.nansen.lf !== undefined ? compact(signal.nansen.lf) : '—'} pass={signal.nansen.pass.lf} /></DetailCell>
+      <DetailCell label="Low float"><LowFloatValue setup={signal.nansen} /></DetailCell>
       <DetailCell label="Fresh wallets"><FreshWalletChart ca={signal.ca} symbol={signal.symbol} fw={signal.gmgnFw} marketCapHistory={signal.marketCapHistory} /></DetailCell>
       <DetailCell label="Holders"><HolderCountChart ca={signal.ca} symbol={signal.symbol} holders={signal.holders} marketCapHistory={signal.marketCapHistory} history={signal.holdersHistory} updatedAt={signal.holdersHistory?.at(-1)?.t ?? signal.dataUpdatedAt?.holders} valueClassName={holderCountClass(signal.holders)} /></DetailCell>
     </DetailGroup>
@@ -99,9 +96,10 @@ function SignalMetrics({
 interface ActivityMetricsProps {
   signal: TokenSignal;
   onNoteSaved: (note: string) => void;
+  onVisionNoteSaved?: (note: string) => void;
   onOpenBreakdown: (kind: 'wallets' | 'fomo') => void;
 }
-function ActivityMetrics({ signal, onNoteSaved, onOpenBreakdown }: ActivityMetricsProps) {
+function ActivityMetrics({ signal, onNoteSaved, onVisionNoteSaved, onOpenBreakdown }: ActivityMetricsProps) {
   const trackedIn = SHOW_FOMO ? signal.trackedWallets.length + signal.fomoUsers.length : signal.trackedWallets.length;
   const inflow = signal.trackedInflow;
   const totalBalance = totalBalanceUsd(signal.trackedWallets, SHOW_FOMO ? signal.fomoUsers : undefined);
@@ -148,6 +146,14 @@ function ActivityMetrics({ signal, onNoteSaved, onOpenBreakdown }: ActivityMetri
           <TokenNote ca={signal.ca} chain={signal.chain} symbol={signal.symbol} note={signal.note} onSaved={onNoteSaved} />
         </div>
       </DetailCell>
+      {onVisionNoteSaved && (
+        <DetailCell label="Vision" className="sm:col-span-2">
+          <div className="flex min-w-0 items-start justify-between gap-2">
+            <span className="min-w-0 flex-1 whitespace-pre-wrap break-words text-[12px] font-medium">{signal.visionNote || '—'}</span>
+            <TokenNote variant="vision" ca={signal.ca} chain={signal.chain} symbol={signal.symbol} note={signal.visionNote} onSaved={onVisionNoteSaved} />
+          </div>
+        </DetailCell>
+      )}
     </DetailGroup>
   );
 }
@@ -157,6 +163,7 @@ interface FocusedCaDetailsProps {
   isAdmin: boolean;
   onTierChange: (tier: Tier | null) => void;
   onNoteSaved: (note: string) => void;
+  onVisionNoteSaved?: (note: string) => void;
   onOpenBreakdown: (kind: 'wallets' | 'fomo') => void;
   descriptionRefreshKey: number;
 }
@@ -166,13 +173,14 @@ export function FocusedCaDetails({
   isAdmin,
   onTierChange,
   onNoteSaved,
+  onVisionNoteSaved,
   onOpenBreakdown,
   descriptionRefreshKey,
 }: FocusedCaDetailsProps) {
   return (
     <div className="w-full min-w-0 space-y-5">
       <SignalMetrics signal={signal} isAdmin={isAdmin} onTierChange={onTierChange} />
-      <ActivityMetrics signal={signal} onNoteSaved={onNoteSaved} onOpenBreakdown={onOpenBreakdown} />
+      <ActivityMetrics signal={signal} onNoteSaved={onNoteSaved} onVisionNoteSaved={onVisionNoteSaved} onOpenBreakdown={onOpenBreakdown} />
       <section className="min-w-0 space-y-2">
         <h3 className="border-b border-line pb-1.5 font-mono text-[10px] font-bold uppercase tracking-[0.06em] text-ink2">Token description</h3>
         <div className="min-w-0 overflow-hidden">

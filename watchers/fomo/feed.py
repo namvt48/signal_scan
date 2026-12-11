@@ -48,16 +48,24 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from watchers.common import config
 from watchers.common.config import _CFG_REFRESH_S, HERE, api_headers
 
 FOMO_PROD_URL = os.environ.get("FOMO_PROD_URL", "http://127.0.0.1:8131").rstrip("/")
 FOMO_POLL_INTERVAL_S = max(10, int(os.environ.get("FOMO_POLL_INTERVAL_S", "60")))
+FOMO_TIER_POLLING = os.environ.get("FOMO_TIER_POLLING", "off").strip().lower() in ("1", "on", "true", "yes")
+FOMO_HOT_WINDOW_S = max(60, int(os.environ.get("FOMO_HOT_WINDOW_S", "86400")))
+FOMO_WARM_WINDOW_S = max(FOMO_HOT_WINDOW_S, int(os.environ.get("FOMO_WARM_WINDOW_S", str(7 * 86400))))
+FOMO_HOT_INTERVAL_S = max(60, int(os.environ.get("FOMO_HOT_INTERVAL_S", "600")))
+FOMO_WARM_INTERVAL_S = max(FOMO_HOT_INTERVAL_S, int(os.environ.get("FOMO_WARM_INTERVAL_S", "1800")))
+FOMO_COLD_INTERVAL_S = max(FOMO_WARM_INTERVAL_S, int(os.environ.get("FOMO_COLD_INTERVAL_S", "7200")))
+FOMO_CONSECUTIVE_429_LIMIT = max(0, int(os.environ.get("FOMO_CONSECUTIVE_429_LIMIT", "5")))
 FOMO_SWAPS_LIMIT = min(100, max(1, int(os.environ.get("FOMO_SWAPS_LIMIT", "100"))))
 FOMO_SWAPS_MAX_PAGES = min(200, max(1, int(os.environ.get("FOMO_SWAPS_MAX_PAGES", "50"))))
 FOMO_EVM_FEED = os.environ.get("FOMO_EVM_FEED", "on").strip().lower() not in ("0", "off", "false", "no")
@@ -479,6 +487,69 @@ def _beat() -> None:
             open(path, "w").close()
         except OSError:
             pass
+
+
+def _last_opposite_swaps_evidence(path: Path, status: str) -> dict[str, Any] | None:
+    try:
+        with path.open("rb") as stream:
+            raw = stream.read(513)  # Our two flat observations fit in 512 bytes.
+        if len(raw) > 512:
+            raise ValueError("oversized swaps evidence")
+        record = json.loads(raw)
+    except FileNotFoundError:
+        return None
+    except ValueError as error:
+        logging.getLogger(__name__).warning("Ignoring unreadable FOMO swaps history: %s", error)
+        return None
+
+    if not isinstance(record, dict):
+        return None
+    candidate = record.get("previous") if record.get("status") == status else record
+    opposite = "all_429" if status == "read_ok" else "read_ok"
+    if not isinstance(candidate, dict) or candidate.get("status") != opposite:
+        return None
+    at_ms, users = candidate.get("atMs"), candidate.get("users")
+    if type(at_ms) is not int or at_ms <= 0 or type(users) is not int or users <= 0:
+        return None
+    return {"status": opposite, "atMs": at_ms, "users": users}
+
+
+def _publish_swaps_evidence(status: Literal["all_429", "read_ok"], users: int) -> None:
+    destination = Path(f"{FOMO_MONITOR_HEARTBEAT}.swaps.json")
+    temporary: Path | None = None
+    try:
+        record: dict[str, Any] = {"status": status, "atMs": time.time_ns() // 1_000_000, "users": users}
+        previous = _last_opposite_swaps_evidence(destination, status)
+        if previous is not None:
+            record["previous"] = previous
+        with tempfile.NamedTemporaryFile(mode="w", dir=destination.parent, delete=False) as stream:
+            temporary = Path(stream.name)
+            json.dump(record, stream)
+            os.fchmod(stream.fileno(), 0o644)  # Readable from the monitor's read-only mount.
+        os.replace(temporary, destination)
+    except OSError as error:
+        logging.getLogger(__name__).warning("Cannot publish FOMO swaps evidence: %s", error)
+        if temporary is not None:
+            try:
+                temporary.unlink(missing_ok=True)
+            except OSError as cleanup_error:
+                logging.getLogger(__name__).warning("Cannot remove temporary FOMO swaps evidence: %s", cleanup_error)
+
+
+@dataclass
+class _SwapsCycleEvidence:
+    users: int
+    first_page_429s: int = 0
+    consecutive_429s: int = 0
+    read_seen: bool = False
+    bridge_unavailable: bool = False
+    rate_limited_abort: bool = False
+
+    def page_read(self) -> None:
+        self.consecutive_429s = 0
+        if not self.read_seen:
+            self.read_seen = True
+            _publish_swaps_evidence("read_ok", self.users)
 
 
 def _canonical_event_id(value: str) -> str:
@@ -1144,6 +1215,7 @@ def _fetch_swaps(
     *,
     stop_at_ms: int | float | None = None,
     max_pages: int = 1,
+    evidence: _SwapsCycleEvidence | None = None,
 ) -> tuple[list[dict[str, Any]], bool] | None:
     """Fetch newest-first swap pages, walking back to `stop_at_ms`.
 
@@ -1169,6 +1241,16 @@ def _fetch_swaps(
             data = _request_bytes_with_retry(req, timeout=_PROD_TIMEOUT_S)
             payload = json.loads(data)
         except Exception as ex:
+            # A bridge GET has exactly one attempt. A first-page 429 ends
+            # this user's crawl without any other swaps call for that user.
+            if evidence is not None and isinstance(ex, urllib.error.HTTPError):
+                if page_index == 0 and ex.code == 429:
+                    evidence.first_page_429s += 1
+                    evidence.consecutive_429s += 1
+                    if FOMO_CONSECUTIVE_429_LIMIT > 0 and evidence.consecutive_429s >= FOMO_CONSECUTIVE_429_LIMIT:
+                        evidence.rate_limited_abort = True
+                elif ex.code == 503:
+                    evidence.bridge_unavailable = True
             _diagnostic(
                 "swaps_fetch_failure",
                 cycle_id=cycle_id,
@@ -1201,6 +1283,8 @@ def _fetch_swaps(
             return None
 
         page_swaps = [swap for swap in raw_swaps if isinstance(swap, dict)]
+        if evidence is not None and len(page_swaps) == len(raw_swaps):
+            evidence.page_read()
         seen_before = len(swaps)
         for swap in page_swaps:
             swap_id = _str(swap.get("id"))
@@ -1247,7 +1331,34 @@ def _user_bound_ms(identity: str, st: dict[str, Any]) -> int:
     return int(deployed) if deployed is not None else _PROCESS_STARTED_MS
 
 
-def _poll_user(user: dict[str, str], st: dict[str, Any], cycle_id: str) -> int:
+def _user_tier_interval_ms(identity: str, st: dict[str, Any], now_ms: int) -> tuple[str, int]:
+    """Return (tier_name, min_poll_interval_ms) based on latest trade recency."""
+    ref_ms = _num((st.get("last_trade_at") or {}).get(identity))
+    if ref_ms is None:
+        ref_ms = _num((st.get("first_seen_at") or {}).get(identity))
+    if ref_ms is None:
+        return "hot", FOMO_HOT_INTERVAL_S * 1000
+    idle_s = max(0.0, (now_ms - ref_ms) / 1000.0)
+    if idle_s <= FOMO_HOT_WINDOW_S:
+        return "hot", FOMO_HOT_INTERVAL_S * 1000
+    if idle_s <= FOMO_WARM_WINDOW_S:
+        return "warm", FOMO_WARM_INTERVAL_S * 1000
+    return "cold", FOMO_COLD_INTERVAL_S * 1000
+
+
+def _user_is_due(identity: str, st: dict[str, Any], now_ms: int) -> bool:
+    if not FOMO_TIER_POLLING:
+        return True
+    last_crawl = _num((st.get("crawl_at") or {}).get(identity))
+    if last_crawl is None:
+        return True
+    _, interval_ms = _user_tier_interval_ms(identity, st, now_ms)
+    return (now_ms - last_crawl) >= interval_ms
+
+
+def _poll_user(
+    user: dict[str, str], st: dict[str, Any], cycle_id: str, evidence: _SwapsCycleEvidence | None = None,
+) -> int:
     """Poll one user's swaps for the window since the previous crawl."""
     identity = user["identity"]
     started_ms = int(time.time() * 1000)
@@ -1257,6 +1368,7 @@ def _poll_user(user: dict[str, str], st: dict[str, Any], cycle_id: str) -> int:
         cycle_id,
         stop_at_ms=since_ms,
         max_pages=FOMO_SWAPS_MAX_PAGES,
+        evidence=evidence,
     )
     if fetched is None:
         return 0
@@ -1334,6 +1446,13 @@ def _poll_user(user: dict[str, str], st: dict[str, Any], cycle_id: str) -> int:
             flush=True,
         )
 
+    if page:
+        newest_swap_at = page[-1][0]
+        last_trades = st.setdefault("last_trade_at", {})
+        prev_trade_at = _num(last_trades.get(identity))
+        if prev_trade_at is None or newest_swap_at > prev_trade_at:
+            last_trades[identity] = newest_swap_at
+
     if complete:
         st.setdefault("crawl_at", {})[identity] = started_ms
         save_state(st)
@@ -1355,16 +1474,20 @@ async def _poll_loop(st: dict[str, Any], once: bool) -> None:
         try:
             await asyncio.to_thread(refresh_watch_list, st, force=first)
             users = list(_wl["users"])
+            now_ms = int(time.time() * 1000)
+            due_users = [user for user in users if _user_is_due(user["identity"], st, now_ms)]
+            evidence = _SwapsCycleEvidence(len(due_users))
             cycle_id = _new_cycle_id()
             _diagnostic(
                 "poll_cycle_started",
                 cycle_id=cycle_id,
                 watchlist_users=len(users),
+                due_users=len(due_users),
                 endpoint=FOMO_PROD_URL,
             )
-            for user in users:
+            for idx, user in enumerate(due_users):
                 try:
-                    await asyncio.to_thread(_poll_user, user, st, cycle_id)
+                    await asyncio.to_thread(_poll_user, user, st, cycle_id, evidence)
                 except Exception as ex:
                     print(
                         f"  ! fomo poll {user['identity'][:8]}…: {type(ex).__name__}",
@@ -1376,6 +1499,21 @@ async def _poll_loop(st: dict[str, Any], once: bool) -> None:
                         identity=user["identity"],
                         error_type=type(ex).__name__,
                     )
+                if evidence.bridge_unavailable or evidence.rate_limited_abort:
+                    skipped = len(due_users) - (idx + 1)
+                    reason = "bridge_503" if evidence.bridge_unavailable else "consecutive_429"
+                    if skipped > 0:
+                        _diagnostic(
+                            "poll_cycle_short_circuited",
+                            cycle_id=cycle_id,
+                            reason=reason,
+                            skipped_users=skipped,
+                        )
+                        print(
+                            f"  ! fomo {reason}: skipping remaining {skipped} users this cycle",
+                            file=sys.stderr,
+                        )
+                    break
             if FOMO_EVM_FEED:
                 await asyncio.to_thread(refresh_evm_cas, force=first)
                 await asyncio.to_thread(_poll_evm_feed, st, cycle_id)
@@ -1385,6 +1523,10 @@ async def _poll_loop(st: dict[str, Any], once: bool) -> None:
                 cycle_id=cycle_id,
                 emitted=st.get("emitted", 0),
             )
+            if due_users and not evidence.read_seen and (
+                evidence.first_page_429s == len(due_users) or evidence.rate_limited_abort
+            ):
+                await asyncio.to_thread(_publish_swaps_evidence, "all_429", len(due_users))
         except Exception as ex:
             print(f"  ! fomo poll cycle: {type(ex).__name__}: {str(ex)[:60]}", file=sys.stderr)
         first = False

@@ -1,7 +1,7 @@
 import { before, test } from 'node:test';
 import assert from 'node:assert/strict';
 import { config } from '../src/config.js';
-import { getDb, insertFomoTrade, insertFomoUser, insertTrackedCa, insertWallet, listTrackedCas, open, syncFomoPositionsSnapshot, upsertFomoPosition } from '../src/db.js';
+import { getDb, insertFomoTrade, insertFomoUser, insertTrackedCa, insertWallet, listTrackedCas, open, syncFomoApiBalancesSnapshot, syncFomoPositionsSnapshot, upsertFomoHolding, upsertFomoPosition } from '../src/db.js';
 import { insertTrades, replaceWalletBalances, upsertTokenInfo } from '../src/ingest.js';
 import { assembleSignals, fomoUserStats, fomoUserStatsByCa } from '../src/signals.js';
 import type { TokenInfo } from '../src/providers/provider.js';
@@ -877,7 +877,7 @@ test('verifying one unchanged position does not refresh a sibling CA amount or i
   assert.deepEqual(fomoUserStatsByCa(NOW).get(`base:${caB}`), staleSibling);
 });
 
-test('a verified closed position leaves the CA membership, while a later BUY restores it', () => {
+test('a verified closed position stays in Tracked by at zero after the activity window', () => {
   const ca = 'fomo-verified-close-reentry-024';
   const user = insertFomoUser({ handle: '@verified-close-reentry' });
   insertTrackedCa({ address: ca, chain: 'sol', note: '', entryUsd: 60 });
@@ -890,10 +890,43 @@ test('a verified closed position leaves the CA membership, while a later BUY res
   getDb().prepare('UPDATE fomo_positions SET verified_at=? WHERE fomo_user_id=? AND ca=? AND chain=?')
     .run(NOW, user.id, ca, 'sol');
 
-  assert.deepEqual(fomoUserStats(ca, 'sol', NOW), []);
-  assert.equal(fomoUserStatsByCa(NOW).get(`sol:${ca}`), undefined);
+  const recent = fomoUserStats(ca, 'sol', NOW);
+  assert.deepEqual(recent.map(({ handle, balUsd, buys }) => [handle, balUsd, buys]), [[user.handle, 0, 1]]);
+  const later = NOW + 2 * DAY;
+  const expired = fomoUserStats(ca, 'sol', later);
+  assert.deepEqual(expired.map(({ handle, balUsd, lastTs }) => [handle, balUsd, lastTs]), [[user.handle, 0, 0]]);
+  assert.deepEqual(fomoUserStatsByCa(later).get(`sol:${ca}`), expired);
 
   insertFomoTrade({ fomo_user_id: user.id, event_id: 'verified-close-reentry-buy', ca, chain: 'sol', type: 'buy', trade_usd: 40, ts: NOW + 1 });
-  assert.equal(fomoUserStats(ca, 'sol', NOW + 1)[0]?.handle, '@verified-close-reentry');
-  assert.equal(fomoUserStatsByCa(NOW + 1).get(`sol:${ca}`)?.[0]?.handle, '@verified-close-reentry');
+  assert.equal(fomoUserStats(ca, 'sol', NOW + 1)[0]?.buys, 2);
+  assert.equal(fomoUserStatsByCa(later).get(`sol:${ca}`)?.[0]?.balUsd, undefined, 'an old closure does not value a later BUY');
 });
+
+for (const source of ['API', 'RPC'] as const) {
+  test(`a newer positive ${source} balance invalidates a closed zero even after the balance expires`, () => {
+    const ca = `fomo-close-then-positive-${source}`;
+    const user = insertFomoUser({ handle: `@${ca}` });
+    insertTrackedCa({ address: ca, chain: 'sol', note: '', entryUsd: 60 });
+    upsertTokenInfo(token(ca));
+    const closedAt = NOW - 2 * DAY;
+    const position = {
+      fomo_user_id: user.id, ca, chain: 'sol' as const, trade_id: `closed-${source}`, status: 'closed',
+      amount: 0, cost_basis_usd: null, avg_entry_price: null, price_usd: null,
+      realized_pnl_usd: null, unrealized_pnl_usd: null, fetched_at: closedAt,
+    };
+    upsertFomoPosition(position);
+    if (source === 'API') {
+      syncFomoApiBalancesSnapshot(user.id, [{ ...position, amount: 100, fetched_at: NOW }], NOW, true, new Set(['sol']));
+    } else {
+      upsertFomoHolding({ fomo_user_id: user.id, ca, chain: 'sol', wallet: 'rpc-holder', amount: 100, pct: null, measured_at: NOW });
+    }
+    const fresh = fomoUserStats(ca, 'sol', NOW);
+    assert.equal(fresh[0]?.holdingAmount, 100);
+    assert.deepEqual(fomoUserStatsByCa(NOW).get(`sol:${ca}`), fresh);
+    const later = NOW + DAY + 1;
+    const stale = fomoUserStats(ca, 'sol', later);
+    assert.deepEqual(stale.map(({ handle, holdingAmount, balUsd, trades }) => [handle, holdingAmount, balUsd, trades]),
+      [[user.handle, undefined, undefined, 0]]);
+    assert.deepEqual(fomoUserStatsByCa(later).get(`sol:${ca}`), stale);
+  });
+}

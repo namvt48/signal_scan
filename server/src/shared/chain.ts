@@ -4,6 +4,7 @@ export const CHAINS = ['sol', 'base', 'bsc', 'robinhood', 'eth'] as const;
 export type Chain = (typeof CHAINS)[number];
 // Wallet-group import includes every supported EVM watcher chain.
 export const EVM_CHAINS = ['base', 'bsc', 'robinhood', 'eth'] as const satisfies readonly Chain[];
+export type EvmChain = (typeof EVM_CHAINS)[number];
 
 export const EVM_ADDRESS = /^0x[0-9a-fA-F]{40}$/;
 

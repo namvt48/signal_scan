@@ -1,0 +1,33 @@
+{
+  "status": "unavailable",
+  "reason": "cloudflare_blocked",
+  "metric": "Supply held by Fresh Wallets",
+  "chain": "solana",
+  "token_address": "Ce2gx9KGXJ6C9Mp5b5x1sn9Mg87JwEbrQby4Zqo3pump",
+  "token_symbol_shown": "NEET",
+  "checked_at_utc": "2026-11-20T15:20:20.842Z",
+  "raw_ratio": null,
+  "value_pct": null,
+  "source": {
+    "page_url": "https://app.nansen.ai/token-god-mode?tokenAddress=Ce2gx9KGXJ6C9Mp5b5x1sn9Mg87JwEbrQby4Zqo3pump&chain=solana&tab=token-distribution",
+    "browser": "Chrome/149.0.7827.55",
+    "method": "passive observation of the logged-out page's network traffic",
+    "metric_label_visible": false,
+    "page_displayed_sign_in_gate": true
+  },
+  "observed_request": {
+    "method": "POST",
+    "url": "https://app.nansen.ai/api/questions/tgm-holders-gini-stats",
+    "http_status": 403,
+    "content_type": "text/html; charset=UTF-8",
+    "server": "cloudflare",
+    "cloudflare_block_marker_present": true,
+    "request_body_captured": false
+  },
+  "documented_api": {
+    "openapi_url": "https://api.nansen.ai/openapi.json",
+    "exact_metric_field_found": false,
+    "authentication_url": "https://docs.nansen.ai/getting-started/authentication.md",
+    "requires_api_key_or_payment": true
+  }
+}

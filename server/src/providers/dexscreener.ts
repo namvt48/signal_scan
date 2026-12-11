@@ -29,7 +29,20 @@ export const DEXSCREENER_MAX_ADDRESSES = 30;
  * DexScreener or GMGN that is not https on one of these hosts is treated as
  * "no icon" and NEVER stored.
  */
-export const ICON_HOST_ALLOWLIST: readonly string[] = ['cdn.dexscreener.com', 'gmgn.ai'];
+export const ICON_HOST_ALLOWLIST: readonly string[] = [
+  'cdn.dexscreener.com',
+  'static.datapi.jup.ag',
+  'assets.geckoterminal.com',
+  'coin-images.coingecko.com',
+  'gmgn.ai',
+];
+
+/**
+ * Hosts that fail direct server-side image fetches (e.g. Cloudflare WAF 403 on
+ * gmgn.ai/external-res). Still allowlisted as a last-resort metadata URL, but
+ * treated as upgradeable whenever a direct-fetchable CDN icon is available.
+ */
+const BLOCKED_DIRECT_ICON_HOSTS: readonly string[] = ['gmgn.ai'];
 
 interface DexBaseToken {
   address?: string;
@@ -73,6 +86,18 @@ export function validatedIconUrl(raw: unknown): string | undefined {
   const host = url.hostname.toLowerCase();
   const allowed = ICON_HOST_ALLOWLIST.some((h) => host === h || host.endsWith(`.${h}`));
   return allowed ? raw : undefined;
+}
+
+/**
+ * Same allowlist gate as `validatedIconUrl`, but excludes hosts known to block
+ * direct server-side image fetches (Cloudflare 403 on gmgn.ai).
+ */
+export function isDirectFetchableIconUrl(raw: unknown): string | undefined {
+  const valid = validatedIconUrl(raw);
+  if (valid === undefined) return undefined;
+  const host = new URL(valid).hostname.toLowerCase();
+  const blocked = BLOCKED_DIRECT_ICON_HOSTS.some((h) => host === h || host.endsWith(`.${h}`));
+  return blocked ? undefined : valid;
 }
 
 /**

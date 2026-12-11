@@ -1,4 +1,6 @@
-import { EVM_CHAINS, CHAINS, type CaSearchResult, type Chain, type FomoUser, type NansenThresholds, type PeriodicScanSettings, type Settings, type SettingsPatch, type TelegramAlertRules, type Tier, type TokenDescription, type TokenSignal, type Wallet, type WalletScope } from '../types';
+import { EVM_CHAINS, CHAINS, type CaSearchResult, type Chain, type FomoUser, type FomoUserWallet, type NansenThresholds, type PeriodicScanSettings, type Settings, type SettingsPatch, type TelegramAlertRules, type Tier, type TokenDescription, type TokenSignal, type Wallet, type WalletScope } from '../types';
+import { canonicalCa, EVM_ADDRESS, isSolanaAddress } from '../../server/src/shared/chain';
+import { parseFomoUserWallets } from './fomoUserWallets';
 import { SHOW_FOMO } from '../config';
 import { restDataStore } from './restDataStore';
 import { byHandle, byName } from './sort';
@@ -98,6 +100,8 @@ export interface DataStore {
   deleteWallet(id: string): Promise<void>;
   importWallets(rows: ImportRow[]): Promise<ImportResult>;
   listFomoUsers(): Promise<FomoUser[]>;
+  listFomoUserWallets(id: string): Promise<FomoUserWallet[]>;
+  addFomoUserWallet(id: string, wallet: FomoUserWallet): Promise<FomoUserWallet[]>;
   addFomoUser(input: Omit<FomoUser, 'id'>): Promise<FomoUser>;
   updateFomoUser(id: string, patch: Partial<Omit<FomoUser, 'id'>>): Promise<FomoUser>;
   deleteFomoUser(id: string): Promise<void>;
@@ -119,6 +123,7 @@ export interface DataStore {
   updatePeriodicScanSettings(settings: PeriodicScanSettings): Promise<PeriodicScanSettings>;
   setTier(ca: string, chain: Chain, tier: Tier | null): Promise<void>;
   setNote(ca: string, chain: Chain, note: string): Promise<void>;
+  setVisionNote(ca: string, chain: Chain, note: string): Promise<void>;
   getTokenDescription(ca: string, chain: Chain): Promise<TokenDescription | null>;
 }
 
@@ -128,15 +133,25 @@ export interface DataStore {
 
 const WALLET_KEY = 'signal_scan:wallets';
 const FOMO_USER_KEY = 'signal_scan:fomo_users';
+const fomoWalletKey = (id: string): string => `signal_scan:fomo_user_wallets:${id}`;
 const SETTINGS_KEY = 'signal_scan:settings';
 const TIER_KEY = 'signal_scan:tiers';
 
 const NOTE_KEY = 'signal_scan:notes';
+const VISION_NOTE_KEY = 'signal_scan:vision_notes';
 
-function readNotes(): Record<string, string> {
-  const parsed: unknown = JSON.parse(localStorage.getItem(NOTE_KEY) ?? '{}');
+function readNoteMap(storageKey: string): Record<string, string> {
+  const parsed: unknown = JSON.parse(localStorage.getItem(storageKey) ?? '{}');
   if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) throw new Error('Invalid saved notes');
   return Object.fromEntries(Object.entries(parsed).filter((entry): entry is [string, string] => typeof entry[1] === 'string'));
+}
+
+function readNotes(): Record<string, string> {
+  return readNoteMap(NOTE_KEY);
+}
+
+function readVisionNotes(): Record<string, string> {
+  return readNoteMap(VISION_NOTE_KEY);
 }
 /** Stored tier overrides, keyed `${chain}:${ca}`. */
 function readTiers(): Record<string, Tier> {
@@ -221,6 +236,22 @@ function read<T>(key: string, fallback: T[]): T[] {
   } catch {
     return fallback;
   }
+}
+
+function readFomoUserWallets(id: string): FomoUserWallet[] {
+  const raw = localStorage.getItem(fomoWalletKey(id));
+  return raw === null ? [] : parseFomoUserWallets(JSON.parse(raw));
+}
+
+function fomoUsersIncluding(id: string): FomoUser[] {
+  const users = read<FomoUser>(FOMO_USER_KEY, []);
+  if (!users.some((user) => user.id === id)) throw new Error('FOMO user not found');
+  return users;
+}
+
+function byChainAndAddress(a: FomoUserWallet, b: FomoUserWallet): number {
+  if (a.chain !== b.chain) return a.chain < b.chain ? -1 : 1;
+  return a.address < b.address ? -1 : a.address > b.address ? 1 : 0;
 }
 
 const uid = (): string => crypto.randomUUID();
@@ -629,6 +660,31 @@ export const localDataStore: DataStore = {
     return read<FomoUser>(FOMO_USER_KEY, []).slice().sort(byHandle);
   },
 
+  async listFomoUserWallets(id) {
+    fomoUsersIncluding(id);
+    return readFomoUserWallets(id);
+  },
+
+  async addFomoUserWallet(id, wallet) {
+    const { chain } = wallet;
+    const address = canonicalCa(wallet.address.trim(), chain);
+    if (!CHAINS.includes(chain)) throw new Error('Select a supported chain.');
+    if (chain === 'sol' ? !isSolanaAddress(address) : !EVM_ADDRESS.test(address)) throw new Error(`Invalid ${chain.toUpperCase()} wallet address.`);
+    const matches = (link: FomoUserWallet) => link.chain === chain && link.address === address;
+    for (const user of fomoUsersIncluding(id)) {
+      if (user.id === id) continue;
+      const primary = chain === 'sol' ? user.walletSolana?.trim() : user.walletEvm?.trim().toLowerCase();
+      if (primary === address || readFomoUserWallets(user.id).some(matches)) {
+        throw new Error('wallet already belongs to another FOMO user');
+      }
+    }
+    const links = readFomoUserWallets(id);
+    if (links.some(matches)) return links;
+    const next = [...links, { chain, address }].sort(byChainAndAddress);
+    localStorage.setItem(fomoWalletKey(id), JSON.stringify(next));
+    return next;
+  },
+
   async addFomoUser(input: Omit<FomoUser, 'id'>): Promise<FomoUser> {
     const user: FomoUser = { id: uid(), ...input };
     persist(FOMO_USER_KEY, [...read<FomoUser>(FOMO_USER_KEY, []), user]);
@@ -651,6 +707,7 @@ export const localDataStore: DataStore = {
       FOMO_USER_KEY,
       read<FomoUser>(FOMO_USER_KEY, []).filter((u) => u.id !== id),
     );
+    localStorage.removeItem(fomoWalletKey(id));
   },
 
   async importFomoUsers(rows: FomoImportRow[]): Promise<ImportResult> {
@@ -701,8 +758,14 @@ export const localDataStore: DataStore = {
   async listSignals(allFactors?: boolean): Promise<TokenSignal[]> {
     const tiers = readTiers();
     const notes = readNotes();
+    const visionNotes = readVisionNotes();
     void allFactors; // seed rows carry no server-side gates; param exists for contract parity
-    return SEED_SIGNALS.map((s) => ({ ...s, note: notes[`${s.chain}:${s.ca}`] ?? '', tier: tiers[`${s.chain}:${s.ca}`] ?? s.tier ?? null }));
+    return SEED_SIGNALS.map((s) => ({
+      ...s,
+      note: notes[`${s.chain}:${s.ca}`] ?? '',
+      visionNote: visionNotes[`${s.chain}:${s.ca}`] ?? '',
+      tier: tiers[`${s.chain}:${s.ca}`] ?? s.tier ?? null,
+    }));
   },
   async searchTrackedCas(query: string, signal?: AbortSignal): Promise<CaSearchResult[]> {
     if (signal?.aborted) throw new DOMException('The operation was aborted.', 'AbortError');
@@ -835,6 +898,11 @@ export const localDataStore: DataStore = {
     const key = `${chain}:${ca}`;
     const notes = readNotes();
     localStorage.setItem(NOTE_KEY, JSON.stringify({ ...notes, [key]: note }));
+  },
+  async setVisionNote(ca: string, chain: Chain, note: string): Promise<void> {
+    const key = `${chain}:${ca}`;
+    const notes = readVisionNotes();
+    localStorage.setItem(VISION_NOTE_KEY, JSON.stringify({ ...notes, [key]: note }));
   },
   async getTokenDescription(ca: string, chain: Chain): Promise<TokenDescription | null> {
     return SEED_TOKEN_DESCRIPTIONS.get(`${chain}:${ca}`) ?? null;

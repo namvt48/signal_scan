@@ -14,6 +14,7 @@ export interface PeriodicScanItem {
     freshUpdatedAt?: number;
     t100?: { multiple?: number };
     lf?: number;
+    lfDetails?: TokenSignal['nansen']['lfDetails'];
     fresh?: number;
     rawFresh?: number;
   };
@@ -31,6 +32,7 @@ export function selectPeriodicScanSignals(
     const lowFloat = signal.nansen.lf;
     return signal.dataUpdatedAt?.volume24h !== undefined &&
       Number.isFinite(signal.volume24h) &&
+      signal.nansen.lfDetails === undefined &&
       lowFloat !== undefined &&
       Number.isFinite(lowFloat) &&
       signal.volume24h < settings.maxVolume24hUsd &&
@@ -51,6 +53,7 @@ export function toPeriodicScanItem(signal: TokenSignal): PeriodicScanItem {
       ...(signal.nansen.freshUpdatedAt !== undefined ? { freshUpdatedAt: signal.nansen.freshUpdatedAt } : {}),
       ...(signal.nansen.t100 !== undefined ? { t100: signal.nansen.t100 } : {}),
       ...(signal.nansen.lf !== undefined ? { lf: signal.nansen.lf } : {}),
+      ...(signal.nansen.lfDetails ? { lfDetails: signal.nansen.lfDetails } : {}),
       ...(signal.nansen.fresh !== undefined ? { fresh: signal.nansen.fresh } : {}),
       ...(signal.nansen.rawFresh !== undefined ? { rawFresh: signal.nansen.rawFresh } : {}),
     },

@@ -12,6 +12,7 @@ import { config } from './config.js';
 import { MOCK_CA_POOL } from './providers/mock.js';
 import type { AlertMetric, AlertMetricObservation, AlertMetricSnapshot, AlertOrigin } from './alert-feed.js';
 import { restoreT100HistoryDates } from './t100-evidence.js';
+import { nativeNameFomoHandle, normalizeFomoIdentity } from './fomo-native-aliases.js';
 
 export interface WalletRow {
   id: string;
@@ -34,6 +35,8 @@ export interface TrackedCaRow {
   note: string;
   /** User-authored dashboard note; tracking provenance remains in note. */
   user_note: string;
+  /** User-authored dashboard vision note (cloned note slot). */
+  vision_note: string;
   added_at: string;
   status: string;
   /** USD entry size — NULL until known; assembleSignals skips NULL/< minUsd rows. */
@@ -80,8 +83,10 @@ export interface TokenStateRow {
   deployed_at: number | null;
   /** T100 sliding max-drawdown multiple (t100Mdd) — paired with t100_pct. */
   t100_multiple: number | null;
-  /** LF: the exchange chart's LEFTMOST balance (token units) — the float. */
+  /** Display LF in token units; a known Sol LF (including zero) is immutable. */
   genesis_bal: number | null;
+  /** Public evidence paired with a worker-published Sol LF; legacy values have none. */
+  sol_lf_json: string | null;
   /** Epoch ms of the max-drawdown PEAK (t100Mdd.peakAt) — NOT a genesis. */
   anchor_at: number | null;
   /** Token ticker from essential-data (e.g. "MINI") — as-is, FE uppercases. */
@@ -102,7 +107,8 @@ export interface TokenStateRow {
   market_cap_history_json: string | null;
   fetched_at: number | null;
 }
-export type MetricPollRetryClass = 'legacy_probe' | 'transient' | 'permanent' | null;
+export type MetricPollRetryClass = 'legacy_probe' | 'transient' | 'permanent'
+  | 'solana_fw_fast_claim' | 'solana_fw_slow' | 'solana_fw_slow_claim' | null;
 export interface MetricPollCacheRow {
   ca: string;
   chain: Chain;
@@ -146,6 +152,7 @@ CREATE TABLE IF NOT EXISTS tracked_cas (
   chain TEXT NOT NULL,
   note TEXT NOT NULL DEFAULT '',
   user_note TEXT NOT NULL DEFAULT '',
+  vision_note TEXT NOT NULL DEFAULT '',
   added_at TEXT NOT NULL,
   status TEXT NOT NULL DEFAULT 'queued',
   entry_usd REAL,
@@ -174,6 +181,7 @@ CREATE TABLE IF NOT EXISTS market_subscriptions (
   ca TEXT NOT NULL,
   chain TEXT NOT NULL,
   expires_at INTEGER NOT NULL,
+  dashboard_fw_missing INTEGER NOT NULL DEFAULT 0,
   PRIMARY KEY (caller, ca, chain)
 );
 CREATE INDEX IF NOT EXISTS idx_market_subscriptions_expiry ON market_subscriptions(expires_at);
@@ -211,6 +219,7 @@ CREATE TABLE IF NOT EXISTS token_state (
   bal_trough_7d REAL,
   bal_peak_30d REAL,
   bal_trough_30d REAL,
+  sol_lf_json TEXT,
   icon_url TEXT,
   x_handle TEXT,
   fetched_at INTEGER,
@@ -227,6 +236,14 @@ CREATE TABLE IF NOT EXISTS t100_first_observations (
   first_multiple REAL NOT NULL,
   recorded_at INTEGER NOT NULL,
   PRIMARY KEY (ca, chain)
+);
+CREATE TABLE IF NOT EXISTS fresh_first_observations (
+  ca TEXT NOT NULL,
+  chain TEXT NOT NULL,
+  source TEXT NOT NULL CHECK(source IN ('nansen', 'gmgn', 'solanaFw', 'evmFw')),
+  first_pct REAL NOT NULL CHECK(first_pct BETWEEN 0 AND 100),
+  recorded_at INTEGER NOT NULL CHECK(recorded_at > 0),
+  PRIMARY KEY (ca, chain, source)
 );
 CREATE TABLE IF NOT EXISTS metric_poll_cache (
   ca TEXT NOT NULL,
@@ -294,6 +311,7 @@ CREATE TABLE IF NOT EXISTS wallet_trades (
   side TEXT CHECK(side IN ('buy','sell')),
   amount_usd REAL,
   price REAL,
+  token_amount REAL,
   valuation_source TEXT,
   price_at INTEGER,
   tx TEXT,
@@ -461,6 +479,7 @@ CREATE TABLE IF NOT EXISTS fomo_api_holdings (
   amount REAL NOT NULL,
   pct REAL,
   captured_at INTEGER NOT NULL,
+  ever_positive INTEGER NOT NULL DEFAULT 0,
   PRIMARY KEY (fomo_user_id, ca, chain)
 );
 CREATE INDEX IF NOT EXISTS idx_fomo_api_holdings_ca_chain ON fomo_api_holdings(ca, chain);
@@ -492,6 +511,7 @@ CREATE TABLE IF NOT EXISTS fomo_positions (
   unrealized_pnl_usd REAL,
   fetched_at INTEGER NOT NULL,
   verified_at INTEGER,
+  ever_positive INTEGER NOT NULL DEFAULT 0,
   PRIMARY KEY (fomo_user_id, ca, chain)
 );
 CREATE INDEX IF NOT EXISTS idx_fomo_positions_ca_chain ON fomo_positions(ca, chain);
@@ -518,14 +538,15 @@ CREATE INDEX IF NOT EXISTS idx_fomo_position_detail_due
   ON fomo_position_detail_state(next_eligible_at, last_attempt_at);
 
 
--- Zero-holding tracking: records when a wallet (instance A) or FOMO user (instance B)
--- first hit 0% holding of a CA. After 24h at zero holding, the member is removed from Tracked by / FOMO by.
+-- Zero-holding evidence for display and refresh scheduling. was_member marks
+-- a native holding-only pair previously seen with tokens, not a scan-only zero.
 CREATE TABLE IF NOT EXISTS zero_holdings (
   member_type TEXT NOT NULL CHECK(member_type IN ('wallet', 'fomo')),
   member_id TEXT NOT NULL,
   ca TEXT NOT NULL,
   chain TEXT NOT NULL,
   zero_at INTEGER NOT NULL,
+  was_member INTEGER NOT NULL DEFAULT 0,
   PRIMARY KEY (member_type, member_id, ca, chain)
 );
 CREATE INDEX IF NOT EXISTS idx_zero_holdings_lookup ON zero_holdings(member_type, ca, chain, zero_at);
@@ -572,6 +593,14 @@ export function open(path: string, sharedMarketPath = ''): void {
   }
   const metricPollCols = (instance.pragma('table_info(metric_poll_cache)') as { name: string }[]).map((c) => c.name);
   if (!metricPollCols.includes('retry_class')) instance.exec('ALTER TABLE metric_poll_cache ADD COLUMN retry_class TEXT');
+  instance.exec(`CREATE INDEX IF NOT EXISTS idx_slow_fw_due ON metric_poll_cache(kind,chain,next_allowed_at)
+    WHERE retry_class IN ('solana_fw_slow','solana_fw_slow_claim')`);
+  const subscriptionCols = instance.pragma('table_info(market_subscriptions)') as { name: string }[];
+  if (!subscriptionCols.some(c => c.name === 'dashboard_fw_missing')) {
+    instance.exec('ALTER TABLE market_subscriptions ADD COLUMN dashboard_fw_missing INTEGER NOT NULL DEFAULT 0');
+  }
+  instance.exec(`CREATE INDEX IF NOT EXISTS idx_dashboard_fw_misses ON market_subscriptions(expires_at, ca)
+    WHERE caller='a' AND chain='sol' AND dashboard_fw_missing=1`);
   instance.exec(`
     CREATE TABLE IF NOT EXISTS token_avatar_cache (
       chain TEXT NOT NULL,
@@ -583,6 +612,44 @@ export function open(path: string, sharedMarketPath = ''): void {
       image BLOB NOT NULL,
       PRIMARY KEY (chain, ca)
     );
+  `);
+  const hasLegacyWalletAge = instance.prepare(
+    "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'jtools_wallet_age'",
+  ).get();
+  if (hasLegacyWalletAge) {
+    const hasWalletAge = instance.prepare(
+      "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'wallet_age'",
+    ).get();
+    if (!hasWalletAge) {
+      instance.exec('ALTER TABLE jtools_wallet_age RENAME TO wallet_age;');
+    } else {
+      instance.exec(`
+        INSERT OR IGNORE INTO wallet_age (address, first_tx_ms, established, updated_at)
+        SELECT address, first_tx_ms, established, updated_at FROM jtools_wallet_age;
+        DROP TABLE jtools_wallet_age;
+      `);
+    }
+  }
+  instance.exec(`
+    CREATE TABLE IF NOT EXISTS wallet_age (
+      address TEXT PRIMARY KEY,
+      first_tx_ms INTEGER,
+      established INTEGER NOT NULL DEFAULT 0,
+      updated_at INTEGER NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS evm_fw_wallet_age (
+      chain TEXT NOT NULL,
+      address TEXT NOT NULL,
+      tx_hash TEXT NOT NULL,
+      tx_sec INTEGER NOT NULL,
+      proven_at_block INTEGER NOT NULL,
+      exact INTEGER NOT NULL CHECK(exact IN (0, 1)),
+      PRIMARY KEY (chain, address)
+    ) WITHOUT ROWID;
+    CREATE TABLE IF NOT EXISTS evm_fw_alchemy_budget (
+      day_utc TEXT PRIMARY KEY,
+      used_cu INTEGER NOT NULL CHECK(used_cu >= 0)
+    ) WITHOUT ROWID;
   `);
   instance.exec(`
     CREATE TABLE IF NOT EXISTS fomo_api_request_state (
@@ -731,6 +798,7 @@ export function open(path: string, sharedMarketPath = ''): void {
     if (!cols.includes(col)) instance.exec(`ALTER TABLE token_state ADD COLUMN ${col} REAL`);
   }
   if (!cols.includes('fresh_updated_at')) instance.exec('ALTER TABLE token_state ADD COLUMN fresh_updated_at INTEGER');
+  if (!cols.includes('sol_lf_json')) instance.exec('ALTER TABLE token_state ADD COLUMN sol_lf_json TEXT');
   if (!cols.includes('fresh_history_json')) instance.exec('ALTER TABLE token_state ADD COLUMN fresh_history_json TEXT');
   if (!cols.includes('t100_history_json')) instance.exec('ALTER TABLE token_state ADD COLUMN t100_history_json TEXT');
   if (!cols.includes('market_cap_history_json')) instance.exec('ALTER TABLE token_state ADD COLUMN market_cap_history_json TEXT');
@@ -771,6 +839,9 @@ export function open(path: string, sharedMarketPath = ''): void {
       migrationDb.exec("UPDATE tracked_cas SET user_note = note WHERE note NOT IN ('wallet-trade', 'fomo') AND note NOT GLOB 'auto:BUY by *' AND note NOT GLOB 'auto:SELL by *'");
     })();
   }
+  if (!trackedCols.includes('vision_note')) {
+    instance.exec("ALTER TABLE tracked_cas ADD COLUMN vision_note TEXT NOT NULL DEFAULT ''");
+  }
   // Repair labels copied by the first user-note migration, once only. Edited
   // notes differ from provenance; later explicit saves must survive restarts.
   if (getSetting('userNoteAutoLabelsRepaired') !== '1') {
@@ -790,6 +861,16 @@ export function open(path: string, sharedMarketPath = ''): void {
   if (!walletTokenCols.includes('token_amount')) {
     instance.exec('ALTER TABLE wallet_token_state ADD COLUMN token_amount REAL NOT NULL DEFAULT 0');
   }
+  for (const [table, column] of [
+    ['zero_holdings', 'was_member'],
+    ['fomo_positions', 'ever_positive'],
+    ['fomo_api_holdings', 'ever_positive'],
+  ]) {
+    const columns = instance.pragma(`table_info(${table})`) as { name: string }[];
+    if (!columns.some(({ name }) => name === column)) {
+      instance.exec(`ALTER TABLE ${table} ADD COLUMN ${column} INTEGER NOT NULL DEFAULT 0`);
+    }
+  }
   // wallet_trades.source — which detector produced the row: 'nansen' (the
   // wp4t-transactions sweep, everything historical) or 'watch' (the Solana-RPC
   // wallet_watch daemon, user 2026-09-21). ALTER not DROP: existing rows belong
@@ -800,6 +881,7 @@ export function open(path: string, sharedMarketPath = ''): void {
   }
   if (!tradeCols.includes('valuation_source')) instance.exec('ALTER TABLE wallet_trades ADD COLUMN valuation_source TEXT');
   if (!tradeCols.includes('price_at')) instance.exec('ALTER TABLE wallet_trades ADD COLUMN price_at INTEGER');
+  if (!tradeCols.includes('token_amount')) instance.exec('ALTER TABLE wallet_trades ADD COLUMN token_amount REAL');
   // fomo_trades.trade_usd — the USD actually traded. Absent on ~72% of alerts (the
   // feed resolves it on-chain), so it is nullable and Buy-$ falls back (user 2026-10-01).
   const fomoTradeCols = (instance.pragma('table_info(fomo_trades)') as { name: string }[]).map((c) => c.name);
@@ -924,6 +1006,23 @@ export function open(path: string, sharedMarketPath = ''): void {
   if (!(instance.pragma('table_info(wallets)') as { name: string }[]).some((c) => c.name === 'tracking_active')) {
     instance.exec('ALTER TABLE wallets ADD COLUMN tracking_active INTEGER NOT NULL DEFAULT 1 CHECK (tracking_active IN (0, 1))');
   }
+  if ((instance.pragma('user_version', { simple: true }) as number) < 3) {
+    const db = instance;
+    db.transaction(() => {
+      // Snapshot only the already-monitored list. Later leaderboard labels are display data.
+      if ((db.pragma('user_version', { simple: true }) as number) >= 3) return;
+      retainMonitoredNativeAliases(db);
+      db.pragma('user_version = 3');
+    }).immediate();
+  }
+  if ((instance.pragma('user_version', { simple: true }) as number) < 4) {
+    const db = instance;
+    db.transaction(() => {
+      if ((db.pragma('user_version', { simple: true }) as number) >= 4) return;
+      restoreFirstObservations(db);
+      db.pragma('user_version = 4');
+    }).immediate();
+  }
   instance.exec('CREATE INDEX IF NOT EXISTS idx_wallet_token_state_chain_ca ON wallet_token_state(chain, ca)');
   // Created after the wallet-table rebuild: on a pre-T3 database the legacy
   // wallet_trades has no `chain` column, so these cannot live in SCHEMA (exec'd
@@ -943,7 +1042,7 @@ export function open(path: string, sharedMarketPath = ''): void {
   // needs no reset: it is recomputed on every sweep.
   const LF_RULE = '2026-09-11-leftmost';
   if (getSetting('lfRule') !== LF_RULE) {
-    instance.prepare('UPDATE token_state SET genesis_bal = NULL').run();
+    instance.prepare("UPDATE token_state SET genesis_bal = NULL WHERE chain != 'sol'").run();
     setSetting('lfRule', LF_RULE);
   }
   // System deploy anchor (plan setup-fill-on-add T5): setupSweep cadence phase
@@ -963,6 +1062,30 @@ export function open(path: string, sharedMarketPath = ''): void {
     `);
   }
 }
+
+function retainMonitoredNativeAliases(db: Database.Database): void {
+  const monitored = new Map<string, number>();
+  for (const { handle } of db.prepare<[], { handle: string }>('SELECT handle FROM fomo_users').iterate()) {
+    const key = normalizeFomoIdentity(handle);
+    if (key) monitored.set(key, (monitored.get(key) ?? 0) + 1);
+  }
+  if (!monitored.size) return;
+
+  // Inactive SOL rows keep their wallet id on return; capture their current name too.
+  const wallets = db.prepare<[], Pick<WalletRow, 'id' | 'name' | 'tags'>>(
+    `SELECT id, name, tags FROM wallets WHERE chain = 'sol'
+       AND CASE WHEN json_valid(tags) THEN json_type(tags) END = 'array'`,
+  ).all();
+  const append = db.prepare("UPDATE wallets SET tags = json_insert(tags, '$[#]', ?) WHERE id = ?");
+  for (const { id, name, tags } of wallets) {
+    const handle = nativeNameFomoHandle(name);
+    if (!handle || monitored.get(handle) !== 1) continue;
+    // Keep malformed legacy tags untouched. A monitored tag is either equivalent or conflicting.
+    if ((JSON.parse(tags) as unknown[]).some((tag) => typeof tag !== 'string' || monitored.has(normalizeFomoIdentity(tag)))) continue;
+    append.run(handle, id);
+  }
+}
+
 /**
  * Open an existing database for export-only processes.
  *
@@ -1339,25 +1462,28 @@ export interface CaTarget {
   chain: Chain;
 }
 
+export type MarketSubscription = CaTarget & { dashboardFwMissing?: boolean };
+
 /** Replace one instance's active CA subscription snapshot in the gateway database. */
 export function replaceMarketSubscriptions(
   caller: 'a' | 'b',
-  targets: readonly CaTarget[],
+  targets: readonly MarketSubscription[],
   now = Date.now(),
   ttlMs = 90_000,
 ): CaTarget[] {
   const db = getDb();
   const clean = [...new Map(targets.map((target) => {
     const address = canonicalCa(target.address, target.chain);
-    return [`${target.chain}:${address}`, { address, chain: target.chain }] as const;
+    return [`${target.chain}:${address}`, { ...target, address }] as const;
   })).values()];
   const replace = db.transaction(() => {
     db.prepare('DELETE FROM market_subscriptions WHERE expires_at <= ?').run(now);
     db.prepare('DELETE FROM market_subscriptions WHERE caller = ?').run(caller);
     const insert = db.prepare(
-      'INSERT INTO market_subscriptions (caller, ca, chain, expires_at) VALUES (?, ?, ?, ?)',
+      'INSERT INTO market_subscriptions (caller, ca, chain, expires_at, dashboard_fw_missing) VALUES (?, ?, ?, ?, ?)',
     );
-    for (const target of clean) insert.run(caller, target.address, target.chain, now + ttlMs);
+    for (const target of clean) insert.run(caller, target.address, target.chain, now + ttlMs,
+      Number(caller === 'a' && target.chain === 'sol' && target.dashboardFwMissing === true));
     return reconcileMarketTrackedCas(now);
   });
   return replace();
@@ -1421,6 +1547,19 @@ export function listCaTargetsMissingEssential(): CaTarget[] {
     .all() as CaTarget[];
 }
 
+type MissingDashboardTarget = CaTarget & { added_at: string; essential: number; volume: number; gini: number };
+
+/** Only missing flags and the arrival clock; never load large chart histories on each fill tick. */
+export function listMissingDashboardTargets(): MissingDashboardTarget[] {
+  return getDb().prepare(`SELECT t.address, t.chain, t.added_at,
+      (s.price IS NULL OR s.market_cap IS NULL OR s.holders IS NULL OR s.supply IS NULL) AS essential,
+      (s.ca IS NOT NULL AND (s.volume24h IS NULL OR s.vol_1h IS NULL)) AS volume,
+      (s.ca IS NOT NULL AND s.nansen_fresh_pct IS NULL) AS gini
+    FROM tracked_cas t LEFT JOIN token_state s ON s.chain = t.chain AND s.ca = t.address
+    WHERE t.status != 'inactive' AND (essential OR volume OR gini)`)
+    .all() as MissingDashboardTarget[];
+}
+
 /**
  * Tracked CAs with no ticker yet. `symbol` never goes stale, and only
  * essential-data or this backfill ever writes it — but the backfill's getAsset
@@ -1445,16 +1584,31 @@ export function listCaTargetsMissingSymbol(withinMs: number): CaTarget[] {
  * Active tracked CAs without an icon. Eligibility never expires: missing logos
  * may become available upstream later, and metric_poll_cache controls retry cadence.
  */
-export function listCaTargetsMissingIcon(): CaTarget[] {
+export function listCaTargetsMissingIcon(): (CaTarget & { added_at: string })[] {
   return getDb()
     .prepare(
-      `SELECT t.address AS address, t.chain AS chain
+      `SELECT t.address, t.chain, t.added_at
          FROM tracked_cas t
          LEFT JOIN token_state s ON s.chain = t.chain AND s.ca = t.address
-        WHERE t.status != 'inactive' AND (s.icon_url IS NULL OR trim(s.icon_url) = '')
-        ORDER BY t.added_at DESC`,
+        WHERE t.status != 'inactive' AND (s.icon_url IS NULL OR trim(s.icon_url) = '')`,
     )
-    .all() as CaTarget[];
+    .all() as (CaTarget & { added_at: string })[];
+}
+
+/**
+ * Active tracked CAs whose icon is missing OR points to a Cloudflare-blocked
+ * gmgn.ai URL that direct server-side avatar fetches cannot download.
+ */
+export function listCaTargetsNeedingDirectIcon(): (CaTarget & { added_at: string })[] {
+  return getDb()
+    .prepare(
+      `SELECT t.address, t.chain, t.added_at
+         FROM tracked_cas t
+         LEFT JOIN token_state s ON s.chain = t.chain AND s.ca = t.address
+        WHERE t.status != 'inactive'
+          AND (s.icon_url IS NULL OR trim(s.icon_url) = '' OR s.icon_url LIKE 'https://gmgn.ai/%')`,
+    )
+    .all() as (CaTarget & { added_at: string })[];
 }
 
 export function findTrackedCa(address: string, chain: Chain, includeInactive = false): TrackedCaRow | undefined {
@@ -1473,6 +1627,13 @@ export function findTrackedCa(address: string, chain: Chain, includeInactive = f
 export function setTrackedCaNote(address: string, chain: Chain, note: string): TrackedCaRow | undefined {
   const ca = canonicalCa(address, chain);
   const result = getDb().prepare('UPDATE tracked_cas SET user_note = ? WHERE address = ? AND chain = ?').run(note, ca, chain);
+  return result.changes ? findTrackedCa(ca, chain, true) : undefined;
+}
+
+/** Update a user vision note without overwriting the chain-scoped tracking provenance. */
+export function setTrackedCaVisionNote(address: string, chain: Chain, visionNote: string): TrackedCaRow | undefined {
+  const ca = canonicalCa(address, chain);
+  const result = getDb().prepare('UPDATE tracked_cas SET vision_note = ? WHERE address = ? AND chain = ?').run(visionNote, ca, chain);
   return result.changes ? findTrackedCa(ca, chain, true) : undefined;
 }
 
@@ -1497,6 +1658,7 @@ export function insertTrackedCa(input: TrackedCaInput): TrackedCaRow {
     chain: input.chain,
     note: input.note,
     user_note: '',
+    vision_note: '',
     added_at: new Date().toISOString(),
     status: 'queued',
     entry_usd: input.entryUsd ?? null,
@@ -1608,7 +1770,7 @@ function sweepOrphanedCaData(): void {
   if (!sharedMarketAttached) {
     // In shared mode token_state is a gateway-owned TEMP VIEW, not an API-owned table.
     db.prepare(
-      `DELETE FROM token_state WHERE NOT EXISTS (
+      `DELETE FROM token_state WHERE (chain != 'sol' OR genesis_bal IS NULL) AND NOT EXISTS (
          SELECT 1 FROM tracked_cas t WHERE t.address = token_state.ca AND t.chain = token_state.chain)`,
     ).run();
   }
@@ -1909,15 +2071,17 @@ export function recordZeroHolding(
   ca: string,
   chain: Chain,
   zeroAt: number = Date.now(),
+  wasMember = false,
 ): void {
   const canon = canonicalCa(ca, chain);
   getDb()
     .prepare(`
-      INSERT INTO zero_holdings (member_type, member_id, ca, chain, zero_at)
-      VALUES (?, ?, ?, ?, ?)
-      ON CONFLICT(member_type, member_id, ca, chain) DO NOTHING
+      INSERT INTO zero_holdings (member_type, member_id, ca, chain, zero_at, was_member)
+      VALUES (?, ?, ?, ?, ?, ?)
+      ON CONFLICT(member_type, member_id, ca, chain) DO UPDATE SET was_member = 1
+      WHERE excluded.was_member = 1 AND zero_holdings.was_member = 0
     `)
-    .run(memberType, memberId, canon, chain, zeroAt);
+    .run(memberType, memberId, canon, chain, zeroAt, Number(wasMember));
 }
 
 /** Clear zero holding record when a member's holding becomes > 0%. */
@@ -1988,12 +2152,23 @@ export function getMetricPollCache(ca: string, chain: Chain, kind: string): Metr
 /** Retry interval shared by stale legacy FW gates and transient Door challenges. */
 export const METRIC_RECOVERY_RETRY_MS = 5 * 60_000;
 
+type MetricPollClock = Omit<MetricPollCacheRow, 'response_json'>;
+
+/** Scheduling does not need the cached payloads or histories of inactive CAs. */
+export function listActiveMetricClocks(kind: string): MetricPollClock[] {
+  return getDb().prepare(`
+    SELECT m.ca, m.chain, m.kind, m.last_attempt_at, m.response_at, m.next_allowed_at, m.failure_count, m.retry_class
+    FROM tracked_cas t JOIN metric_poll_cache m ON m.ca = t.address AND m.chain = t.chain AND m.kind = ?
+    WHERE t.status != 'inactive'
+  `).all(kind) as MetricPollClock[];
+}
+
 /** Effective gate for successful reads and recoverable FW failures.
  * Legacy failures get one bounded probe so persisted exponential gates cannot
  * strand CAs after deployment; classified permanent failures keep their backoff. */
-export function metricPollNextAllowedAt(row: MetricPollCacheRow, intervalMs: number): number {
+export function metricPollNextAllowedAt(row: MetricPollClock, intervalMs: number): number {
   const hasUnreservedSuccess =
-    row.kind === 'gini' &&
+    (row.kind === 'essential' || row.kind === 'volume' || row.kind === 'gini') &&
     row.failure_count === 0 &&
     row.response_at !== null &&
     row.last_attempt_at <= row.response_at;
@@ -2050,7 +2225,7 @@ export function saveMetricPollResponse(
   responseAt: number,
   nextAllowedAt: number,
   response: unknown,
-  gmgnFreshPct?: number,
+  fresh?: { source: NonNullable<AlertMetricSnapshot['freshSource']>; pct: number },
 ): void {
   const db = getDb();
   db.transaction(() => {
@@ -2066,24 +2241,161 @@ export function saveMetricPollResponse(
          response_json = excluded.response_json,
          retry_class = NULL`,
     ).run(canonicalCa(ca, chain), chain, kind, responseAt, responseAt, nextAllowedAt, JSON.stringify(response));
-    if (gmgnFreshPct !== undefined) {
-      appendAlertMetricObservation(db, ca, chain, 'fresh', gmgnFreshPct, responseAt, undefined, undefined, 'gmgn');
+    if (fresh !== undefined) {
+      if (!Number.isFinite(fresh.pct) || fresh.pct < 0 || fresh.pct > 100) throw new Error('Invalid Fresh alert percentage');
+      appendAlertMetricObservation(db, ca, chain, 'fresh', fresh.pct, responseAt, undefined, undefined, { freshSource: fresh.source });
     }
   })();
 }
 
-function earliestT100Multiple(raw: string | null): number | null {
-  if (raw === null) return null;
-  try {
-    const history: unknown = JSON.parse(raw);
-    if (!Array.isArray(history)) return null;
-    const first = history[0] as { value?: unknown } | undefined;
-    return typeof first?.value === 'number' && Number.isFinite(first.value) && first.value > 0
-      ? first.value
-      : null;
-  } catch {
-    return null;
+type MeasuredPoint = { t: number; value: number };
+type FreshSource = NonNullable<AlertMetricSnapshot['freshSource']>;
+
+const PUT_T100_FIRST = `INSERT INTO t100_first_observations (ca, chain, first_multiple, recorded_at) VALUES (?, ?, ?, ?)
+  ON CONFLICT(ca, chain) DO UPDATE SET first_multiple=excluded.first_multiple, recorded_at=excluded.recorded_at
+  WHERE excluded.recorded_at < recorded_at`;
+const PUT_FRESH_FIRST = `INSERT INTO fresh_first_observations (ca, chain, source, first_pct, recorded_at) VALUES (?, ?, ?, ?, ?)
+  ON CONFLICT(ca, chain, source) DO UPDATE SET first_pct=excluded.first_pct, recorded_at=excluded.recorded_at
+  WHERE excluded.recorded_at < recorded_at`;
+
+/** A compacted/imported feed is only a suffix, even when it is now empty. */
+function hasCompleteLocalFeed(db: Database.Database): boolean {
+  return !db.prepare(`SELECT 1 WHERE
+      (SELECT acknowledged_id FROM alert_metric_feed_state) > 0 OR
+      (SELECT MAX(acknowledged_id) FROM market_alert_delivery_cursors) > 0 OR
+      (SELECT imported_id FROM shared_alert_metric_import_state) > 0 OR
+      EXISTS (SELECT 1 FROM market_legacy_imports) OR
+      (SELECT seq FROM sqlite_sequence WHERE name='alert_metric_observations') !=
+        (SELECT count(*) FROM alert_metric_observations)`).get();
+}
+
+function restoreFreshFirsts(db: Database.Database): void {
+  const candidates = db.prepare(`WITH events AS (
+    SELECT ca, chain, value, response_at, id,
+      CASE WHEN json_valid(snapshot_json) THEN snapshot_json ->> '$.freshSource' END AS source
+    FROM alert_metric_observations WHERE metric='fresh' AND origin='market'
+  ), ranked AS (
+    SELECT *, ROW_NUMBER() OVER (PARTITION BY ca, chain, source ORDER BY id) AS ordinal,
+      MIN(CASE WHEN source IS NULL OR source NOT IN ('nansen','gmgn','solanaFw','evmFw') THEN id END)
+        OVER (PARTITION BY ca,chain) AS ambiguous_id FROM events
+  ) SELECT ca, chain, source, value, response_at FROM ranked
+    WHERE ordinal=1 AND source IN ('nansen','gmgn','solanaFw','evmFw') AND (ambiguous_id IS NULL OR ambiguous_id > id)`);
+  const nansen = db.prepare('SELECT fresh_history_json FROM token_state WHERE ca=? AND chain=?').pluck();
+  const cache = db.prepare('SELECT response_json FROM metric_poll_cache WHERE ca=? AND chain=? AND kind=?').pluck();
+  const put = db.prepare(PUT_FRESH_FIRST);
+  for (const row of candidates.all() as { ca: string; chain: string; source: FreshSource; value: number; response_at: number }[]) {
+    const { ca, chain, source, value, response_at: at } = row;
+    if (!Number.isSafeInteger(at) || at <= 0 || !Number.isFinite(value) || value < 0 || value > 100) continue;
+    const raw = source === 'nansen' ? nansen.get(ca, chain) : cache.get(ca, chain, source === 'gmgn' ? 'gmgnFw' : source);
+    if (typeof raw !== 'string') continue;
+    let data;
+    try { data = JSON.parse(raw); } catch { continue; }
+    // Older Solana payloads marked a partial only at the root; do not promote its unmarked tail.
+    if (source === 'solanaFw' && data?.ageUpperPct === undefined && (data?.unresolvedSupplyPct ?? 0) !== 0) continue;
+    const history = source === 'nansen' ? data : data?.history;
+    const estimates = source === 'solanaFw' ? data?.estimatedHistory ?? [] : [];
+    if (!Array.isArray(history) || !Array.isArray(estimates) || history.length + estimates.length >= (source === 'nansen' ? 256 : 336)) continue;
+    const first = history[0];
+    if (first?.t !== at || first?.value !== value || first.supplyGapPct !== undefined || first.ageUpperPct !== undefined ||
+        first.ageLowerPct !== undefined || first.assumed30dSupplyPct !== undefined || (first.unresolvedSupplyPct ?? 0) !== 0 ||
+        (source === 'evmFw' && first.publishable !== true)) continue;
+    put.run(ca, chain, source, value, at);
   }
+}
+
+function restoreFirstObservations(db: Database.Database): void {
+  // A later baseline row can come from a re-admission. Earlier baseline evidence is immutable,
+  // unlike the current chart buckets, and remains usable until its own retention expires.
+  const put = db.prepare(PUT_T100_FIRST);
+  for (const row of db.prepare(`SELECT ca, chain, received_at AS t, payload_json ->> '$.drawdown.multiple' AS value
+    FROM t100_fetch_evidence WHERE status='baseline' AND json_valid(payload_json)
+      AND json_type(payload_json, '$.drawdown.multiple') IN ('integer','real') ORDER BY received_at`).all() as (MeasuredPoint & { ca: string; chain: string })[]) {
+    if (Number.isSafeInteger(row.t) && row.t > 0 && Number.isFinite(row.value) && row.value > 0) put.run(row.ca, row.chain, row.value, row.t);
+  }
+  if (hasCompleteLocalFeed(db)) {
+    restoreT100FeedFirsts(db);
+    restoreFreshFirsts(db);
+  }
+  // Correct only still-pending snapshots, never replay acknowledged events or use a future reading.
+  db.exec(`UPDATE alert_metric_observations AS a SET snapshot_json=json_set(a.snapshot_json,
+      '$.freshFirst', f.first_pct, '$.firstObservedAt', f.recorded_at)
+    FROM fresh_first_observations AS f WHERE a.ca=f.ca AND a.chain=f.chain AND a.metric='fresh'
+      AND json_valid(a.snapshot_json) AND a.snapshot_json ->> '$.freshSource'=f.source AND f.recorded_at<=a.response_at;
+    UPDATE alert_metric_observations AS a SET snapshot_json=json_set(a.snapshot_json,
+      '$.t100First', f.first_multiple, '$.firstObservedAt', f.recorded_at)
+    FROM t100_first_observations AS f WHERE a.ca=f.ca AND a.chain=f.chain AND a.metric='t100'
+      AND json_valid(a.snapshot_json) AND f.recorded_at<=a.response_at;`);
+}
+
+function restoreT100FeedFirsts(db: Database.Database): void {
+  const firstRows = db.prepare(`WITH samples AS (
+    SELECT ca,chain,value,response_at AS t,snapshot_json,ROW_NUMBER() OVER (PARTITION BY ca,chain ORDER BY id) AS n
+    FROM alert_metric_observations WHERE origin='market' AND metric='t100' AND value>0
+  ) SELECT ca,chain,value,t FROM samples WHERE n=1 AND json_valid(snapshot_json)
+    AND COALESCE(snapshot_json ->> '$.t100First', value)=value AND snapshot_json ->> '$.t100Previous' IS NULL`).all() as
+    (MeasuredPoint & { ca: string; chain: string })[];
+  const history = db.prepare(`SELECT s.t100_history_json, f.first_multiple AS value, f.recorded_at AS t FROM token_state s
+    LEFT JOIN t100_first_observations f USING(ca,chain) WHERE s.ca=? AND s.chain=?`);
+  const put = db.prepare(PUT_T100_FIRST);
+  for (const { ca, chain, t, value } of firstRows) {
+    const row = history.get(ca, chain) as { t100_history_json: string | null; value: number | null; t: number | null } | undefined;
+    if (!row) continue;
+    const first = earliestT100Observation(db, ca, chain, row.t100_history_json,
+      row.value === null || row.t === null ? undefined : { t: row.t, value: row.value });
+    if (first?.t === t && first.value === value) put.run(ca, chain, value, t);
+  }
+}
+
+function earliestT100Observation(db: Database.Database, ca: string, chain: string, raw: string | null, stored?: MeasuredPoint): MeasuredPoint | undefined {
+  if (raw === null) return;
+  let history: unknown;
+  try { history = JSON.parse(raw); } catch { return; }
+  // Older collectors capped this array at 256; a full window cannot establish an original first.
+  if (!Array.isArray(history) || history.length >= 256) return;
+  let first: MeasuredPoint | undefined;
+  for (const point of history) {
+    if (!Number.isSafeInteger(point?.t) || point.t <= 0) return; // Undated history cannot establish ordering.
+    if (Number.isFinite(point.value) && point.value > 0 && (!first || point.t < first.t)) first = point;
+  }
+  if (!first || (stored && first.t >= stored.t)) return;
+  // On old releases recorded_at could be insertion time rather than measurement time. If the
+  // original value is absent from this window, an earlier wall clock does not supersede it.
+  if (stored && first.value !== stored.value && !history.some(p => p.t === stored.t && p.value === stored.value)) return;
+  // An existing gate marked this as a subsequent/revised observation, or an older measurement
+  // is known even though the chart no longer includes it. Neither is proof of a first point.
+  if (db.prepare(`SELECT 1 FROM t100_fetch_evidence WHERE ca=? AND chain=? AND received_at<=?
+    AND (received_at<? OR status!='baseline') LIMIT 1`).get(ca, chain, first.t, first.t)) return;
+  return first;
+}
+
+function measuredFirst(db: Database.Database, ca: string, chain: Chain, metric: 't100' | FreshSource, point: MeasuredPoint): MeasuredPoint {
+  const t100 = metric === 't100';
+  const stored = t100
+    ? db.prepare('SELECT first_multiple AS value, recorded_at AS t FROM t100_first_observations WHERE ca=? AND chain=?').get(ca, chain)
+    : db.prepare('SELECT first_pct AS value, recorded_at AS t FROM fresh_first_observations WHERE ca=? AND chain=? AND source=?').get(ca, chain, metric);
+  const first = stored as MeasuredPoint | undefined;
+  if (first && first.t <= point.t) return first;
+  if (t100) db.prepare(PUT_T100_FIRST).run(ca, chain, point.value, point.t);
+  else db.prepare(PUT_FRESH_FIRST).run(ca, chain, metric, point.value, point.t);
+  return point;
+}
+
+/** Market measurements are shared; wallet ownership is local to the consuming instance. */
+function alertTrackedHoldingPct(db: Database.Database, ca: string, chain: Chain, supply: number | null): number | null {
+  if (supply === null) return null; // No token state.
+  if (supply <= 0) return 0;
+  const amount = db.prepare(`
+    SELECT COALESCE(SUM(s.token_amount), 0)
+    FROM wallet_token_state s
+    JOIN wallets w ON w.id = s.wallet_id AND w.tracking_active = 1
+    WHERE s.ca = ? AND s.chain = ?
+      AND EXISTS (
+        SELECT 1 FROM wallet_trades t
+        WHERE t.wallet_id = s.wallet_id AND t.ca = s.ca AND t.chain = s.chain
+          AND t.side = 'buy' AND t.source = 'watch'
+      )
+  `).pluck().get(ca, chain) as number;
+  return (amount / supply) * 100;
 }
 
 export function appendAlertMetricObservation(
@@ -2095,12 +2407,12 @@ export function appendAlertMetricObservation(
   responseAt: number,
   trackerBuyer?: { name: string; address?: string },
   forcedOrigin?: AlertOrigin,
-  freshSource?: AlertMetricSnapshot['freshSource'],
+  context?: Pick<AlertMetricSnapshot, 'freshSource' | 't100Previous' | 't100HistoryWarning'>,
 ): void {
   const canonical = canonicalCa(ca, chain);
   const state = db.prepare(`
     SELECT symbol, market_cap, market_cap_history_json, supply, holders, nansen_holders,
-           nansen_fresh_pct, t100_multiple, t100_history_json, genesis_bal
+           nansen_fresh_pct, t100_multiple, genesis_bal
     FROM token_state WHERE ca = ? AND chain = ?
   `).get(canonical, chain) as {
     symbol: string | null;
@@ -2111,20 +2423,8 @@ export function appendAlertMetricObservation(
     nansen_holders: number | null;
     nansen_fresh_pct: number | null;
     t100_multiple: number | null;
-    t100_history_json: string | null;
     genesis_bal: number | null;
   } | undefined;
-  const holdings = db.prepare(`
-    SELECT COALESCE(SUM(s.token_amount), 0) AS amount
-    FROM wallet_token_state s
-    JOIN wallets w ON w.id = s.wallet_id AND w.tracking_active = 1
-    WHERE s.ca = ? AND s.chain = ?
-      AND EXISTS (
-        SELECT 1 FROM wallet_trades t
-        WHERE t.wallet_id = s.wallet_id AND t.ca = s.ca AND t.chain = s.chain
-          AND t.side = 'buy' AND t.source = 'watch'
-      )
-  `).get(canonical, chain) as { amount: number };
   let marketCapAt: number | null = null;
   if (state?.market_cap != null && state.market_cap_history_json !== null) {
     try {
@@ -2144,21 +2444,14 @@ export function appendAlertMetricObservation(
     : state?.nansen_holders != null && state.nansen_holders > 0
       ? state.nansen_holders
       : null;
-  const firstT100Row = metric === 't100'
-    ? db.prepare(
-      'SELECT first_multiple FROM t100_first_observations WHERE ca = ? AND chain = ?',
-    ).get(canonical, chain) as { first_multiple: number } | undefined
-    : undefined;
-  const firstT100 = metric === 't100'
-    ? firstT100Row?.first_multiple ??
-      earliestT100Multiple(state?.t100_history_json ?? null) ??
-      (Number.isFinite(value) && value > 0 ? value : null)
-    : null;
-  if (firstT100 !== null && firstT100Row === undefined) {
-    db.prepare(`
-      INSERT OR IGNORE INTO t100_first_observations (ca, chain, first_multiple, recorded_at)
-      VALUES (?, ?, ?, ?)
-    `).run(canonical, chain, firstT100, Date.now());
+  let baseline: Pick<AlertMetricSnapshot, 't100First' | 'freshFirst' | 'firstObservedAt'> | undefined;
+  if (metric === 't100' && Number.isFinite(value) && value > 0 && Number.isSafeInteger(responseAt) && responseAt > 0) {
+    const first = measuredFirst(db, canonical, chain, 't100', { t: responseAt, value });
+    baseline = { t100First: first.value, firstObservedAt: first.t };
+  } else if (metric === 'fresh' && context?.freshSource && Number.isSafeInteger(responseAt) && responseAt > 0 &&
+      Number.isFinite(value) && value >= 0 && value <= 100) {
+    const first = measuredFirst(db, canonical, chain, context.freshSource, { t: responseAt, value });
+    baseline = { freshFirst: first.value, firstObservedAt: first.t };
   }
   const snapshot: AlertMetricSnapshot = {
     capturedAt: Date.now(),
@@ -2166,16 +2459,12 @@ export function appendAlertMetricObservation(
     marketCap: state?.market_cap ?? null,
     marketCapAt,
     freshPct: metric === 'fresh' ? value : state?.nansen_fresh_pct ?? null,
-    ...(freshSource === undefined ? {} : { freshSource }),
+    ...context,
     t100Multiple: metric === 't100' ? value : state?.t100_multiple ?? null,
     ...(holderCount === null ? {} : { holders: holderCount }),
-    ...(firstT100 === null ? {} : { t100First: firstT100 }),
+    ...baseline,
     lf: state?.genesis_bal ?? null,
-    trackedHoldingPct: state === undefined
-      ? null
-      : state.supply != null && state.supply > 0
-        ? (holdings.amount / state.supply) * 100
-        : 0,
+    trackedHoldingPct: alertTrackedHoldingPct(db, canonical, chain, state ? state.supply ?? 0 : null),
     ...(((metric === 'trackerBuy' || metric === 'trackerSell') && trackerBuyer)
       ? {
         trackerBuyer: {
@@ -2251,10 +2540,11 @@ export function importSharedAlertMetricObservations(limit = 500): number {
       'SELECT imported_id FROM shared_alert_metric_import_state WHERE singleton = 1',
     ).get() as { imported_id: number };
     const rows = db.prepare(`
-      SELECT id, ca, chain, metric, value, response_at,
-             json_extract(snapshot_json, '$.freshSource') AS fresh_source
-      FROM market_data.alert_metric_observations
-      WHERE id > ? ORDER BY id LIMIT ?
+      SELECT a.id, a.ca, a.chain, a.metric, a.value, a.response_at, a.snapshot_json,
+             CASE WHEN s.ca IS NOT NULL THEN COALESCE(s.supply, 0) END AS supply
+      FROM market_data.alert_metric_observations a
+      LEFT JOIN market_data.token_state s ON s.ca = a.ca AND s.chain = a.chain
+      WHERE a.id > ? ORDER BY a.id LIMIT ?
     `).all(cursor.imported_id, limit) as {
       id: number;
       ca: string;
@@ -2262,18 +2552,45 @@ export function importSharedAlertMetricObservations(limit = 500): number {
       metric: string;
       value: number;
       response_at: number;
-      fresh_source: unknown;
+      snapshot_json: string;
+      supply: number | null;
     }[];
     const last = rows.at(-1);
     if (last === undefined) return 0;
+    // Keep capture-time MC/holders/warnings unchanged. Holdings are instance-local;
+    // a dated local first can precede the market collector's first for the same source.
+    const insert = db.prepare(`INSERT INTO alert_metric_observations
+      (ca, chain, metric, value, response_at, snapshot_json, origin)
+      VALUES (?, ?, ?, ?, ?, ?, 'market')`);
+    const seedFirst = db.prepare(`INSERT INTO t100_first_observations (ca, chain, first_multiple, recorded_at)
+      SELECT ca, chain, first_multiple, recorded_at FROM market_data.t100_first_observations WHERE ca = ? AND chain = ?
+      ON CONFLICT(ca, chain) DO UPDATE SET first_multiple=excluded.first_multiple, recorded_at=excluded.recorded_at
+      WHERE excluded.recorded_at < recorded_at`);
+    // An older gateway may not have a FW-first table. Only accept its explicitly dated capture-time proof.
+    const seedFresh = db.prepare(PUT_FRESH_FIRST);
+    const localT100 = db.prepare('SELECT first_multiple AS value, recorded_at AS t FROM t100_first_observations WHERE ca=? AND chain=?');
+    const localFresh = db.prepare('SELECT first_pct AS value, recorded_at AS t FROM fresh_first_observations WHERE ca=? AND chain=? AND source=?');
     let imported = 0;
     for (const row of rows) {
       if ((row.metric !== 'fresh' && row.metric !== 't100') ||
           !CHAINS.includes(row.chain as Chain) || !Number.isFinite(row.value)) continue;
-      appendAlertMetricObservation(
-        db, row.ca, row.chain as Chain, row.metric, row.value, row.response_at,
-        undefined, undefined, row.metric === 'fresh' && row.fresh_source === 'gmgn' ? 'gmgn' : undefined,
-      );
+      const snap = JSON.parse(row.snapshot_json) as AlertMetricSnapshot;
+      const { freshSource: source, freshFirst: pct, firstObservedAt: at } = snap;
+      let anchor: MeasuredPoint | undefined;
+      if (row.metric === 't100') {
+        seedFirst.run(row.ca, row.chain);
+        anchor = localT100.get(row.ca, row.chain) as MeasuredPoint | undefined;
+      } else if (source === 'nansen' || source === 'gmgn' || source === 'solanaFw' || source === 'evmFw') {
+        if (typeof pct === 'number' && Number.isFinite(pct) && pct >= 0 && pct <= 100 &&
+            typeof at === 'number' && Number.isSafeInteger(at) && at > 0 && at <= row.response_at) {
+          seedFresh.run(row.ca, row.chain, source, pct, at);
+        }
+        anchor = localFresh.get(row.ca, row.chain, source) as MeasuredPoint | undefined;
+      }
+      const earlier = anchor && anchor.t <= row.response_at && (at === undefined || anchor.t < at)
+        ? { [row.metric === 'fresh' ? 'freshFirst' : 't100First']: anchor.value, firstObservedAt: anchor.t } : {};
+      insert.run(row.ca, row.chain, row.metric, row.value, row.response_at, JSON.stringify({ ...snap, ...earlier,
+        trackedHoldingPct: alertTrackedHoldingPct(db, row.ca, row.chain as Chain, row.supply) }));
       imported++;
     }
     db.prepare(
@@ -2990,6 +3307,39 @@ export function listFomoWalletsForUser(fomoUserId: string, chain: Chain): FomoUs
     .all(fomoUserId, chain) as FomoUserWalletRow[];
 }
 
+type FomoWalletLink = Pick<FomoUserWalletRow, 'chain' | 'address'>;
+
+function fomoUserExists(id: string): boolean {
+  return !!getDb().prepare('SELECT 1 FROM fomo_users WHERE id = ?').get(id);
+}
+
+function listFomoWalletLinks(id: string): FomoWalletLink[] {
+  return getDb().prepare('SELECT chain, address FROM fomo_user_wallets WHERE fomo_user_id = ? ORDER BY chain, address')
+    .all(id) as FomoWalletLink[];
+}
+
+export function getFomoWalletLinks(id: string): FomoWalletLink[] | undefined {
+  const links = listFomoWalletLinks(id);
+  return links.length || fomoUserExists(id) ? links : undefined;
+}
+
+export function addManualFomoWalletLink(id: string, { chain, address }: FomoWalletLink): FomoWalletLink[] | 'conflict' | undefined {
+  const db = getDb();
+  // Take the write lock before checking either source of ownership: concurrent
+  // manual requests must not both see an unclaimed wallet and link it.
+  return db.transaction(() => {
+    if (!fomoUserExists(id)) return undefined;
+    const canonical = canonicalCa(address, chain);
+    const primaryMatch = chain === 'sol' ? 'trim(wallet_solana) = ?' : 'lower(trim(wallet_evm)) = ?';
+    const other = db.prepare(`SELECT 1 FROM fomo_user_wallets WHERE chain = ? AND address = ? AND fomo_user_id <> ?
+      UNION ALL SELECT 1 FROM fomo_users WHERE ${primaryMatch} AND id <> ? LIMIT 1`)
+      .get(chain, canonical, id, canonical, id);
+    if (other) return 'conflict' as const;
+    insertFomoUserWallet({ fomo_user_id: id, chain, address: canonical, source: 'manual' });
+    return listFomoWalletLinks(id);
+  }).immediate();
+}
+
 
 
 export interface FomoHoldingInput {
@@ -3051,8 +3401,9 @@ export function upsertFomoPosition(input: FomoPositionInput): void {
   const db = getDb();
   db.prepare(
     `INSERT INTO fomo_positions (fomo_user_id, ca, chain, trade_id, status, amount, cost_basis_usd,
-                                 avg_entry_price, price_usd, realized_pnl_usd, unrealized_pnl_usd, fetched_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                                 avg_entry_price, price_usd, realized_pnl_usd, unrealized_pnl_usd, fetched_at, ever_positive)
+     VALUES (@fomo_user_id, @ca, @chain, @trade_id, @status, @amount, @cost_basis_usd, @avg_entry_price,
+             @price_usd, @realized_pnl_usd, @unrealized_pnl_usd, @fetched_at, COALESCE(@amount > 0, 0))
      ON CONFLICT(fomo_user_id, ca, chain) DO UPDATE SET
        trade_id = COALESCE(excluded.trade_id, fomo_positions.trade_id),
        status = COALESCE(excluded.status, fomo_positions.status),
@@ -3062,6 +3413,7 @@ export function upsertFomoPosition(input: FomoPositionInput): void {
        price_usd = COALESCE(excluded.price_usd, fomo_positions.price_usd),
        realized_pnl_usd = COALESCE(excluded.realized_pnl_usd, fomo_positions.realized_pnl_usd),
        unrealized_pnl_usd = COALESCE(excluded.unrealized_pnl_usd, fomo_positions.unrealized_pnl_usd),
+       ever_positive = MAX(fomo_positions.ever_positive, COALESCE(fomo_positions.amount > 0, 0), excluded.ever_positive),
        fetched_at = CASE WHEN COALESCE(excluded.trade_id, fomo_positions.trade_id) IS NOT fomo_positions.trade_id
                            OR COALESCE(excluded.status, fomo_positions.status) IS NOT fomo_positions.status
                            OR COALESCE(excluded.amount, fomo_positions.amount) IS NOT fomo_positions.amount
@@ -3079,20 +3431,7 @@ export function upsertFomoPosition(input: FomoPositionInput): void {
         OR COALESCE(excluded.price_usd, fomo_positions.price_usd) IS NOT fomo_positions.price_usd
         OR COALESCE(excluded.realized_pnl_usd, fomo_positions.realized_pnl_usd) IS NOT fomo_positions.realized_pnl_usd
         OR COALESCE(excluded.unrealized_pnl_usd, fomo_positions.unrealized_pnl_usd) IS NOT fomo_positions.unrealized_pnl_usd`,
-  ).run(
-    input.fomo_user_id,
-    canonicalCa(input.ca, input.chain),
-    input.chain,
-    input.trade_id,
-    input.status,
-    input.amount,
-    input.cost_basis_usd,
-    input.avg_entry_price,
-    input.price_usd,
-    input.realized_pnl_usd,
-    input.unrealized_pnl_usd,
-    input.fetched_at,
-  );
+  ).run({ ...input, ca: canonicalCa(input.ca, input.chain) });
   if (input.amount != null && input.amount > 0) {
     clearZeroHolding('fomo', input.fomo_user_id, input.ca, input.chain);
   } else if ((input.amount != null && input.amount <= 0) || input.status === 'closed') {
@@ -3157,7 +3496,7 @@ export function listFomoBalanceRefillUsers(now: number, limit = 4): FomoUserRow[
   })();
 }
 
-/** CAs the dashboard currently lists for one user, before the active-CAs filter. */
+/** Position refresh targets; zero/closed display-only members do not need another position read. */
 export function listFomoPositionTargets(fomoUserId: string, now = Date.now()): FomoPositionTarget[] {
   return getDb().prepare(
     `SELECT DISTINCT targets.ca, targets.chain
@@ -3241,6 +3580,14 @@ export function syncFomoPositionsSnapshot(
   run();
 }
 
+const UPSERT_FOMO_API_HOLDING_SQL = `
+  INSERT INTO fomo_api_holdings (fomo_user_id, ca, chain, amount, pct, captured_at, ever_positive)
+  VALUES (@fomo_user_id, @ca, @chain, @amount, @pct, @captured_at, @amount > 0)
+  ON CONFLICT(fomo_user_id, ca, chain) DO UPDATE SET
+    amount = excluded.amount, pct = excluded.pct, captured_at = excluded.captured_at,
+    ever_positive = MAX(fomo_api_holdings.ever_positive, fomo_api_holdings.amount > 0, excluded.ever_positive)
+`;
+
 /** Atomically persist a successful balance response and its per-pair measurements. */
 export function syncFomoApiBalancesSnapshot(
   fomoUserId: string,
@@ -3252,19 +3599,16 @@ export function syncFomoApiBalancesSnapshot(
   const db = getDb();
   db.transaction(() => {
     const tracked = new Set(listTrackedCasSinceSystemDeploy().map((row) => `${row.chain}:${row.address}`));
-    const upsert = db.prepare(`
-      INSERT INTO fomo_api_holdings (fomo_user_id, ca, chain, amount, pct, captured_at)
-      VALUES (?, ?, ?, ?, NULL, ?)
-      ON CONFLICT(fomo_user_id, ca, chain) DO UPDATE SET
-        amount = excluded.amount, pct = excluded.pct, captured_at = excluded.captured_at
-    `);
+    const upsert = db.prepare(UPSERT_FOMO_API_HOLDING_SQL);
+    const save = (ca: string, chain: Chain, amount: number) =>
+      upsert.run({ fomo_user_id: fomoUserId, ca, chain, amount, pct: null, captured_at: checkedAt });
     const observed = new Set<string>();
     for (const position of positions) {
       const ca = canonicalCa(position.ca, position.chain);
       const key = `${position.chain}:${ca}`;
       observed.add(key);
       if (position.amount === null || !tracked.has(key)) continue;
-      upsert.run(fomoUserId, ca, position.chain, position.amount, checkedAt);
+      save(ca, position.chain, position.amount);
     }
     // Missing positions use the caller's explicit zero-balance policy. Keep
     // them in the API snapshot table without recording a verified-close marker.
@@ -3272,7 +3616,7 @@ export function syncFomoApiBalancesSnapshot(
       const ca = canonicalCa(target.ca, target.chain);
       const key = `${target.chain}:${ca}`;
       if (!supportedChains.has(target.chain) || !tracked.has(key) || observed.has(key)) continue;
-      upsert.run(fomoUserId, ca, target.chain, 0, checkedAt);
+      save(ca, target.chain, 0);
     }
     upsertFomoApiBalanceSnapshot({
       fomo_user_id: fomoUserId,
@@ -3331,13 +3675,7 @@ export interface FomoApiHoldingInput {
 }
 
 export function upsertFomoApiHolding(input: FomoApiHoldingInput): void {
-  getDb().prepare(`
-    INSERT INTO fomo_api_holdings (fomo_user_id, ca, chain, amount, pct, captured_at)
-    VALUES (?, ?, ?, ?, ?, ?)
-    ON CONFLICT(fomo_user_id, ca, chain) DO UPDATE SET
-      amount = excluded.amount, pct = excluded.pct, captured_at = excluded.captured_at
-  `).run(input.fomo_user_id, canonicalCa(input.ca, input.chain), input.chain,
-    input.amount, input.pct, input.captured_at);
+  getDb().prepare(UPSERT_FOMO_API_HOLDING_SQL).run({ ...input, ca: canonicalCa(input.ca, input.chain) });
   if (input.amount > 0) clearZeroHolding('fomo', input.fomo_user_id, input.ca, input.chain);
   else recordZeroHolding('fomo', input.fomo_user_id, input.ca, input.chain, input.captured_at);
 }
@@ -3442,6 +3780,28 @@ export function getFomoApiRequestState(
     .get(fomoUserId, endpoint) as FomoApiRequestState | undefined;
 }
 
+export function listFomoApiRequestStates(
+  endpoint: FomoApiRequestEndpoint,
+): Map<string, FomoApiRequestState> {
+  const rows = getDb()
+    .prepare('SELECT * FROM fomo_api_request_state WHERE endpoint = ?')
+    .all(endpoint) as FomoApiRequestState[];
+  return new Map(rows.map((row) => [row.fomo_user_id, row]));
+}
+
+export function listFomoLatestTradeTimestamps(): Map<string, number> {
+  const rows = getDb()
+    .prepare('SELECT fomo_user_id, MAX(ts) AS last_ts FROM fomo_trades GROUP BY fomo_user_id')
+    .all() as Array<{ fomo_user_id: string; last_ts: number | null }>;
+  const map = new Map<string, number>();
+  for (const row of rows) {
+    if (typeof row.last_ts === 'number' && Number.isFinite(row.last_ts)) {
+      map.set(row.fomo_user_id, row.last_ts);
+    }
+  }
+  return map;
+}
+
 export function saveFomoApiRequestState(input: FomoApiRequestState): void {
   getDb().prepare(`
     INSERT INTO fomo_api_request_state
@@ -3475,6 +3835,54 @@ const SEED_WALLETS: WalletInput[] = [
   { address: 'Cw2Rn9tV5jK3xQ7mL1sP8dF4gZ6hB3yA9cN2eU7vT5wM', name: 'CT08', tags: ['fresh-wallet'], chain: 'sol', source: 'nansen' },
 ];
 
+export interface WalletAgeEntry {
+  address: string;
+  firstTxMs: number | null;
+  established: boolean;
+}
+
+/** Loads cached wallet-age results (immutable firstTxMs or established=true) by address. */
+export function getWalletAges(addresses: string[]): Map<string, WalletAgeEntry> {
+  const result = new Map<string, WalletAgeEntry>();
+  if (addresses.length === 0) return result;
+  const db = getDb();
+  for (let i = 0; i < addresses.length; i += 500) {
+    const chunk = addresses.slice(i, i + 500);
+    const placeholders = chunk.map(() => '?').join(',');
+    const rows = db.prepare(
+      `SELECT address, first_tx_ms, established FROM wallet_age WHERE address IN (${placeholders})`,
+    ).all(...chunk) as { address: string; first_tx_ms: number | null; established: number }[];
+    for (const row of rows) {
+      result.set(row.address, {
+        address: row.address,
+        firstTxMs: row.first_tx_ms,
+        established: row.established === 1,
+      });
+    }
+  }
+  return result;
+}
+
+/** Persists resolved wallet-age results (firstTxMs or established=true) into SQLite. */
+export function saveWalletAges(entries: WalletAgeEntry[], now: number): void {
+  if (entries.length === 0) return;
+  const db = getDb();
+  const stmt = db.prepare(`
+    INSERT INTO wallet_age (address, first_tx_ms, established, updated_at)
+    VALUES (?, ?, ?, ?)
+    ON CONFLICT(address) DO UPDATE SET
+      first_tx_ms = COALESCE(excluded.first_tx_ms, wallet_age.first_tx_ms),
+      established = MAX(excluded.established, wallet_age.established),
+      updated_at = excluded.updated_at
+  `);
+  const run = db.transaction(() => {
+    for (const entry of entries) {
+      stmt.run(entry.address, entry.firstTxMs, entry.established ? 1 : 0, now);
+    }
+  });
+  run();
+}
+
 /**
  * Seeds demo data (8 wallets + 4 tracked CAs from MOCK_CA_POOL so the mock
  * provider's activity/balances correlate with tracked tokens). No-op outside
@@ -3494,4 +3902,15 @@ export function seedIfEmpty(): void {
     }
   });
   run();
+}
+
+/** Returns total and established wallet counts stored in `wallet_age`. */
+export function getWalletAgeStats(): { total: number; established: number } {
+  const row = getDb().prepare(
+    'SELECT COUNT(*) AS total, COALESCE(SUM(CASE WHEN established = 1 THEN 1 ELSE 0 END), 0) AS established FROM wallet_age',
+  ).get() as { total: number; established: number } | undefined;
+  return {
+    total: Number(row?.total ?? 0),
+    established: Number(row?.established ?? 0),
+  };
 }

@@ -6,7 +6,7 @@ import { after, before, test } from 'node:test';
 import assert from 'node:assert/strict';
 import type { Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
-import { getDb, getFomoApiRequestState, insertFomoTrade, insertFomoUser, open } from '../src/db.js';
+import { getDb, getFomoApiRequestState, insertFomoTrade, insertFomoUser, insertFomoUserWallet, open } from '../src/db.js';
 import { createApp } from '../src/api.js';
 import { createTestAuth, type TestAuth } from './auth-testkit.js';
 
@@ -119,6 +119,77 @@ test('GET /api/fomo-users: lists every user sorted by name', async () => {
   const names = res.json.map((u: { name: string }) => u.name);
   assert.deepEqual(names, names.slice().sort((a, b) => a.localeCompare(b)));
   assert.ok(names.includes('Alice') && names.includes('Zoe'));
+});
+
+test('linked wallets: POST adds without replacing links or primary fields and retries preserve provenance', async () => {
+  const user = insertFomoUser({ handle: '@linked', wallet_solana: 'primary-sol', wallet_evm: 'primary-evm' });
+  const path = `/api/fomo-users/${user.id}/wallets`;
+  const sol = { chain: 'sol' as const, address: '6UtY9iTZMQQ5QZVrbzFnNaJntV7oySm9k97mvwnuZcxr' };
+  const secondSol = { chain: 'sol', address: '11111111111111111111111111111111' };
+  const base = { chain: 'base', address: `0x${'ab'.repeat(20)}` };
+  assert.deepEqual(await req('GET', path), { status: 200, json: [] });
+  insertFomoUserWallet({ ...sol, fomo_user_id: user.id, source: 'chain', tx_hash: 'original-tx' });
+  assert.deepEqual(await req('POST', path, { body: sol }), { status: 200, json: [sol] });
+  assert.deepEqual(getDb().prepare('SELECT source, tx_hash FROM fomo_user_wallets WHERE fomo_user_id = ?').get(user.id),
+    { source: 'chain', tx_hash: 'original-tx' });
+  assert.deepEqual(await req('POST', path, { body: secondSol }), { status: 200, json: [secondSol, sol] });
+  const expected = { status: 200, json: [base, secondSol, sol] };
+  assert.deepEqual(await req('POST', path, { body: { ...base, address: `0x${'Ab'.repeat(20)}` } }), expected);
+  assert.deepEqual(await req('POST', path, { body: base }), expected);
+  assert.deepEqual(await req('GET', path, { token: await auth.signToken(auth.viewerEmail) }), expected);
+  assert.equal(rawRow(user.handle)?.wallet_solana, 'primary-sol');
+  assert.equal(rawRow(user.handle)?.wallet_evm, 'primary-evm');
+});
+
+test('linked wallets: conflicts respect the chain and never reassign the original wallet', async () => {
+  const owner = insertFomoUser({ handle: '@link-owner' });
+  const other = insertFomoUser({ handle: '@link-other' });
+  const address = `0x${'cd'.repeat(20)}`;
+  const wallet = { chain: 'eth' as const, address };
+  insertFomoUserWallet({ ...wallet, fomo_user_id: owner.id, source: 'chain' });
+  const path = `/api/fomo-users/${other.id}/wallets`;
+  const independent = { chain: 'bsc', address };
+  assert.deepEqual(await req('POST', path, { body: independent }), { status: 200, json: [independent] });
+  const conflict = await req('POST', path, { body: { ...wallet, address: `0x${'CD'.repeat(20)}` } });
+  assert.equal(conflict.status, 409);
+  assert.deepEqual((await req('GET', path)).json, [independent]);
+  assert.deepEqual((await req('GET', `/api/fomo-users/${owner.id}/wallets`)).json, [wallet]);
+});
+
+test('linked wallets: primary claims block another user, not their owner, with chain-specific casing', async () => {
+  const sol = '6UtY9iTZMQQ5QZVrbzFnNaJntV7oySm9k97mvwnuZcxs';
+  const mixedEvm = `0x${'Af'.repeat(20)}`;
+  const owner = insertFomoUser({ handle: '@primary-owner', wallet_solana: ` ${sol} `, wallet_evm: ` ${mixedEvm} ` });
+  const other = insertFomoUser({ handle: '@primary-other' });
+  const own = `/api/fomo-users/${owner.id}/wallets`;
+  const path = `/api/fomo-users/${other.id}/wallets`;
+  for (const chain of ['base', 'eth', 'bsc', 'robinhood']) {
+    assert.equal((await req('POST', path, { body: { chain, address: mixedEvm.toLowerCase() } })).status, 409);
+  }
+  const primary = { chain: 'sol', address: sol };
+  assert.equal((await req('POST', path, { body: primary })).status, 409);
+  assert.deepEqual(await req('GET', path), { status: 200, json: [] });
+  const caseDistinct = { ...primary, address: sol.replace('UtY', 'Uty') };
+  assert.deepEqual(await req('POST', path, { body: caseDistinct }), { status: 200, json: [caseDistinct] });
+  assert.deepEqual(await req('POST', own, { body: primary }), { status: 200, json: [primary] });
+  const eth = { chain: 'eth', address: mixedEvm.toLowerCase() };
+  assert.deepEqual(await req('POST', own, { body: eth }), { status: 200, json: [eth, primary] });
+});
+
+test('linked wallets: unknown users return 404 and invalid chain/address pairs cannot create links', async () => {
+  const user = insertFomoUser({ handle: '@link-validation' });
+  const path = `/api/fomo-users/${user.id}/wallets`;
+  const sol = '11111111111111111111111111111111';
+  const evm = `0x${'12'.repeat(20)}`;
+  for (const body of [[], {}, { chain: 'SOL', address: sol }, { chain: 'evm', address: evm },
+    { chain: 'sol', address: evm }, { chain: 'sol', address: '1'.repeat(33) }, { chain: 'eth', address: sol },
+    { chain: 'base', address: `0x${'z'.repeat(40)}` }, { chain: 'bsc', address: 42 }]) {
+    assert.equal((await req('POST', path, { body })).status, 400, JSON.stringify(body));
+  }
+  assert.deepEqual(await req('GET', path), { status: 200, json: [] });
+  const missing = '/api/fomo-users/no-such-user/wallets';
+  assert.equal((await req('GET', missing)).status, 404);
+  assert.equal((await req('POST', missing, { body: { chain: 'sol', address: sol } })).status, 404);
 });
 
 test('PATCH /api/fomo-users/:id: updates user_id/name/clan and returns the DTO', async () => {

@@ -6,6 +6,7 @@ import sys
 import tempfile
 import unittest
 import urllib.error
+from unittest.mock import patch
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
 from watchers.evm import delivery
@@ -51,7 +52,7 @@ class DeliveryTests(unittest.TestCase):
         delivery.configure(self.journal)
         self.body = {"wallet": "w", "ca": "c", "tx": "t", "ts": 1,
                      "side": "buy", "chain": "base", "block": 12,
-                     "blockHash": "secret-local", "amountUsd": 3}
+                     "blockHash": "secret-local", "amountUsd": 3, "provenance": "cursor"}
 
     def tearDown(self):
         delivery.configure(None)
@@ -111,6 +112,26 @@ class DeliveryTests(unittest.TestCase):
         self.assertTrue(self.journal.item["blocked"])
         self.assertEqual(self.journal.item["error"], "HTTP 400")
         self.assertEqual(self.journal.item["attempts"], 1)
+
+    def test_retry_rechecks_real_trade_age_without_changing_identity(self):
+        body = {**self.body, "ts": 100_000}
+        delivery.post_trade(body)
+        with patch.object(delivery.config, "http_json", side_effect=OSError("offline")) as send:
+            self.assertEqual(delivery.drain_once(now=101), 0)
+        fresh = send.call_args.args[1]
+        self.assertEqual(fresh["provenance"], "cursor")
+        self.assertEqual(self.journal.item["payload"], fresh)
+        delivery.configure(Journal(self.path))
+        with patch.object(delivery.config, "http_json", return_value={"inserted": 1}) as send:
+            self.assertEqual(delivery.drain_once(now=101 + delivery.MAX_RECENT_AGE_SECONDS), 1)
+        self.assertEqual(send.call_args.args[1], {**fresh, "provenance": "historical"})
+        self.assertIsNone(Journal(self.path).item)
+
+    def test_historical_discovery_is_never_promoted_even_when_timestamp_is_recent(self):
+        delivery.post_trade({**self.body, "ts": 100_000, "provenance": "historical"})
+        with patch.object(delivery.config, "http_json", return_value={"inserted": 1}) as send:
+            self.assertEqual(delivery.drain_once(now=101), 1)
+        self.assertEqual(send.call_args.args[1]["provenance"], "historical")
 
 
 if __name__ == "__main__":

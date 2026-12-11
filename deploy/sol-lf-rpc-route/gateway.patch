@@ -1,0 +1,332 @@
+--- a/src/gateway/app.ts
++++ b/src/gateway/app.ts
+@@ -12,7 +12,8 @@
+ import { log } from '../log.js';
+ import { snapshotRpcUsage } from '../providers/rpc-usage.js';
+ import { snapshotRpcKeys } from '../providers/rpc-key-inventory.js';
+-import { getSolanaFwStats } from '../solana-fw.js';
++import { getRpc, getSolanaFwStats } from '../solana-fw.js';
++import { mountLfRpc, type LfRpc } from './lf-rpc.js';
+ import { callerTokensFromConfig, requireCaller, type Caller, type CallerTokens } from './auth.js';
+ import { poolStatsOrNull, freshWalletPoolStatsOrNull } from './door.js';
+ import {
+@@ -63,6 +64,7 @@
+  * fields.
+  */
+ export interface GatewayAppDeps {
++  lfRpc?: LfRpc;
+   /** Token surface; defaults to the gateway's own env (config.ts, todo 6). */
+   tokens?: CallerTokens;
+   /** Dedicated token for the read-only monitor scrape; grants no gateway caller role. */
+@@ -249,6 +251,7 @@
+   // contract (todo 3) is `POST /v1/proxy`; without a wired upstream it falls
+   // through to the 404 below (the pre-todo-3 placeholder behavior).
+   app.use('/v1', requireCaller(tokens));
++  mountLfRpc(app, () => deps.lfRpc ?? getRpc());
+ 
+   // JSON body parser; a parse error becomes the contract's 400 denial (same as
+   // the /v1/proxy route). Shared by the provider POST routes.
+--- /dev/null
++++ b/src/gateway/lf-rpc.ts
+@@ -0,0 +1,65 @@
++import express, { type Express } from 'express';
++import { isSolanaAddress } from '../shared/chain.js';
++import { lfFailure, type LfRequest } from '../providers/solana-lf-rpc.js';
++import type { SolanaRpcClient } from '../providers/solana.js';
++
++export type LfRpc = Pick<SolanaRpcClient, 'readLfRpc'>;
++const record = (v: unknown): v is Record<string, unknown> => !!v && typeof v === 'object' && !Array.isArray(v);
++const keys = (v: Record<string, unknown>, ...allowed: string[]) => Object.keys(v).every(k => allowed.includes(k));
++const slot = (v: unknown): v is number => typeof v === 'number' && Number.isSafeInteger(v) && v >= 0;
++const finalized = (v: unknown): v is Record<string, unknown> => record(v) && v.commitment === 'finalized';
++const finalOnly = (v: unknown) => finalized(v) && keys(v, 'commitment');
++const alphabet = '123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz';
++function signature(v: unknown): boolean {
++  if (typeof v !== 'string' || v.length < 64 || v.length > 88) return false;
++  let n = 0n;
++  for (const ch of v) {
++    const digit = alphabet.indexOf(ch);
++    if (digit < 0) return false;
++    n = n * 58n + BigInt(digit);
++  }
++  const leading = v.match(/^1*/)?.[0].length ?? 0;
++  return leading + (n ? Math.ceil(n.toString(16).length / 2) : 0) === 64;
++}
++
++/** Exact bounded shapes sent by origin.py, reserve_history.py, reserve_discovery.py and slot_hint.py. */
++function validRequest(v: unknown): v is LfRequest {
++  if (!record(v) || !keys(v, 'jsonrpc', 'id', 'method', 'params') || v.jsonrpc !== '2.0' || v.id !== 1 || !Array.isArray(v.params)) return false;
++  const [arg, cfg, end] = v.params;
++  const len = v.params.length;
++  switch (v.method) {
++    case 'getSlot': return len === 1 && finalOnly(arg);
++    case 'getBlockTime': return len === 1 && slot(arg);
++    case 'getBlocks': return len === 3 && slot(arg) && slot(cfg) && cfg >= arg && cfg - arg <= 9 && finalOnly(end);
++    case 'getBlocksWithLimit': return len === 3 && slot(arg) && cfg === 1 && finalOnly(end);
++    case 'getTransaction': return len === 2 && signature(arg) && finalized(cfg) && cfg.encoding === 'jsonParsed' &&
++      cfg.maxSupportedTransactionVersion === 1 && keys(cfg, 'commitment', 'encoding', 'maxSupportedTransactionVersion');
++    case 'getBlock': return len === 2 && slot(arg) && finalized(cfg) && cfg.rewards === false && cfg.maxSupportedTransactionVersion === 1 &&
++      keys(cfg, 'commitment', 'rewards', 'maxSupportedTransactionVersion', 'transactionDetails', 'encoding') &&
++      (cfg.transactionDetails === 'signatures' ? cfg.encoding === undefined :
++        (cfg.transactionDetails === 'accounts' || cfg.transactionDetails === 'full') && cfg.encoding === 'jsonParsed');
++    case 'getSignaturesForAddress': return len === 2 && typeof arg === 'string' && isSolanaAddress(arg) && finalized(cfg) &&
++      keys(cfg, 'commitment', 'limit', 'before') && slot(cfg.limit) && cfg.limit > 0 && cfg.limit <= 100 &&
++      (cfg.before === undefined || signature(cfg.before));
++    default: return false;
++  }
++}
++
++/** Install after /v1 bearer authentication. No cache, no Nansen budget or provider fallback. */
++export function mountLfRpc(app: Express, client: () => LfRpc): void {
++  const parse = express.json({ limit: 2048, inflate: false });
++  app.post('/v1/solana/lf-rpc', (req, res) => {
++    if (req.caller !== 'a') { res.status(403).json({ error: 'forbidden' }); return; }
++    parse(req, res, (err?: unknown) => {
++      if (err || !validRequest(req.body)) { res.status(400).json({ error: 'bad_request' }); return; }
++      const disconnected = new AbortController();
++      res.once('close', () => disconnected.abort());
++      const run = async () => client().readLfRpc(req.body, disconnected.signal);
++      void run().catch(() => lfFailure(502)).then(reply => {
++        if (res.destroyed) return;
++        if (reply.retryAfter !== undefined) res.set('Retry-After', String(reply.retryAfter));
++        res.set('Cache-Control', 'no-store').status(reply.status).type('application/json').end(reply.body);
++      });
++    });
++  });
++}
+--- a/src/providers/rpc-usage.ts
++++ b/src/providers/rpc-usage.ts
+@@ -13,6 +13,9 @@
+   requests: number;
+   successes: number;
+   failures: number;
++  /** LF-only subsets of requests/successes; absent on credentials not used by LF. */
++  lfRequests?: number;
++  lfSuccesses?: number;
+   creditExhausted: number;
+   lastAt: number | null;
+   retiredUntil?: number | null;
+@@ -30,12 +33,14 @@
+ class RpcUsageCounter {
+   constructor(readonly value: RpcUsage, private readonly key: string) {}
+ 
+-  attempt(): void {
++  attempt(lf = false): void {
++    if (lf) this.value.lfRequests = (this.value.lfRequests ?? 0) + 1;
+     this.value.requests += 1;
+     this.value.lastAt = Date.now();
+   }
+ 
+-  outcome(success: boolean, creditExhausted = false): void {
++  outcome(success: boolean, creditExhausted = false, lf = false): void {
++    if (lf && success) this.value.lfSuccesses = (this.value.lfSuccesses ?? 0) + 1;
+     if (success) this.value.successes += 1;
+     else this.value.failures += 1;
+     if (creditExhausted) this.value.creditExhausted += 1;
+--- a/src/providers/solana-fw-control.ts
++++ b/src/providers/solana-fw-control.ts
+@@ -50,7 +50,7 @@
+ }
+ 
+ /** Cancel the actual response stream on expiry, independently of fetch forwarding the request signal after headers. */
+-export async function readFwBody(response: Response, signal: AbortSignal): Promise<string> {
++export async function readFwBody(response: Response, signal: AbortSignal, maxBytes = Infinity): Promise<string> {
+   if (!response.body) return '';
+   const reader = response.body.getReader();
+   // cancel() completes pending reads and tells Undici to destroy the connection. An already-errored stream can reject it.
+@@ -58,14 +58,20 @@
+   signal.addEventListener('abort', cancel, { once: true });
+   try {
+     if (signal.aborted) { cancel(); signal.throwIfAborted(); }
+-    const decoder = new TextDecoder();
++    let bytes = 0;
++    const decoder = new TextDecoder('utf-8', { fatal: Number.isFinite(maxBytes) });
+     let text = '';
+     for (;;) {
+       const { done, value } = await reader.read();
+       signal.throwIfAborted(); // a cancelled reader reports EOF, not a complete RPC response
+       if (done) return text + decoder.decode();
++      bytes += value.byteLength;
++      if (bytes > maxBytes) throw new SafeRpcError('solana rpc response too large');
+       text += decoder.decode(value, { stream: true });
+     }
++  } catch (err) {
++    cancel();
++    throw err;
+   } finally {
+     signal.removeEventListener('abort', cancel);
+     reader.releaseLock();
+--- /dev/null
++++ b/src/providers/solana-lf-rpc.ts
+@@ -0,0 +1,55 @@
++import { HttpError } from '../ratelimit/types.js';
++import { readFwBody } from './solana-fw-control.js';
++
++export type LfMethod = 'getSlot' | 'getBlockTime' | 'getBlocks' | 'getBlocksWithLimit' |
++  'getBlock' | 'getTransaction' | 'getSignaturesForAddress';
++export type LfRequest = { jsonrpc: '2.0'; id: 1; method: LfMethod; params: unknown[] };
++export type LfReply = { status: number; body: string; retryAfter?: number };
++
++export function lfFailure(status: number, retryAfter?: number, code = -32000): LfReply {
++  return { status, retryAfter, body: JSON.stringify({ jsonrpc: '2.0', id: 1,
++    error: { code, message: 'Solana RPC request failed' } }) };
++}
++
++/** Let the shared limiter arm its ordinary 429 gate, without retrying or losing the RPC code. */
++export class LfThrottle extends HttpError {
++  constructor(readonly reply: LfReply) { super(429, String(reply.retryAfter ?? 30), 'solana rpc rate limited'); }
++}
++
++function delaySeconds(header: string | null): number | undefined {
++  if (!header) return undefined;
++  const delay = /^\d+$/.test(header) ? Number(header) :
++    /^[A-Za-z]{3}, /.test(header) ? Math.ceil((Date.parse(header) - Date.now()) / 1000) : NaN;
++  return Number.isSafeInteger(delay) && delay >= 0 && delay <= 8_000_000_000_000 ? Math.max(1, delay) : undefined;
++}
++
++// Same decoded body ceiling as watchers/sol_lf/transport.py. Error pages never require a block-sized allocation.
++const MAX_BODY = 32 * 1024 * 1024;
++export type LfWire = { status: number; ok: boolean; text: string; json: unknown; retryAfter?: number };
++export async function readLfWire(url: string, payload: LfRequest, signal: AbortSignal): Promise<LfWire> {
++  const res = await fetch(url, { method: 'POST', headers: { 'content-type': 'application/json' },
++    body: JSON.stringify(payload), redirect: 'error', signal });
++  const retryAfter = delaySeconds(res.headers.get('retry-after'));
++  const text = await readFwBody(res, signal, res.ok ? MAX_BODY : 64 * 1024).catch((err: unknown) => {
++    // A broken or oversized error page must not turn a known 429 into an ungated network error.
++    if (res.ok) throw err;
++    return '';
++  });
++  let json: unknown;
++  try { json = JSON.parse(text); } catch { /* Non-JSON upstream errors are never forwarded. */ }
++  return { status: res.status, ok: res.ok, text, json, retryAfter };
++}
++
++/** Validate the envelope, but never reserialize a result: u64 lamports can exceed JS integer precision. */
++export function lfWireReply(wire: LfWire): { reply: LfReply; success: boolean; code?: number } {
++  const { json, status, retryAfter } = wire;
++  const obj = json && typeof json === 'object' && !Array.isArray(json) ? json as Record<string, unknown> : null;
++  const valid = obj?.jsonrpc === '2.0' && obj.id === 1;
++  if (wire.ok && valid && 'result' in obj && Object.keys(obj).length === 3) {
++    return { reply: { status: 200, body: wire.text }, success: true };
++  }
++  const err = valid && !('result' in obj) && obj.error && typeof obj.error === 'object' ? obj.error : null;
++  const code = err && 'code' in err && typeof err.code === 'number' && Number.isSafeInteger(err.code) ? err.code : undefined;
++  const safeStatus = wire.ok && code !== undefined ? 200 : [400, 413, 429, 500, 502, 503, 504, 529].includes(status) ? status : 502;
++  return { reply: lfFailure(safeStatus, retryAfter, code), success: false, code };
++}
+--- a/src/providers/solana.ts
++++ b/src/providers/solana.ts
+@@ -27,6 +27,7 @@
+ import { providerRequestCache } from './request-cache.js';
+ import { hasRegisteredRpcKey, syncRpcEndpoints, type RpcSource, type TrackedRpcEndpoint } from './rpc-usage.js';
+ import { firstFwRead, fwRequestTimeout, fwTimeLeft, HolderSlotNotReached, readFwBody, SafeRpcError, SharedFwAdmissionError, SolanaFwBudgetError, type SolanaFwBudget } from './solana-fw-control.js';
++import { lfFailure, LfThrottle, lfWireReply, readLfWire, type LfRequest, type LfReply, type LfWire } from './solana-lf-rpc.js';
+ import {
+   parseFwEnvelope, parseFwHolderPage, parseFwMint, SPL_TOKEN_PROGRAM_ID, TOKEN_2022_PROGRAM_ID,
+   type FwHolderPage, type FwMint,
+@@ -266,6 +267,7 @@
+   private readonly requestCache = providerRequestCache;
+   private cacheScope: string;
+   private endpointCursor = 0;
++  private lfCursor = 0;
+   private readonly mintEndpoint = new WeakMap<FwMint, TrackedRpcEndpoint>();
+   private lastRefreshAt = 0;
+ 
+@@ -427,16 +429,78 @@
+       waitForGate: fw.method !== undefined && budget !== undefined,
+       retry: fw.onSingleSend ? false as const : undefined,
+     } : { priority: 1 as const };
+-    return limiters.run('solana-rpc', opts, async () => {
+-      // Recheck on wire dispatch: the endpoint was selected before queueing.
+-      const gate = creditGates.get(endpoint.keyId);
+-      if (!gate) return this.send(endpoint, payload, fw);
+-      if (gate.until > Date.now() || gate.probing) throw new SafeRpcError('solana rpc credit exhausted (endpoint cooling)');
+-      gate.probing = true;
+-      try { return await this.send(endpoint, payload, fw); } finally { gate.probing = false; }
+-    });
++    return limiters.run('solana-rpc', opts, () => this.withCreditGate(endpoint, () => this.send(endpoint, payload, fw)));
+   }
+ 
++  private async withCreditGate<T>(endpoint: TrackedRpcEndpoint, send: () => Promise<T>): Promise<T> {
++    const gate = creditGates.get(endpoint.keyId);
++    if (!gate) return send();
++    if (gate.until > Date.now() || gate.probing) throw new SafeRpcError('solana rpc credit exhausted (endpoint cooling)');
++    gate.probing = true;
++    try { return await send(); } finally { gate.probing = false; }
++  }
++
++  /** Choose at dispatch, never while queueing. An LF debit can issue at most one physical POST. */
++  async readLfRpc(payload: LfRequest, signal: AbortSignal): Promise<LfReply> {
++    const budget = { signal, deadlineAt: Date.now() + Math.min(this.timeoutMs, 11_000) };
++    try {
++      return await limiters.run('solana-rpc', { ...budget, priority: 2, retry: false }, async () => {
++        this.refreshEndpoints();
++        const now = Date.now();
++        let earliest = Infinity;
++        for (let i = 0; i < this.endpoints.length; i++) {
++          const index = (this.lfCursor + i) % this.endpoints.length;
++          const ep = this.endpoints[index];
++          const gate = creditGates.get(ep.keyId);
++          const until = Math.max(this.retiredUntil.get(ep.url) ?? 0, gate?.until ?? 0);
++          if (gate?.probing || until > now) { earliest = Math.min(earliest, Math.max(now + 1000, until)); continue; }
++          this.lfCursor = (index + 1) % this.endpoints.length;
++          const result = await this.withCreditGate(ep, () => this.sendLfRpc(ep, payload, budget));
++          if (result.success) this.recordSuccess(ep);
++          return result.reply;
++        }
++        return lfFailure(503, Number.isFinite(earliest) ? Math.ceil((earliest - now) / 1000) : 1);
++      });
++    } catch (err) {
++      if (err instanceof LfThrottle) return err.reply;
++      if (err instanceof LimiterUnavailableError) return lfFailure(err.reason === 'gate' ? 429 : 503,
++        err.retryAt === null ? 1 : Math.max(1, Math.ceil((err.retryAt - Date.now()) / 1000)));
++      return lfFailure(502);
++    }
++  }
++
++  private async sendLfRpc(ep: TrackedRpcEndpoint, payload: LfRequest, budget: SolanaFwBudget) {
++    const timer = fwRequestTimeout(this.timeoutMs, budget);
++    let wire: LfWire;
++    try {
++      ep.usage.attempt(true);
++      wire = await readLfWire(ep.url, payload, timer.signal);
++    } catch (err) {
++      ep.usage.outcome(false);
++      if (!budget.signal.aborted) this.recordTransportFailure(ep);
++      throw err;
++    } finally { timer.dispose(); }
++    const parsed = lfWireReply(wire);
++    const exhausted = isCreditExhausted(wire.json) || (wire.status === 429 && wire.text.trim() === 'max usage reached');
++    const auth = isAuthOrDeadKeyError(wire.status, wire.json);
++    const success = parsed.success && !exhausted && !auth;
++    ep.usage.outcome(success, exhausted, true);
++    if (exhausted) {
++      this.retire(ep, Math.max(config.solanaRpcRetireMs, (wire.retryAfter ?? 0) * 1000));
++      return { success: false, reply: lfFailure(wire.ok && parsed.code !== undefined ? 200 : 429, wire.retryAfter, parsed.code ?? -32429) };
++    }
++    if (auth) {
++      this.retire(ep, config.solanaRpcAuthRetireMs, 'auth_error');
++      return { success: false, reply: lfFailure(wire.ok && parsed.code !== undefined ? 200 : 502, undefined, parsed.code) };
++    }
++    if (wire.status === 429 || parsed.code === 429) {
++      throw new LfThrottle({ ...parsed.reply, retryAfter: wire.retryAfter ?? 30 });
++    }
++    if (wire.status >= 500 && wire.retryAfter) this.retire(ep, wire.retryAfter * 1000, 'upstream_cooldown');
++    else if (wire.status >= 500) this.recordTransportFailure(ep);
++    return parsed;
++  }
++
+   private async send(endpoint: TrackedRpcEndpoint, payload: unknown, fw?: FwPost): Promise<RpcReply> {
+     if (fw?.continuation) this.checkPaginationEndpoint(endpoint);
+     const body = JSON.stringify(payload);
+--- a/src/solana-fw.ts
++++ b/src/solana-fw.ts
+@@ -131,7 +131,7 @@
+ const ED25519_D = 37095705934669439343138083508754565189542113879843219016388785533085940283555n;
+ 
+ let sharedRpc: SolanaRpcClient | undefined;
+-function getRpc(): SolanaRpcClient {
++export function getRpc(): SolanaRpcClient {
+   return (sharedRpc ??= new SolanaRpcClient(solanaRpcEndpoints(), 30_000, 'application', solanaRpcEndpoints));
+ }
+ 

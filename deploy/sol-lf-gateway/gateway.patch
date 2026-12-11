@@ -1,0 +1,253 @@
+--- a/src/db.ts
++++ b/src/db.ts
+@@ -80,8 +80,10 @@
+   deployed_at: number | null;
+   /** T100 sliding max-drawdown multiple (t100Mdd) — paired with t100_pct. */
+   t100_multiple: number | null;
+-  /** LF: the exchange chart's LEFTMOST balance (token units) — the float. */
++  /** Display LF in token units; a known Sol LF (including zero) is immutable. */
+   genesis_bal: number | null;
++  /** Public evidence paired with a worker-published Sol LF; legacy values have none. */
++  sol_lf_json: string | null;
+   /** Epoch ms of the max-drawdown PEAK (t100Mdd.peakAt) — NOT a genesis. */
+   anchor_at: number | null;
+   /** Token ticker from essential-data (e.g. "MINI") — as-is, FE uppercases. */
+@@ -215,6 +217,7 @@
+   bal_trough_7d REAL,
+   bal_peak_30d REAL,
+   bal_trough_30d REAL,
++  sol_lf_json TEXT,
+   icon_url TEXT,
+   x_handle TEXT,
+   fetched_at INTEGER,
+@@ -786,6 +789,7 @@
+     if (!cols.includes(col)) instance.exec(`ALTER TABLE token_state ADD COLUMN ${col} REAL`);
+   }
+   if (!cols.includes('fresh_updated_at')) instance.exec('ALTER TABLE token_state ADD COLUMN fresh_updated_at INTEGER');
++  if (!cols.includes('sol_lf_json')) instance.exec('ALTER TABLE token_state ADD COLUMN sol_lf_json TEXT');
+   if (!cols.includes('fresh_history_json')) instance.exec('ALTER TABLE token_state ADD COLUMN fresh_history_json TEXT');
+   if (!cols.includes('t100_history_json')) instance.exec('ALTER TABLE token_state ADD COLUMN t100_history_json TEXT');
+   if (!cols.includes('market_cap_history_json')) instance.exec('ALTER TABLE token_state ADD COLUMN market_cap_history_json TEXT');
+@@ -1008,7 +1012,7 @@
+   // needs no reset: it is recomputed on every sweep.
+   const LF_RULE = '2026-09-11-leftmost';
+   if (getSetting('lfRule') !== LF_RULE) {
+-    instance.prepare('UPDATE token_state SET genesis_bal = NULL').run();
++    instance.prepare("UPDATE token_state SET genesis_bal = NULL WHERE chain != 'sol'").run();
+     setSetting('lfRule', LF_RULE);
+   }
+   // System deploy anchor (plan setup-fill-on-add T5): setupSweep cadence phase
+@@ -1688,7 +1692,7 @@
+   if (!sharedMarketAttached) {
+     // In shared mode token_state is a gateway-owned TEMP VIEW, not an API-owned table.
+     db.prepare(
+-      `DELETE FROM token_state WHERE NOT EXISTS (
++      `DELETE FROM token_state WHERE (chain != 'sol' OR genesis_bal IS NULL) AND NOT EXISTS (
+          SELECT 1 FROM tracked_cas t WHERE t.address = token_state.ca AND t.chain = token_state.chain)`,
+     ).run();
+   }
+--- a/src/ingest.ts
++++ b/src/ingest.ts
+@@ -112,8 +112,9 @@
+          bal_trough_30d = COALESCE(excluded.bal_trough_30d, token_state.bal_trough_30d),
+          -- deployed_at is write-once (deploy time never changes)
+          deployed_at = COALESCE(excluded.deployed_at, token_state.deployed_at),
+-         -- genesis_bal: mock synthesizes it here; Nansen omits (holders slot writes it)
+-         genesis_bal = COALESCE(excluded.genesis_bal, token_state.genesis_bal),
++         -- First accepted Sol LF wins, even if a later mock/market update carries a different LF.
++         genesis_bal = CASE WHEN token_state.chain = 'sol' AND token_state.genesis_bal IS NOT NULL
++           THEN token_state.genesis_bal ELSE COALESCE(excluded.genesis_bal, token_state.genesis_bal) END,
+          -- symbol: refreshed every sweep pre-launch; omitted paths keep the last value
+          symbol = COALESCE(excluded.symbol, token_state.symbol),
+          fetched_at = excluded.fetched_at`,
+@@ -368,7 +369,7 @@
+       `UPDATE token_state SET
+          t100_pct = ?,
+          t100_multiple = ?,
+-         genesis_bal = ?,
++         genesis_bal = CASE WHEN chain = 'sol' AND genesis_bal IS NOT NULL THEN genesis_bal ELSE ? END,
+          anchor_at = ?,
+          bal_peak_24h = ?, bal_trough_24h = ?,
+          bal_peak_7d = ?, bal_trough_7d = ?,
+--- a/src/poller.ts
++++ b/src/poller.ts
+@@ -706,7 +706,7 @@
+ async function exchangeLf(ca: string, chain: Chain, deployedAt?: number | null, signal?: AbortSignal): Promise<{ total: number; points: BalancePoint[]; rule: 'bucket-hour-v2' | 'bucket-day-v2' } | undefined> {
+   // Không có deployed_at ⇒ không biết genesis nằm đâu — giữ nguyên giá trị cũ (94/152
+   // dòng LF hiện thuộc nhóm này — xem EVIDENCE-2026-09-21-lf-range-form-restore.md).
+-  if (!deployedAt) return undefined;
++  if (!deployedAt || chain === 'sol' || config.nansenLfPaused) return undefined;
+   const client = flowsClient();
+   if (!client) return undefined;
+   const now = Date.now();
+@@ -1165,7 +1165,9 @@
+   clearSetupRetry(ca, chain, 'series');
+   putSetupCacheEntry({ ...prev, taken_at: responseAt, series_at: responseAt, series: fetched.points,
+     window: fetched.window, series_from: fetched.from, t100_pct: drawdown.pct, t100_multiple: drawdown.multiple,
+-    anchor_at: drawdown.peakAt, genesis_bal: st?.genesis_bal ?? prev.genesis_bal });
++    anchor_at: drawdown.peakAt,
++    // The Nansen cache is scalar-only: never detach a worker LF from its proofs.
++    genesis_bal: st?.sol_lf_json ? undefined : (st?.genesis_bal ?? prev.genesis_bal) });
+   log[status === 'review' ? 'warn' : 'info']('[collector] t100_persisted', { ca, chain, ...fetched.query,
+     status, chartPoints: fetched.points.length, candidatePoints: fetched.t100.length, ...drawdown, ...drift });
+ }
+--- a/src/setup-cache.ts
++++ b/src/setup-cache.ts
+@@ -238,7 +238,7 @@
+ }
+ 
+ /** Merge legacy per-instance caches into the gateway-owned cache before cutover. */
+-export function mergeSetupCacheFiles(sourceFiles: readonly string[], destination = config.setupCacheFile): number {
++export function mergeSetupCacheFiles(sourceFiles: readonly string[], destination = config.setupCacheFile): ReadonlyMap<string, SetupCacheEntry> {
+   const mergedEntries = new Map<string, SetupCacheEntry>();
+   const mergedRetries = new Map<string, SetupRetryState>();
+   for (const file of [destination, ...sourceFiles]) {
+@@ -252,6 +252,7 @@
+         const currentSeriesAt = current.series_at ?? 0;
+         const entrySeriesAt = entry.series_at ?? 0;
+         const series = entrySeriesAt > currentSeriesAt ? entry : current;
++        const lf = current.chain === 'sol' ? (current.genesis_bal !== undefined ? current : entry) : series;
+         mergedEntries.set(key, {
+           ...current,
+           taken_at: Math.max(current.taken_at, entry.taken_at),
+@@ -260,12 +261,12 @@
+           window: series.window,
+           ...(series.series_from === undefined ? {} : { series_from: series.series_from }),
+           series: series.series,
+-          exchange: series.exchange,
++          exchange: lf.exchange,
+           ...(series.t100_pct === undefined ? {} : { t100_pct: series.t100_pct }),
+           ...(series.t100_multiple === undefined ? {} : { t100_multiple: series.t100_multiple }),
+           ...(series.anchor_at === undefined ? {} : { anchor_at: series.anchor_at }),
+-          ...(series.genesis_bal === undefined ? {} : { genesis_bal: series.genesis_bal }),
+-          ...(series.lf_rule === undefined ? {} : { lf_rule: series.lf_rule }),
++          ...(lf.genesis_bal === undefined ? {} : { genesis_bal: lf.genesis_bal }),
++          ...(lf.lf_rule === undefined ? {} : { lf_rule: lf.lf_rule }),
+         });
+       }
+     }
+@@ -279,7 +280,7 @@
+   retries = mergedRetries;
+   loaded = true;
+   persist();
+-  return entries.size;
++  return entries;
+ }
+ export function getSetupRetry(ca: string, chain: Chain, field: SetupRetryField): SetupRetryState | undefined {
+   ensureLoaded();
+--- a/src/setup-cadence.ts
++++ b/src/setup-cadence.ts
+@@ -80,7 +80,9 @@
+   const knownRule = row.lfRule ?? entry?.lf_rule;
+   const knownLf = row.verifiedLf ?? entry?.genesis_bal;
+   const lfDue = knownRule === 'bucket-hour-v2' && now > dayBoundary ? dayBoundary + 1 : addedAt;
+-  const lf = !config.nansenLfPaused && row.deployedAt && (knownLf == null || knownRule !== rule)
++  // Sol LF is owned by the on-chain worker. Legacy cache replay below is still free
++  // and valid, irrespective of Nansen's current bucket size.
++  const lf = row.chain !== 'sol' && !config.nansenLfPaused && row.deployedAt && (knownLf == null || knownRule !== rule)
+     ? Math.max(lfDue, row.lfGate ?? 0, getSetupRetry(row.address, row.chain, 'lf')?.nextAt ?? 0) : Infinity;
+   return { addedAt, entry, series, lf, replaySeries, replay: replaySeries || (!!row.hasState && row.lf == null && knownLf != null), knownLf };
+ }
+--- a/src/market-data-migration.ts
++++ b/src/market-data-migration.ts
+@@ -1,8 +1,27 @@
+ import { existsSync } from 'node:fs';
+ import Database from 'better-sqlite3';
+-import { getDb } from './db.js';
++import { getDb, setSetting } from './db.js';
++import type { SetupCacheEntry } from './setup-cache.js';
+ import { log } from './log.js';
+ 
++/** Run on the writable market owner before serving. The worker treats the marker
++ * as a readiness barrier: cache-only mints (including zero) must win before RPC. */
++export function restoreLegacySolLf(entries: Iterable<SetupCacheEntry>): void {
++  const db = getDb();
++  db.transaction(() => {
++    const fill = 'ON CONFLICT(ca, chain) DO UPDATE SET genesis_bal = excluded.genesis_bal WHERE token_state.genesis_bal IS NULL';
++    db.exec(`INSERT INTO token_state (ca, chain, genesis_bal)
++      SELECT ca, chain, response_json ->> '$.total' FROM metric_poll_cache
++      WHERE chain = 'sol' AND kind = 'lf' AND json_type(response_json, '$.total') IN ('integer', 'real')
++      ${fill}`);
++    const fromFile = db.prepare(`INSERT INTO token_state (ca, chain, genesis_bal) VALUES (?, 'sol', ?) ${fill}`);
++    for (const entry of entries) {
++      if (entry.chain === 'sol' && entry.genesis_bal != null) fromFile.run(entry.ca, entry.genesis_bal);
++    }
++    setSetting('solLfCacheReadyV1', '1');
++  }).immediate();
++}
++
+ export interface LegacyMarketSource {
+   id: 'a' | 'b';
+   path: string;
+@@ -41,7 +60,14 @@
+   const keySet = new Set<string>(table.keys);
+   const updates = fields
+     .filter((field) => !keySet.has(field))
+-    .map((field) => `${identifier(field)} = COALESCE(excluded.${identifier(field)}, ${identifier(table.name)}.${identifier(field)})`)
++    .map((field) => {
++      const col = identifier(field);
++      const existing = `${identifier(table.name)}.${col}`;
++      if (table.name === 'token_state' && (field === 'genesis_bal' || field === 'sol_lf_json')) {
++        return `${col} = CASE WHEN token_state.chain = 'sol' AND token_state.genesis_bal IS NOT NULL THEN ${existing} ELSE COALESCE(excluded.${col}, ${existing}) END`;
++      }
++      return `${col} = COALESCE(excluded.${col}, ${existing})`;
++    })
+     .join(', ');
+   const conflict = table.keys.map(identifier).join(', ');
+   const statement = destination.prepare(
+@@ -50,7 +76,14 @@
+      WHERE COALESCE(excluded.${identifier(table.freshness)}, 0) >= COALESCE(${identifier(table.name)}.${identifier(table.freshness)}, 0)`,
+   );
+   const rows = source.prepare(`SELECT ${names} FROM ${identifier(table.name)}`).all() as Record<string, unknown>[];
+-  for (const row of rows) statement.run(...fields.map((field) => row[field]));
++  // LF is independent of fetched_at: an older source may hold the only value.
++  const fillLf = table.name === 'token_state' && fields.includes('genesis_bal') ? destination.prepare(
++    "UPDATE token_state SET genesis_bal = ?, sol_lf_json = ? WHERE ca = ? AND chain = 'sol' AND genesis_bal IS NULL",
++  ) : undefined;
++  for (const row of rows) {
++    const { changes } = statement.run(...fields.map((field) => row[field]));
++    if (!changes && row.chain === 'sol' && row.genesis_bal != null) fillLf?.run(row.genesis_bal, row.sol_lf_json ?? null, row.ca);
++  }
+   return rows.length;
+ }
+ 
+--- a/src/gateway/main.ts
++++ b/src/gateway/main.ts
+@@ -17,7 +17,7 @@
+ import type { MarketDataProvider } from '../providers/provider.js';
+ import { startPoller, kickCAs, refreshSeries } from '../poller.js';
+ import { mergeSetupCacheFiles } from '../setup-cache.js';
+-import { migrateLegacyMarketDatabases } from '../market-data-migration.js';
++import { migrateLegacyMarketDatabases, restoreLegacySolLf } from '../market-data-migration.js';
+ import { pruneT100Evidence } from '../t100-evidence.js';
+ import { browserPostJson, freshWalletBrowserPostJson } from './door.js';
+ import { createGatewayApp } from './app.js';
+@@ -123,11 +123,12 @@
+     { id: 'a', path: process.env.MARKET_LEGACY_A_DB_PATH ?? '/legacy-a/signal_scan.db' },
+     { id: 'b', path: process.env.MARKET_LEGACY_B_DB_PATH ?? '/legacy-b/signal_scan.db' },
+   ]);
+-  mergeSetupCacheFiles(
++  const setupCache = mergeSetupCacheFiles(
+     [process.env.MARKET_LEGACY_A_CACHE_PATH ?? '/legacy-a/nansen-cache.json',
+       process.env.MARKET_LEGACY_B_CACHE_PATH ?? '/legacy-b/nansen-cache.json'],
+     config.setupCacheFile,
+   );
++  restoreLegacySolLf(setupCache.values());
+ 
+   const server = createServer(createGatewayApp({
+     onMarketTargetsAdded: kickCAs,
+--- a/src/gateway/nansen.ts
++++ b/src/gateway/nansen.ts
+@@ -150,6 +150,12 @@
+ ): Promise<DispatchResult> {
+   const parsed = parseNansenCredit(rawBody);
+   if (!parsed.ok) return denial(400, 'bad_request');
++  const { endpoint, body } = parsed.value;
++  if (endpoint.split('?', 1)[0].replace(/\/+$/, '') === '/api/v1/tgm/flows' && body && typeof body === 'object'
++      && 'label' in body && body.label === 'exchange' && 'chain' in body
++      && (body.chain === 'solana' || body.chain === 'sol' || config.nansenLfPaused)) {
++    return denial(403, 'nansen_lf_disabled');
++  }
+   const req: GatewayRequest = {
+     provider: NANSEN_CREDIT_LIMITER,
+     endpoint: parsed.value.endpoint,

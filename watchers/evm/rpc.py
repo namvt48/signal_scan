@@ -8,6 +8,7 @@ import hashlib
 import json
 import math
 import os
+import re
 import threading
 import time
 from datetime import datetime, timezone
@@ -49,6 +50,46 @@ _rpc_counts_prev: Counter[tuple[str, str, str]] = Counter()
 _rpc_errors_prev: Counter[tuple[str, str, str]] = Counter()
 _rpc_meter_next = 0.0
 _rpc_meter_clock = time.monotonic
+
+# Estimated HTTP compute units, not throughput units. Unknown methods stay off a capped paid endpoint.
+_ALCHEMY_CU = {"eth_chainId": 0, "eth_blockNumber": 10, "eth_getBlockByNumber": 20,
+               "eth_getTransactionByHash": 20, "eth_getTransactionReceipt": 20,
+               "eth_call": 26, "eth_getLogs": 60}
+_cu_window_until = _cu_used = _cu_skipped = 0
+
+
+class _LocalBudget(Exception):
+    def __init__(self, retry_after):
+        self.retry_after = retry_after
+
+
+def _reserve_alchemy(url: str, method: str) -> None:
+    global _cu_window_until, _cu_used, _cu_skipped
+    raw = os.environ.get("EVM_WATCH_ALCHEMY_CU_PER_MIN")
+    if raw is None or not (urlsplit(url).hostname or "").endswith(".g.alchemy.com"):
+        return
+    if not re.fullmatch(r"[0-9]{1,9}", raw):
+        raise ValueError("EVM_WATCH_ALCHEMY_CU_PER_MIN must be a non-negative integer")
+    cap, cost = int(raw), _ALCHEMY_CU.get(method)
+    with _lock:
+        now = _rate_clock()
+        if now >= _cu_window_until:
+            if _cu_window_until:
+                print(json.dumps({"event": "evm_watcher_alchemy_budget", "estimated_cu": _cu_used,
+                                  "skipped": _cu_skipped, "limit_cu_per_min": cap}), flush=True)
+            _cu_window_until, _cu_used, _cu_skipped = now + 60, 0, 0
+        if not cap or cost is None or _cu_used + cost > cap:
+            _cu_skipped += 1
+            raise _LocalBudget(_cu_window_until - now)
+        _cu_used += cost
+
+
+def _range_message(error) -> str:
+    # Preserve the block cap, not a raw upstream message (it can echo a credentialed URL).
+    m = re.search(r"(?:up to (?:a )?|limited to 0\s*-\s*)([\d,]{1,12}) blocks? range",
+                  str(error.get("message", "")) if isinstance(error, dict) else "", re.I)
+    n = m[1].replace(",", "") if m else ""
+    return f"provider supports up to a {n} block range" if n.isdecimal() else "provider range/results limit exceeded"
 
 
 def _meter(chain: str, method: str, url: str, error: bool = False) -> None:
@@ -159,7 +200,7 @@ def _handle_http_error(url, method, exc):
         category = _error_category(error)
         if category == "range":
             raise _PermanentRpcError(
-                str(error.get("message") or "provider range/results limit exceeded"),
+                _range_message(error),
                 endpoint_key(url),
             ) from None
         if category == "method":
@@ -200,7 +241,7 @@ def _handle_rpc_error(url, method, key, error):
         raise MethodUnavailable(f"RPC method unavailable: {method}")
     if category == "range":
         raise _PermanentRpcError(
-            str(error.get("message") or "provider range/results limit exceeded"), key
+            _range_message(error), key
         )
     if category == "rpc":
         raise _PermanentRpcError("RPC response error", key)
@@ -222,6 +263,7 @@ def _request(url, method, params, timeout):
                 "cooldown", _next_retry([url], method, _clock())
             )
 
+        _reserve_alchemy(url, method)
         if interval:
             delay = max(0.0, _next_request.get(key, 0.0) - _rate_clock())
             if delay:
@@ -287,7 +329,7 @@ def succeeded(url, method="wss"):
             _cooldowns.pop((endpoint_key(url), method), None)
 
 def reset():
-    global _rpc_meter_next
+    global _rpc_meter_next, _cu_window_until, _cu_used, _cu_skipped
     with _lock:
         _cooldowns.clear()
         _unavailable.clear()
@@ -297,6 +339,7 @@ def reset():
         _rpc_counts_prev.clear()
         _rpc_errors_prev.clear()
         _rpc_meter_next = 0.0
+        _cu_window_until = _cu_used = _cu_skipped = 0
 
 
 def _retry_after(error, now):
@@ -356,11 +399,17 @@ def call(chain, method, params, endpoints, tries=3, timeout=20):
     failures = []
     permanent = None
     missing = 0
-    for url in candidates[:max(0, tries)]:
+    attempts = 0
+    for url in candidates:
+        if attempts >= tries:
+            break
         try:
             result = _request(url, method, params, timeout)
             _meter(chain, method, url)
             return result
+        except _LocalBudget as exc:
+            failures.append(("local_budget", exc.retry_after))
+            continue  # No HTTP sent. Leave that attempt slot for a public fallback.
         except MethodUnavailable:
             _meter(chain, method, url, error=True)
             missing += 1
@@ -370,6 +419,7 @@ def call(chain, method, params, endpoints, tries=3, timeout=20):
         except _ProviderFailure as exc:
             _meter(chain, method, url, error=True)
             failures.append((exc.category, exc.retry_after))
+        attempts += 1
 
     if missing == len(candidates):
         raise MethodUnavailable(f"RPC method unavailable: {method}")

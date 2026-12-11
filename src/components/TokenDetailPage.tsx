@@ -1,7 +1,8 @@
 import { useEffect, useState } from 'react';
 import type { BalanceChart, TokenDetail } from '../types';
 import { getBalanceChart, getTokenDetail } from '../services/tokenDetail';
-import { compact, formatTime, pct, usd } from '../lib/format';
+import { useAllFactors } from '../services/debugFlags';
+import { compact, formatTime, formatTimestamp, freshReading, pct, usd } from '../lib/format';
 import { CopyButton, ErrorState, SkeletonRows, TableShell, Td, Th } from './ui';
 
 
@@ -67,6 +68,7 @@ function BalanceChartSvg({ points }: { points: { t: number | string; total: numb
 const METRIC_CARD = 'rounded-xl border border-line bg-surface p-4';
 
 export default function TokenDetailPage({ chain, ca, onBack }: { chain: string; ca: string; onBack: () => void }) {
+  const showSupplyCoverage = useAllFactors();
   const [detail, setDetail] = useState<TokenDetail | null | 'error'>(null);
   const [chart, setChart] = useState<BalanceChart | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -122,7 +124,13 @@ export default function TokenDetailPage({ chain, ca, onBack }: { chain: string; 
         </div>
         <div className={METRIC_CARD}>
           <p className="text-xs text-muted">Fresh wallets</p>
-          <p className="mt-1 font-mono text-xl text-ink">{loading ? '…' : d?.gmgnFreshPct != null ? pct(d.gmgnFreshPct) : '—'}</p>
+          <p className="mt-1 font-mono text-xl text-ink">{loading ? '…' : d?.gmgnFreshPct != null ? freshReading(d.gmgnFreshPct, {
+            supplyGapPct: d.gmgnFreshSupplyGapPct, ageUpperPct: d.gmgnFreshAgeUpperPct, unresolvedSupplyPct: d.gmgnFreshUnresolvedSupplyPct,
+            ageLowerPct: d.gmgnFreshAgeLowerPct, assumed30dSupplyPct: d.gmgnFreshAssumed30dSupplyPct,
+          }, showSupplyCoverage || d.gmgnFreshAssumed30dSupplyPct !== undefined) : '—'}</p>
+          {d?.gmgnFreshCurrent === false && d.gmgnFreshUpdatedAt != null && (
+            <p className="text-xs text-muted">{formatTimestamp(d.gmgnFreshUpdatedAt)}</p>
+          )}
         </div>
         <div className={METRIC_CARD}>
           <p className="text-xs text-muted">Amount held by Median Holder</p>

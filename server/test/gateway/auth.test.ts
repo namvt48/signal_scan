@@ -12,6 +12,9 @@ import type { AddressInfo } from 'node:net';
 import { createGatewayApp } from '../../src/gateway/app.js';
 import { resolveCaller, type CallerTokens } from '../../src/gateway/auth.js';
 import { GmgnKeyPool } from '../../src/gateway/gmgn-keys.js';
+import { config } from '../../src/config.js';
+import { NansenAccountPoller } from '../../src/gateway/nansen-account.js';
+import { rpcEndpointId, type RpcKeyEntry } from '../../src/shared/rpc-key.js';
 const MONITOR_TOKEN = 'monitor-token-for-test-8d71c4a9';
 
 const TOKENS: CallerTokens = {
@@ -36,7 +39,7 @@ before(async () => {
     fetcherFor: () => async () => ({ status: 200, body: '{}', headers: new Headers() }),
     gateUntilOf: () => 0,
   });
-  server = createGatewayApp({ tokens: TOKENS, monitorToken: MONITOR_TOKEN, gmgnPool }).listen(0);
+  server = createGatewayApp({ tokens: TOKENS, monitorToken: MONITOR_TOKEN, gmgnPool, nansenAccount: new NansenAccountPoller('') }).listen(0);
   await once(server, 'listening');
   base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
 });
@@ -66,6 +69,7 @@ test('GET /health is public and returns {ok:true}', async () => {
   const r = await get('/health');
   assert.equal(r.status, 200);
   assert.equal((r.json as { ok: boolean }).ok, true);
+  assert.equal(Object.hasOwn(r.json as object, 'rpcKeys'), false);
 });
 
 test('GET /v1/x without a token is 401 (no upstream attempted)', async () => {
@@ -96,16 +100,20 @@ test('GET /metrics resolves distinct callers from distinct tokens', async () => 
   assert.equal(none.status, 401);
 });
 
-test('monitor metrics require the isolated token and expose only key usage', async () => {
+test('monitor metrics require the isolated token and expose only safe key metadata', async t => {
+  const saved = config.bscRpcUrl;
+  t.after(() => { config.bscRpcUrl = saved; });
+  const endpoint = 'https://fixture-gateway-tenant.example/fixture-gateway-key';
+  config.bscRpcUrl = endpoint;
   assert.equal((await get('/monitor/metrics')).status, 401);
   assert.equal((await get('/monitor/metrics', TOKENS.a)).status, 401);
   assert.equal((await get('/metrics', MONITOR_TOKEN)).status, 401);
   const result = await get('/monitor/metrics', MONITOR_TOKEN);
   assert.equal(result.status, 200);
-  let gmgnKeys: unknown;
-  if (typeof result.json === 'object' && result.json !== null && 'gmgnKeys' in result.json) {
-    gmgnKeys = result.json.gmgnKeys;
-  }
-  assert.equal(Array.isArray(gmgnKeys), true);
-  assert.equal(JSON.stringify(result.json)?.includes('gmgn-secret-never-return-this'), false);
+  const body = result.json as { gmgnKeys: unknown; rpcKeys: RpcKeyEntry[] };
+  assert.ok(Array.isArray(body.gmgnKeys));
+  const key = body.rpcKeys.find(r => r.chain === 'bsc' && r.endpointId === rpcEndpointId(endpoint));
+  assert.equal(key?.vendor, 'RPC');
+  assert.equal(key.endpointIndex, 1);
+  assert.doesNotMatch(JSON.stringify(body), /gmgn-secret-never-return-this|fixture-gateway/);
 });

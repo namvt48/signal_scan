@@ -1,5 +1,8 @@
 import { after, before, test } from 'node:test';
 import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { getDb, getWallet, insertFomoUser, insertTrackedCa, insertWallet, listTrackedCas, listWallets, open } from '../src/db.js';
 import { insertTrades, replaceWalletBalances } from '../src/ingest.js';
 import { fetchLeaderboardWallets, parseLeaderboardWallets, reconcileSolWallets, runSolWalletSync, solWalletSyncInProgress } from '../src/sol-wallet-sync.js';
@@ -297,4 +300,59 @@ test('scheduler fires once at midnight, rearms for 04:00 UTC, and stops cleanly'
   assert.deepEqual(delays, [1000, 14_400_000]);
   stop();
   assert.equal(clears, 1);
+});
+
+function withWalletUpgradeFixture(run: (reopen: () => void) => void): void {
+  const dir = mkdtempSync(join(tmpdir(), 'sol-wallet-alias-'));
+  const path = join(dir, 'wallets.db');
+  const reopen = () => { getDb().close(); open(path); };
+  try {
+    reopen();
+    getDb().pragma('user_version = 2');
+    run(reopen);
+  } finally {
+    if (getDb().open) getDb().close();
+    rmSync(dir, { recursive: true, force: true });
+    open(':memory:');
+  }
+}
+
+test('pre-upgrade SOL aliases survive leaderboard rename, disappearance, and return without claiming later labels', () => {
+  withWalletUpgradeFixture((reopen) => {
+    insertFomoUser({ handle: '@FrAnKdEgOdS' });
+    insertFomoUser({ handle: 'remusofmars' });
+    const seed = (address: string, name: string) => insertWallet({ address, name, tags: ['watch'], chain: 'sol', source: 'manual' });
+    const active = seed(A, '  @FRANK DEGOD  ');
+    const inactive = seed(B, 'remus |. sped');
+    const lookalike = seed(C, 'remus |. sped fan');
+    reconcileSolWallets([{ address: A, name: active.name }, { address: C, name: lookalike.name }]);
+    assert.equal(getWallet(inactive.id), undefined);
+    reopen();
+
+    const snapshot = [
+      { address: A, name: 'remus |. sped' }, { address: B, name: 'returned' }, { address: C, name: 'frank degod' },
+    ];
+    reconcileSolWallets(snapshot);
+    reopen(); // Do not promote either of the newly received exact labels on restart.
+    reconcileSolWallets(snapshot);
+    assert.deepEqual(getWallet(active.id), { ...active, name: 'remus |. sped', tags: '["watch","frankdegods"]' });
+    assert.deepEqual(getWallet(inactive.id), { ...inactive, name: 'returned', tags: '["watch","remusofmars"]' });
+    assert.deepEqual(getWallet(lookalike.id), { ...lookalike, name: 'frank degod' });
+  });
+});
+
+test('alias upgrade preserves existing tags and skips ambiguous, unmonitored, or non-SOL matches', () => {
+  withWalletUpgradeFixture((reopen) => {
+    for (const handle of ['frankdegods', 'remusofmars', 'navi9000x', '@NAVI9000X']) insertFomoUser({ handle });
+    const seed = (address: string, name: string, tags: string[]) => insertWallet({ address, name, tags, chain: 'sol', source: 'manual' });
+    const unchanged = [
+      seed(A, 'frank degod', ['keep', ' @FRANKDEGODS ']),
+      seed(B, 'frank degod', ['@REMUSOFMARS']),
+      seed(C, 'navi', []),
+      seed(CA, 'bluntz', []),
+      insertWallet({ address: `0x${'a'.repeat(40)}`, name: 'frank degod', tags: [], chain: 'eth', source: 'manual' }),
+    ];
+    reopen();
+    for (const row of unchanged) assert.deepEqual(getWallet(row.id), row);
+  });
 });

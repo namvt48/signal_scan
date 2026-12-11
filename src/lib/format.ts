@@ -1,4 +1,5 @@
 import type { BalRange } from '../types';
+import type { FreshEstimate } from './chartHistory';
 
 export function shortAddr(addr: string): string {
   return addr.length > 12 ? `${addr.slice(0, 5)}...${addr.slice(-4)}` : addr;
@@ -39,6 +40,27 @@ export function fmtInt(n: number): string {
 /** 3.8214 -> "3.82%"; 18.42 -> "18.4%" — cùng chuẩn với fmtNum. */
 export function pct(n: number): string {
   return `${fmtNum(n)}%`;
+}
+
+/** Positive gap means missing supply; negative means excess. Never round a discrepancy to zero. */
+export function supplyCoverage(gapPct: number): string {
+  if (gapPct < 0) return `${gapPct > -0.001 ? '<0.001%' : pct(-gapPct)} excess supply`;
+  return `${gapPct < 0.001 ? '>99.999%' : pct(100 - gapPct)} supply covered`;
+}
+
+export function freshEstimateDetail(value: number, estimate: FreshEstimate): string {
+  const { ageUpperPct, unresolvedSupplyPct, supplyGapPct } = estimate;
+  const coverage = supplyGapPct === undefined ? '' : supplyCoverage(supplyGapPct);
+  if (ageUpperPct === undefined || unresolvedSupplyPct === undefined) return coverage;
+  const bounds = `${Number((estimate.ageLowerPct ?? value).toFixed(8))}%–${Number(ageUpperPct.toFixed(8))}%`;
+  const unknown = `${Number(unresolvedSupplyPct.toPrecision(6))}% supply with unknown age`;
+  const assumed = estimate.assumed30dSupplyPct === undefined ? '' : ` · ${Number(estimate.assumed30dSupplyPct.toPrecision(6))}% of supply assigned age 30D`;
+  return `${bounds} · ${unknown}${assumed}${coverage ? ` · ${coverage}` : ''}`;
+}
+
+export function freshReading(value: number, estimate: FreshEstimate, showDetail = false): string {
+  if (estimate.supplyGapPct === undefined && estimate.ageUpperPct === undefined) return pct(value);
+  return `≈${pct(value)}${showDetail ? ` · ${freshEstimateDetail(value, estimate)}` : ''}`;
 }
 
 /** Full token-unit balance with comma grouping; retain the shortest exact JS number text. */

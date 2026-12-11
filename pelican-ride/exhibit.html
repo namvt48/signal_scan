@@ -1,0 +1,65 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#e9ede2">
+  <title>Saltwater Sprint — Pélican Vélo Club</title>
+  <link rel="icon" href="data:,">
+  <style>/* EXHIBIT_STYLES */</style>
+</head>
+<body>
+  <svg class="symbols" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+    <symbol id="rewind" viewBox="0 0 24 24"><path d="M4 10a8 8 0 1 1 1.3 7.1M4 4v6h6"/></symbol>
+    <symbol id="orbit" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><ellipse cx="12" cy="12" rx="11" ry="4.5" transform="rotate(-26 12 12)"/></symbol>
+    <symbol id="crank-icon" viewBox="0 0 30 30"><circle cx="15" cy="15" r="7.6"/><circle cx="15" cy="15" r="4.8" stroke-dasharray="1.5 2.4"/><path d="m8 22 14-14M3.6 22H10M20 8h6.4"/></symbol>
+  </svg>
+  <header class="masthead">
+    <div class="wordmark">
+      <svg class="club-mark" viewBox="0 0 60 44" fill="none" aria-hidden="true"><g stroke="currentColor" stroke-width="2.35" stroke-linecap="round" stroke-linejoin="round"><circle cx="35" cy="29" r="11.3"/><circle cx="35" cy="29" r="6.8" stroke-width="1.3"/><path d="M34 30c1.6-5.2 4.9-10.3 8.6-14.6 2.1-2.3 3.1-5.7 2.4-8.2 2.3-.2 4.2.9 5.3 3.3l6.5 2.2-7.8 2-4.8 7.1M34.5 23 7.2 8.4c4.5 10 12.4 16 22.1 17.3M8.7 19.3c4.4 4.3 8.4 6.8 13.9 8.7M4.5 25l10.2 5"/></g></svg>
+      <span>Pélican <i>Vélo Club</i></span>
+    </div>
+    <div class="mast-actions"><span class="edition">Kinetic sculpture</span>
+      <button class="reset" id="reset-view" type="button"><svg class="icon"><use href="#rewind"/></svg>Reset view</button>
+    </div>
+  </header>
+  <main class="exhibit">
+    <section class="stage" aria-labelledby="work-title">
+      <span class="sun" aria-hidden="true"></span>
+      <svg class="coast" viewBox="0 0 1600 197" preserveAspectRatio="none" fill="none" aria-hidden="true">
+        <path fill="#8caeaa" opacity=".48" d="M0 95c59-8 105-16 159-15 46 1 83 12 130 10 37-2 81-9 126-5 47 3 72 11 112 9 64-4 96-7 160-2 78 8 113 10 178 6 71-5 119-13 187-9 68 4 121 12 193 9 80-4 134-19 199-16 69 2 104 10 156 5v30H0Z"/>
+        <path fill="#c0d7cc" d="M0 101c163-6 281 4 447-1 153-4 215 4 373 4 177 0 289-9 446-9 99 0 226 6 334 3v99H0Z"/>
+        <path fill="#dfdfc4" d="M0 137c183-2 264-7 445-2 193 6 312 10 493 4 134-4 231-5 350 1 118 5 211 3 312 0v57H0Z"/>
+        <g stroke="#eff3e2" stroke-width="2.2" stroke-linecap="round" opacity=".8"><path d="m67 111 94-1m20 1h30m177 14h60m678-12 78-1m17 1h23m148 16h99"/></g>
+      </svg>
+      <div class="work-title"><div class="eyebrow"><span class="club-stripes" aria-hidden="true"></span>Coastal motion study</div>
+        <h1 id="work-title">Saltwater <em>Sprint</em></h1>
+      </div>
+      <canvas id="ride-view" tabindex="0" aria-label="Interactive 3D pelican riding a mint-green bicycle" aria-describedby="camera-help"></canvas>
+      <div class="scene-error" id="scene-error" role="alert" hidden>The sculpture needs WebGL 2. Enable graphics acceleration or open this file in a recent browser.</div>
+      <noscript><div class="scene-error">Enable JavaScript to ride and rotate the sculpture.</div></noscript>
+      <div class="camera-hint"><svg class="icon"><use href="#orbit"/></svg><span>Drag to orbit<span class="point">·</span><span class="mouse-hint">Scroll to zoom</span><span class="touch-hint">Pinch to zoom</span></span></div>
+      <span id="camera-help" class="sr-only">Drag or use the arrow keys to rotate. Scroll, pinch, or use plus and minus to zoom. Home resets the camera.</span>
+      <div class="zoom" aria-label="Zoom controls" role="group">
+        <button id="zoom-out" aria-label="Zoom out" title="Zoom out" type="button"><svg class="icon" viewBox="0 0 24 24"><path d="M5 12h14"/></svg></button>
+        <button id="zoom-in" aria-label="Zoom in" title="Zoom in" type="button"><svg class="icon" viewBox="0 0 24 24"><path d="M5 12h14M12 5v14"/></svg></button>
+      </div>
+    </section>
+    <section class="console" aria-label="Ride controls">
+      <div class="playback">
+        <button id="ride-toggle" type="button" aria-label="Pause ride" data-moving="true" title="Pause ride">
+          <svg class="pause" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><rect x="6.4" y="4.5" width="3.7" height="15" rx="1"/><rect x="13.9" y="4.5" width="3.7" height="15" rx="1"/></svg>
+          <svg class="play" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M7 4.9c0-.8.9-1.3 1.6-.9l12 7.1c.7.4.7 1.4 0 1.8l-12 7.1c-.7.4-1.6-.1-1.6-.9z"/></svg>
+        </button>
+        <span><small class="micro">Ride control</small><label for="speed">Riding speed</label></span>
+      </div>
+      <div class="velocity"><output id="speed-output" for="speed">18</output><span>km/h</span></div>
+      <div class="track"><input id="speed" type="range" min="0" max="36" step="1" value="18" aria-label="Riding speed" style="--fraction:50%">
+        <div class="scale" aria-hidden="true"><span>0</span><span>12</span><span>24</span><span>36</span></div>
+      </div>
+      <div class="cadence"><svg class="icon"><use href="#crank-icon"/></svg><span><small class="micro">Cadence</small><strong><output id="cadence" for="speed">53</output> <abbr title="crank revolutions per minute">rpm</abbr></strong></span></div>
+    </section>
+  </main>
+  <!-- EXHIBIT_SCRIPT -->
+</body>
+</html>

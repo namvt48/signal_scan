@@ -14,6 +14,10 @@ export class LimiterRegistry implements Registry {
     return l.run(opts, fn);
   }
 
+  setMinIntervalMs(api: string, ms: number): void {
+    this.limiters.get(api)?.setMinIntervalMs(ms);
+  }
+
   snapshot(): Record<string, LimiterSnapshot> {
     const out: Record<string, LimiterSnapshot> = {};
     for (const [api, l] of this.limiters) out[api] = l.snapshot();

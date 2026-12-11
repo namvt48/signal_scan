@@ -1,5 +1,5 @@
 import { startTransition, useEffect, useRef, useState, type CSSProperties, type MutableRefObject, type ReactNode } from 'react';
-import { MagnifyingGlass, XLogo } from '@phosphor-icons/react';
+import { Check, Copy, MagnifyingGlass } from '@phosphor-icons/react';
 import { dataStore, SIGNAL_PAGE_SIZE as PAGE_SIZE, type InitialSignalPage, type SignalPage, type SignalPageStats } from '../services/dataStore';
 import { useAllFactors } from '../services/debugFlags';
 import { CHAIN_LINKS } from '../chain';
@@ -8,8 +8,8 @@ import { RATED_TIERS, CHAINS, type CaSearchResult, type Chain, type FomoUserStat
 import { normalizeClan } from '../lib/clan';
 import { ago, compact, fmtInt, formatTimestamp, pct, shortAddr, tokenAmount, usd } from '../lib/format';
 import { sortTrackedWalletsByBalance, type WalletBalanceSort } from '../lib/walletSort';
-import { freshPercentageInRange, holderCountClass, netInflowUsd, percentageInRange, totalBalanceUsd, trackedHoldingClass, trackedUsdClass, volume24hClass, volumeClass } from '../lib/signalMetrics';
-import { compareTrackedActivity } from '../lib/activitySort';
+import { freshPercentageInRange, holderCountClass, netInflowUsd, percentageInRange, totalBalanceUsd, trackedHoldingClass, trackedUsdClass, volumeClass } from '../lib/signalMetrics';
+import { compareSignalsByDefaultView, compareTrackedActivity } from '../lib/activitySort';
 import { TokenNote } from './TokenNote';
 import { TokenDescriptionSummary } from './TokenDescriptionRow';
 import { FreshWalletChart } from './FreshWalletChart';
@@ -18,6 +18,7 @@ import { HolderCountChart } from './HolderCountChart';
 import { MarketCapChart } from './MarketCapChart';
 import { Chip, EmptyState, ErrorState, Modal, Pill, SkeletonRows, TableShell, Td, Th, TierBadge, TierSelect, TokenAvatar, walletNameClass } from './ui';
 import { FocusedCaDetails } from './FocusedCaDetails';
+import { LowFloatValue } from './LowFloatValue';
 import { ChainBadge } from './ChainBadge';
 import { useAuth } from '../auth/use-auth';
 
@@ -26,20 +27,6 @@ const NS_HEAD = 'bg-lime-soft!';
 const NS_CELL = 'bg-lime-soft/40';
 const NS_START = 'border-l! border-l-line!';
 const NS_END = 'border-r! border-r-line!';
-
-/* Nansen cells: green + semibold means the factor passes — colour is the only cue now the dot is gone. */
-function SetupValue({ value, pass }: { value: string; pass: boolean }) {
-  return (
-    <span
-      className={`flex items-center justify-center font-mono text-[13px] tabular-nums ${
-        pass ? 'font-semibold text-pos' : 'font-normal text-ink2'
-      }`}
-    >
-      {value}
-    </span>
-  );
-}
- 
 
 /** Shared column shares keep the tracked header, native rows, and FOMO rows aligned. */
 const TRACKED_COLS: readonly string[] = SHOW_CLAN
@@ -222,8 +209,7 @@ interface FomoTableProps {
 }
 
 function FomoTable({ users, head = false, limit }: FomoTableProps) {
-  const sortedRows = [...users].sort((a, b) => b.lastTs - a.lastTs);
-  const rows = limit === undefined ? sortedRows : sortedRows.slice(0, limit);
+  const rows = limit === undefined ? users : users.slice(0, limit);
   return (
     <table className="w-full table-fixed border-collapse">
       <colgroup>
@@ -309,14 +295,27 @@ function BreakdownButton({ label, count, onClick }: { label: string; count: numb
 }
 
 /*
- * CA cell: GMGN address link, the token's X account, and a CA search on X. The X button
- * links ONLY to the token's X account and renders as a disabled non-link (never a search)
- * when `xHandle` is unknown; the magnifier always searches the CA on X.
+ * CA cell: GMGN address link, a copy-address button, and a CA search on X.
  */
-function CaCell({ ca, chain, xHandle }: { ca: string; chain: Chain; xHandle?: string }) {
+function CaCell({ ca, chain }: { ca: string; chain: Chain }) {
+  const [copied, setCopied] = useState(false);
+  const timerRef = useRef<number | undefined>(undefined);
   const searchUrl = `https://x.com/search?q=${encodeURIComponent(ca)}`;
   const iconCls =
     'inline-flex h-5 w-5 shrink-0 items-center justify-center rounded text-muted transition-colors hover:bg-surface2 hover:text-pos';
+
+  useEffect(() => () => {
+    if (timerRef.current !== undefined) window.clearTimeout(timerRef.current);
+  }, []);
+
+  const handleCopy = () => {
+    void navigator.clipboard?.writeText(ca).then(() => {
+      setCopied(true);
+      if (timerRef.current !== undefined) window.clearTimeout(timerRef.current);
+      timerRef.current = window.setTimeout(() => setCopied(false), 1500);
+    });
+  };
+
   return (
     <div className="flex w-full items-center justify-center gap-1.5">
       <a
@@ -329,26 +328,15 @@ function CaCell({ ca, chain, xHandle }: { ca: string; chain: Chain; xHandle?: st
       >
         {shortAddr(ca)}
       </a>
-      {xHandle ? (
-        <a
-          href={`https://x.com/${xHandle}`}
-          target="_blank"
-          rel="noopener noreferrer"
-          title={`Open @${xHandle} on X`}
-          aria-label={`Open @${xHandle} on X`}
-          className={iconCls}
-        >
-          <XLogo size={11} weight="bold" />
-        </a>
-      ) : (
-        <span
-          aria-disabled="true"
-          title="No X account on record"
-          className="inline-flex h-5 w-5 shrink-0 cursor-not-allowed items-center justify-center rounded text-muted opacity-40"
-        >
-          <XLogo size={11} weight="bold" />
-        </span>
-      )}
+      <button
+        type="button"
+        onClick={handleCopy}
+        title={copied ? 'Copied!' : `Copy ${ca}`}
+        aria-label={copied ? `Copied contract address ${ca}` : `Copy contract address ${ca}`}
+        className={`${iconCls} cursor-pointer ${copied ? 'text-pos' : ''}`}
+      >
+        {copied ? <Check size={11} weight="bold" /> : <Copy size={11} weight="bold" />}
+      </button>
       <a
         href={searchUrl}
         target="_blank"
@@ -474,7 +462,7 @@ const HL_HEAD = 'text-center!';
  */
 const C_HEAD = `${HL_HEAD} px-3! whitespace-normal!`;
 
-type SortKey = 'holders' | 'trackedIn' | 'trackedInflow' | 'totalBalance' | 'trackedHolding' | 'volume1h' | 'volume24h' | 't100' | 'lf' | 'fresh' | 'mc';
+type SortKey = 'holders' | 'trackedIn' | 'trackedInflow' | 'totalBalance' | 'trackedHolding' | 't100' | 'lf' | 'fresh' | 'mc';
 /** null = default newest activity on A / newest social or native trade on B — no column armed. */
 type SortState = { key: SortKey; dir: 'asc' | 'desc' } | null;
 
@@ -487,8 +475,6 @@ const SORT_LABEL: Record<SortKey, string> = {
   trackedInflow: 'tracked inflow',
   totalBalance: 'total balance',
   trackedHolding: 'tracked holding',
-  volume1h: '1H volume',
-  volume24h: '24H volume',
   t100: 'Top100 multiple',
   lf: 'low float',
   fresh: 'fresh wallet %',
@@ -656,8 +642,6 @@ function SignalHead({
       <SortTh label="Tracked Inflow" col="trackedInflow" sort={sort} onSort={onSort} className={`w-24 ${C_HEAD}`} />
       <SortTh label="Total balance" col="totalBalance" sort={sort} onSort={onSort} className={`w-28 ${C_HEAD}`} />
       <SortTh label="Tracked Holding" col="trackedHolding" sort={sort} onSort={onSort} className={`w-24 ${C_HEAD}`} />
-      <SortTh label="1H Volume" col="volume1h" sort={sort} onSort={onSort} className={`w-24 ${C_HEAD}`} />
-      <SortTh label="24H Volume" col="volume24h" sort={sort} onSort={onSort} className={`w-24 ${C_HEAD}`} />
     </tr>
   );
 }
@@ -871,9 +855,11 @@ export default function SignalTable({
           const keys = current.map((row) => `${row.chain}:${row.ca}`);
           const page = await dataStore.selectSignals({ view: mode, allFactors: factors, keys, offset, append }, signal);
           if (!alive) return;
-          // Activity can move an existing signal into the head. Only pagination grows the window.
+          // Activity or re-passing filters can add an older CA to page.head; sort into the view's true order.
           if (page.next.length > 0) rowBudget.current += append;
-          const rows = page.head.concat(page.rows, page.next);
+          const rows = page.head
+            .concat(page.rows, page.next)
+            .sort((a, b) => compareSignalsByDefaultView(a, b, mode, SHOW_FOMO));
           if (rows.length > rowBudget.current) rows.length = rowBudget.current;
           applyPage(page, rows, !force && append === 0);
         }
@@ -1097,19 +1083,15 @@ export default function SignalTable({
         ? rowInflow(s)
         : key === 'trackedHolding'
           ? rowHolding(s)
-          : key === 'volume1h'
-            ? s.volume1h
-            : key === 't100'
-              ? s.nansen.t100?.multiple
-              : key === 'lf'
-                ? s.nansen.lf
-                : key === 'fresh'
-                  ? s.gmgnFw?.pct
-                  : key === 'mc'
-                    ? s.marketCap
-                    : key === 'trackedIn'
-                      ? rowTrackedIn(s)
-                      : s.volume24h;
+          : key === 't100'
+            ? s.nansen.t100?.multiple
+            : key === 'lf'
+              ? s.nansen.lf
+              : key === 'fresh'
+                ? s.gmgnFw?.pct
+                : key === 'mc'
+                  ? s.marketCap
+                  : rowTrackedIn(s);
 
   const sorted = pagedSource ? signals : [...filtered].sort((a, b) => {
     // Pass ("P") always sinks below every non-P row, in BOTH directions and with no
@@ -1123,7 +1105,7 @@ export default function SignalTable({
       : b.trackedActivityAt - a.trackedActivityAt;
     const av = sortVal(a, sort.key);
     const bv = sortVal(b, sort.key);
-    // A metric with no value yet (1H volume before its first sweep) sinks in BOTH directions.
+    // A metric with no value yet sinks in BOTH directions.
     if (av == null || bv == null) return av === bv ? 0 : av == null ? 1 : -1;
     return sort.dir === 'asc' ? av - bv : bv - av;
   });
@@ -1203,6 +1185,10 @@ export default function SignalTable({
             setSignals((rows) => rows?.map((row) => row.ca === focusedSignal.ca && row.chain === focusedSignal.chain ? { ...row, note } : row) ?? rows);
             notifyTierChange?.();
           }}
+          onVisionNoteSaved={(visionNote) => {
+            setSignals((rows) => rows?.map((row) => row.ca === focusedSignal.ca && row.chain === focusedSignal.chain ? { ...row, visionNote } : row) ?? rows);
+            notifyTierChange?.();
+          }}
           descriptionRefreshKey={descriptionRefreshKey}
         />
         {activityBreakdownModal}
@@ -1228,7 +1214,7 @@ export default function SignalTable({
       ];
 
   const ratedEmpty = mode === 'rated' && visible.length === 0;
-  const colCount = (allFactors ? 17 : 16) + FOMO_EXTRA;
+  const colCount = (allFactors ? 15 : 14) + FOMO_EXTRA;
 
   return (
     <div className="w-full">
@@ -1437,6 +1423,10 @@ export default function SignalTable({
                                   setSignals((rows) => rows?.map((row) => row.ca === s.ca && row.chain === s.chain ? { ...row, note } : row) ?? rows);
                                   notifyTierChange?.();
                                 }} />
+                                <TokenNote variant="vision" ca={s.ca} chain={s.chain} symbol={s.symbol} note={s.visionNote} onSaved={(visionNote) => {
+                                  setSignals((rows) => rows?.map((row) => row.ca === s.ca && row.chain === s.chain ? { ...row, visionNote } : row) ?? rows);
+                                  notifyTierChange?.();
+                                }} />
                               </span>
                             </div>
                             <div className="signal-identity-tier signal-tier-col text-center">
@@ -1453,7 +1443,7 @@ export default function SignalTable({
                               <MarketCapChart ca={s.ca} symbol={s.symbol} marketCap={s.marketCap} history={s.marketCapHistory} />
                             </div>
                             <div className="signal-identity-ca signal-ca-col text-center">
-                              <CaCell ca={s.ca} chain={s.chain} xHandle={s.xHandle} />
+                              <CaCell ca={s.ca} chain={s.chain} />
                             </div>
                             <TokenDescriptionSummary ca={s.ca} chain={s.chain} symbol={s.symbol} refreshKey={descriptionRefreshKey} />
                           </div>
@@ -1500,8 +1490,8 @@ export default function SignalTable({
                             updatedAt={s.nansen.t100History?.at(-1)?.t}
                           />
                         </Td>
-                        <Td className={`w-20 ${NS_CELL}`}>
-                          <SetupValue value={s.nansen.lf !== undefined ? compact(s.nansen.lf) : '—'} pass={s.nansen.pass.lf} />
+                        <Td className={`w-20 text-center ${NS_CELL}`}>
+                          <LowFloatValue setup={s.nansen} />
                         </Td>
                         <Td className={`w-20 ${NS_CELL} ${NS_END}`}>
                           <FreshWalletChart ca={s.ca} symbol={s.symbol} fw={s.gmgnFw} marketCapHistory={s.marketCapHistory} />
@@ -1544,22 +1534,6 @@ export default function SignalTable({
                         <Td className="w-24">
                           <div className="text-center font-mono text-[13px] tabular-nums text-ink2" title={holdingPartial ? 'Σ FOMO position value ÷ CA market cap; unknown users are omitted' : undefined}>
                             <span className={trackedHoldingClass(holding)}>{holding !== undefined ? `${holdingPartial ? '≈' : ''}${pct(holding)}` : '—'}</span>
-                          </div>
-                        </Td>
-                        <Td className="w-24">
-                          <div
-                            className="text-center font-mono text-[13px] tabular-nums text-ink2"
-                            title={s.dataUpdatedAt?.volume24h != null ? `Volume response: ${formatTimestamp(s.dataUpdatedAt.volume24h)}` : undefined}
-                          >
-                            {s.volume1h !== undefined ? usd(s.volume1h) : '—'}
-                          </div>
-                        </Td>
-                        <Td className="w-24">
-                          <div
-                            className="text-center font-mono text-[13px] tabular-nums text-ink2"
-                            title={s.dataUpdatedAt?.volume24h != null ? `Volume response: ${formatTimestamp(s.dataUpdatedAt.volume24h)}` : undefined}
-                          >
-                            <span className={volume24hClass(s.volume24h)}>{usd(s.volume24h)}</span>
                           </div>
                         </Td>
                       </tr>

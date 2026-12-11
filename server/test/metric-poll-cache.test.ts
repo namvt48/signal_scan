@@ -10,6 +10,7 @@ import {
   getTokenState,
   getMetricPollCache,
   insertTrackedCa,
+  listMissingDashboardTargets,
   metricPollNextAllowedAt,
   METRIC_RECOVERY_RETRY_MS,
   open,
@@ -303,6 +304,143 @@ test('metric sweep skips a cached target that became inactive and retains its pr
   assert.equal(after?.response_json, prior?.response_json);
 });
 
+test('a fresh essential kick cannot claim the GMGN endpoint ahead of due volume; clocks stay independent', async (t) => {
+  open(':memory:');
+  const start = Date.now();
+  let now = start;
+  t.mock.method(Date, 'now', () => now);
+  const saved = { mode: config.mode, pollEssentialMs: config.pollEssentialMs, pollVolumeMs: config.pollVolumeMs };
+  Object.assign(config, { mode: 'gmgn', pollEssentialMs: 4 * MC_INTERVAL_MS, pollVolumeMs: MC_INTERVAL_MS });
+  t.after(() => { Object.assign(config, saved); });
+  const ca = 'SHARED-INDEPENDENT';
+  insertTrackedCa({ address: ca, chain: 'sol', note: '' });
+  const calls: MetricKind[] = [];
+  const provider = { ...providerWithCalls(), metric: async (_ca: string, _chain: Chain, kind: MetricKind) => {
+    calls.push(kind);
+    return { price: calls.length, supply: 100, holders: 10, volume24h: calls.length * 40, volume1h: calls.length * 5 };
+  } };
+  const sweep = (kind: 'essential' | 'volume') => metricSweep(provider, kind, kind === 'essential' ? config.pollEssentialMs : config.pollVolumeMs);
+  await sweep('essential');
+  now += MC_INTERVAL_MS;
+  await sweep('essential');
+  await sweep('volume');
+  assert.deepEqual(calls, ['essential', 'volume']);
+  assert.equal(getMetricPollCache(ca, 'sol', 'essential')?.response_at, start);
+  assert.equal(getMetricPollCache(ca, 'sol', 'volume')?.response_at, now);
+  assert.deepEqual(JSON.parse(getTokenState(ca, 'sol')!.market_cap_history_json!), [{ t: start, value: 100 }]);
+  now = start + config.pollEssentialMs - 1;
+  await sweep('essential');
+  now++;
+  await sweep('essential');
+  assert.deepEqual(calls, ['essential', 'volume', 'essential']);
+  assert.deepEqual(JSON.parse(getTokenState(ca, 'sol')!.market_cap_history_json!).at(-1), { t: now, value: 300 });
+});
+
+test('missing first-add volume remains due across reopen; only the real late zero gets a response timestamp', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'overdue-volume-'));
+  const file = join(dir, 'market.sqlite');
+  open(file);
+  t.after(() => { getDb().close(); rmSync(dir, { recursive: true, force: true }); open(':memory:'); });
+  let now = Date.now();
+  t.mock.method(Date, 'now', () => now);
+  const ca = 'PARTIAL-BOOTSTRAP';
+  insertTrackedCa({ address: ca, chain: 'sol', note: '' });
+  let calls = 0;
+  const provider: MarketDataProvider = { ...providerWithCalls(),
+    tokenInfo: async (address, chain) => ({ ...tokenInfo(address, chain), volume24h: undefined,
+      volume1h: undefined, buyVol24h: undefined, sellVol24h: undefined }),
+    metric: async () => { calls++; return { volume24h: 0, volume1h: 0 }; },
+  };
+  await kickToken(provider, ca, 'sol');
+  assert.equal(getMetricPollCache(ca, 'sol', 'volume')?.response_at, null);
+  assert.equal(getTokenState(ca, 'sol')?.volume24h, null);
+  getDb().close();
+  open(file);
+  now += 4 * Math.max(config.pollSetupRetryMs, config.pollVolumeMs, MC_INTERVAL_MS);
+  await metricSweep(provider, 'volume', config.pollVolumeMs);
+  await metricSweep(provider, 'volume', config.pollVolumeMs);
+  assert.equal(calls, 1);
+  assert.equal(getMetricPollCache(ca, 'sol', 'volume')?.response_at, now);
+  assert.equal(getTokenState(ca, 'sol')?.vol_24h_prev_at, now);
+  assert.equal(getTokenState(ca, 'sol')?.volume24h, 0);
+});
+
+test('GMGN partial essential leaves holder work due without discarding the actual price or volume', async (t) => {
+  open(':memory:');
+  let now = Date.now();
+  t.mock.method(Date, 'now', () => now);
+  const mode = config.mode;
+  config.mode = 'gmgn';
+  t.after(() => { config.mode = mode; });
+  const ca = 'PARTIAL-HOLDERS';
+  insertTrackedCa({ address: ca, chain: 'sol', note: '' });
+  const partial = { ...providerWithCalls(), metric: async () => ({ price: 2, supply: 10, volume24h: 0, volume1h: 0 }) };
+  await metricSweep(partial, 'essential', MC_INTERVAL_MS);
+  const missingAt = now;
+  const gate = getMetricPollCache(ca, 'sol', 'essential')!;
+  assert.equal(gate.response_at, null);
+  assert.equal(listMissingDashboardTargets()[0]?.essential, 1);
+  assert.equal(getTokenState(ca, 'sol')?.market_cap, 20);
+  assert.equal(getMetricPollCache(ca, 'sol', 'volume')?.response_at, missingAt);
+  now = Math.max(gate.next_allowed_at, missingAt + MC_INTERVAL_MS);
+  await metricSweep(providerWithCalls(), 'essential', MC_INTERVAL_MS);
+  assert.equal(getMetricPollCache(ca, 'sol', 'essential')?.response_at, now);
+  assert.deepEqual(JSON.parse(getTokenState(ca, 'sol')!.holders_history_json!), [{ t: now, value: 25 }]);
+});
+
+test('a missing GMGN 1h window retains the last actual value and remains owed across reopen until a measured zero', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'gmgn-hour-')), file = join(dir, 'market.sqlite');
+  open(file);
+  const mode = config.mode;
+  config.mode = 'gmgn';
+  t.after(() => { config.mode = mode; getDb().close(); rmSync(dir, { recursive: true }); open(':memory:'); });
+  let now = Date.now();
+  t.mock.method(Date, 'now', () => now);
+  const ca = 'GMGN-24H-NOT-1H';
+  insertTrackedCa({ address: ca, chain: 'sol', note: '' });
+  let calls = 0;
+  const provider = { ...providerWithCalls(), metric: async () => {
+    calls++;
+    if (calls === 1) return { volume24h: 900, volume1h: 42 };
+    if (calls === 2) return { volume24h: 1200 };
+    return { volume24h: 1200, volume1h: 0 };
+  } };
+  const sweep = () => metricSweep(provider, 'volume', MC_INTERVAL_MS);
+  const cache = () => getMetricPollCache(ca, 'sol', 'volume')!;
+  await sweep();
+  const good = now;
+  now += MC_INTERVAL_MS;
+  await sweep();
+  assert.equal(getTokenState(ca, 'sol')?.volume24h, 1200);
+  assert.equal(getTokenState(ca, 'sol')?.vol_1h, 42);
+  assert.equal(cache().response_at, good);
+  assert.ok(cache().failure_count > 0);
+  getDb().close(); open(file);
+  now = Math.max(cache().next_allowed_at, getMetricPollCache(ca, 'sol', 'gmgnMarket')!.next_allowed_at) - 1;
+  await sweep();
+  assert.equal(calls, 2);
+  now++;
+  await sweep();
+  assert.equal(getTokenState(ca, 'sol')?.vol_1h, 0);
+  assert.equal(cache().response_at, now);
+  assert.equal(cache().failure_count, 0);
+});
+
+test('sweep admission uses the same shortened clock as reservation for already cached targets', async (t) => {
+  open(':memory:');
+  const now = Date.now();
+  t.mock.method(Date, 'now', () => now);
+  for (const [address, age] of [['due', 120_000], ['current', 119_999]] as const) {
+    insertTrackedCa({ address, chain: 'sol', note: '' });
+    saveMetricPollResponse(address, 'sol', 'gini', now - age, now + 600_000, { nansenFreshPct: 1 });
+  }
+  await metricSweep(providerWithCalls(), 'gini', 120_000);
+  assert.equal(getMetricPollCache('due', 'sol', 'gini')?.response_at, now);
+  assert.equal(getMetricPollCache('current', 'sol', 'gini')?.response_at, now - 119_999);
+  assert.deepEqual(getAlertMetricObservations(0, 10).map(o => [o.ca, o.snapshot.freshSource, o.value, o.snapshot.holders]),
+    [['due', 'nansen', 12.5, 20]]);
+});
+
 test('first add seeds metric caches and a fresh repeated add makes no provider calls', async () => {
   open(':memory:');
   const ca = 'MC-FIRST-ADD-CA';
@@ -326,9 +464,9 @@ test('first add seeds metric caches and a fresh repeated add makes no provider c
   assert.ok(getMetricPollCache(ca, 'sol', 'gini')?.response_at);
   if (config.mode === 'gmgn') {
     assert.equal(assembleSignals().find((row) => row.ca === ca)?.gmgnFw?.pct, 6.33);
-    assert.deepEqual(getAlertMetricObservations(0, 10).map(({ value, snapshot }) => [value, snapshot.freshSource]), [[6.33, 'gmgn']]);
+    assert.deepEqual(getAlertMetricObservations(0, 10).map(({ value, snapshot }) => [value, snapshot.freshSource]), [[6.33, 'gmgn'], [12.5, 'nansen']]);
   } else {
-    assert.deepEqual(getAlertMetricObservations(0, 10), []);
+    assert.deepEqual(getAlertMetricObservations(0, 10).map(({ value, snapshot }) => [value, snapshot.freshSource]), [[12.5, 'nansen']]);
   }
 });
 

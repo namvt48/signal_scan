@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { rpcEndpointCredential } from '../shared/rpc-key.js';
 
 const HELIUS_ADMIN_URL = 'https://admin-api.helius.xyz/v0/admin/projects';
 const PROJECT_ID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -67,21 +68,30 @@ function unavailable(
   }];
 }
 
-function projectGroups(endpoints: readonly string[], projectIds: readonly string[]): ProjectGroup[] {
+type ProjectPlan = { groups: ProjectGroup[] } | { error: string; endpointIndexes: number[] };
+
+function projectPlan(endpoints: readonly string[], projectIds: readonly string[]): ProjectPlan {
+  const helius: { index: number; apiKey: string | null }[] = [];
+  for (const [index, endpoint] of endpoints.entries()) {
+    const parts = rpcEndpointCredential(endpoint);
+    if (parts?.vendor === 'Helius') helius.push({ index, apiKey: parts.credential });
+  }
+  if (helius.length === 0) return { groups: [] };
+  // Preserve full-list positional IDs; in mixed pools IDs may also list only the Helius slots.
+  const fullList = projectIds.length === endpoints.length;
+  if (!fullList && projectIds.length !== helius.length) {
+    const error = projectIds.length ? 'project_id_count_mismatch' : 'project_ids_not_configured';
+    return { error, endpointIndexes: helius.map(({ index }) => index) };
+  }
   const groups = new Map<string, ProjectGroup>();
-  projectIds.forEach((projectId, endpointIndex) => {
+  helius.forEach(({ index, apiKey }, i) => {
+    const projectId = projectIds[fullList ? index : i]!;
     const group = groups.get(projectId) ?? { projectId, endpointIndexes: [], apiKey: null };
-    group.endpointIndexes.push(endpointIndex);
-    if (group.apiKey === null) {
-      try {
-        group.apiKey = new URL(endpoints[endpointIndex] ?? '').searchParams.get('api-key');
-      } catch {
-        group.apiKey = null;
-      }
-    }
+    group.endpointIndexes.push(index);
+    group.apiKey ??= apiKey;
     groups.set(projectId, group);
   });
-  return [...groups.values()];
+  return { groups: [...groups.values()] };
 }
 
 export class HeliusUsagePoller {
@@ -89,6 +99,7 @@ export class HeliusUsagePoller {
   private readonly now: () => number;
   private readonly pollIntervalMs: number;
   private signature: string | null = null;
+  private groups: ProjectGroup[] = [];
   private nextPollAt = 0;
   private pending: Promise<void> | null = null;
   private usage: HeliusProjectUsage[] = [];
@@ -101,17 +112,10 @@ export class HeliusUsagePoller {
 
   snapshot(endpoints: readonly string[], projectIds: readonly string[]): HeliusProjectUsage[] {
     const now = this.now();
-    const signature = createHash('sha256').update([...endpoints, '\0', ...projectIds].join('\0')).digest('hex');
-    if (signature !== this.signature) {
-      this.signature = signature;
-      this.nextPollAt = 0;
-      this.usage = this.initialUsage(endpoints, projectIds, now);
-    }
-    if (projectIds.length > 0 && projectIds.length !== endpoints.length) {
-      this.usage = unavailable(endpoints.map((_, index) => index), now, 'project_id_count_mismatch');
-    } else if (projectIds.length > 0 && now >= this.nextPollAt && this.pending === null) {
+    const signature = this.configure(endpoints, projectIds, now);
+    if (this.groups.length && now >= this.nextPollAt && this.pending === null) {
       this.nextPollAt = now + this.pollIntervalMs;
-      this.pending = this.refresh(endpoints, projectIds, signature).finally(() => {
+      this.pending = this.refresh(this.groups, signature).finally(() => {
         this.pending = null;
       });
     }
@@ -120,27 +124,25 @@ export class HeliusUsagePoller {
 
   async refreshNow(endpoints: readonly string[], projectIds: readonly string[]): Promise<HeliusProjectUsage[]> {
     const now = this.now();
-    const signature = createHash('sha256').update([...endpoints, '\0', ...projectIds].join('\0')).digest('hex');
-    this.signature = signature;
-    if (projectIds.length === 0) {
-      this.usage = unavailable(endpoints.map((_, index) => index), now, 'project_ids_not_configured');
-    } else if (projectIds.length !== endpoints.length) {
-      this.usage = unavailable(endpoints.map((_, index) => index), now, 'project_id_count_mismatch');
-    } else {
-      this.usage = await this.fetchProjects(endpoints, projectIds, now);
-    }
+    const signature = this.configure(endpoints, projectIds, now);
+    if (this.groups.length) await this.refresh(this.groups, signature);
     this.nextPollAt = now + this.pollIntervalMs;
     return copyUsage(this.usage);
   }
 
-  private initialUsage(endpoints: readonly string[], projectIds: readonly string[], now: number): HeliusProjectUsage[] {
-    if (projectIds.length === 0) {
-      return unavailable(endpoints.map((_, index) => index), now, 'project_ids_not_configured');
+  private configure(endpoints: readonly string[], projectIds: readonly string[], now: number): string {
+    const signature = createHash('sha256').update([...endpoints, '\0', ...projectIds].join('\0')).digest('hex');
+    if (signature === this.signature) return signature;
+    this.signature = signature;
+    this.nextPollAt = 0;
+    const plan = projectPlan(endpoints, projectIds);
+    if ('error' in plan) {
+      this.groups = [];
+      this.usage = unavailable(plan.endpointIndexes, now, plan.error);
+      return signature;
     }
-    if (projectIds.length !== endpoints.length) {
-      return unavailable(endpoints.map((_, index) => index), now, 'project_id_count_mismatch');
-    }
-    return projectGroups(endpoints, projectIds).map((group) => ({
+    this.groups = plan.groups;
+    this.usage = plan.groups.map((group) => ({
       projectId: group.projectId,
       endpointIndexes: [...group.endpointIndexes],
       creditsUsed: null,
@@ -152,25 +154,20 @@ export class HeliusUsagePoller {
       attemptedAtMs: now,
       error: 'poll_pending',
     }));
+    return signature;
   }
 
-  private async refresh(
-    endpoints: readonly string[],
-    projectIds: readonly string[],
-    signature: string,
-  ): Promise<void> {
+  private async refresh(groups: readonly ProjectGroup[], signature: string): Promise<void> {
     const previous = new Map(this.usage.filter((row) => row.projectId !== null).map((row) => [row.projectId!, row]));
-    const fetched = await this.fetchProjects(endpoints, projectIds, this.now(), previous);
+    const fetched = await this.fetchProjects(groups, this.now(), previous);
     if (this.signature === signature) this.usage = fetched;
   }
 
   private async fetchProjects(
-    endpoints: readonly string[],
-    projectIds: readonly string[],
+    groups: readonly ProjectGroup[],
     attemptedAtMs: number,
-    previous = new Map<string, HeliusProjectUsage>(),
+    previous: ReadonlyMap<string, HeliusProjectUsage>,
   ): Promise<HeliusProjectUsage[]> {
-    const groups = projectGroups(endpoints, projectIds);
     return Promise.all(groups.map(async (group) => {
       const old = previous.get(group.projectId);
       try {
@@ -202,6 +199,7 @@ export class HeliusUsagePoller {
     const url = `${HELIUS_ADMIN_URL}/${encodeURIComponent(group.projectId)}/usage`;
     const response = await this.fetcher(url, {
       headers: { 'X-Api-Key': group.apiKey, Accept: 'application/json' },
+      redirect: 'error',
       signal: AbortSignal.timeout(5_000),
     });
     if (!response.ok) throw new HeliusUsageError(`helius_http_${response.status}`);

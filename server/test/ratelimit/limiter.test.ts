@@ -1,7 +1,13 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { EventEmitter, once } from 'node:events';
 import { Limiter } from '../../src/ratelimit/limiter.js';
 import { HttpError, LimiterUnavailableError } from '../../src/ratelimit/types.js';
+
+function releaseGate() {
+  const gate = new EventEmitter();
+  return { held: once(gate, 'release'), release: () => gate.emit('release') };
+}
 
 test('Limiter: maxConcurrency never exceeded', async () => {
   const l = new Limiter('t', { maxConcurrency: 2 });
@@ -20,7 +26,7 @@ test('Limiter: maxConcurrency never exceeded', async () => {
 });
 test('Limiter: same-priority jobs rotate callers under shared concurrency', async () => {
   const l = new Limiter('fair', { maxConcurrency: 1 });
-  const { promise: held, resolve: release } = Promise.withResolvers<void>();
+  const { held, release } = releaseGate();
   const order: string[] = [];
   const first = l.run({ caller: 'a', priority: 1 }, async () => {
     order.push('first-a');
@@ -35,7 +41,7 @@ test('Limiter: same-priority jobs rotate callers under shared concurrency', asyn
 
 test('Limiter: critical work displaces queued background work at capacity', async () => {
   const l = new Limiter('bounded', { maxConcurrency: 1, queueMax: 1 });
-  const { promise: held, resolve: release } = Promise.withResolvers<void>();
+  const { held, release } = releaseGate();
   const blocker = l.run({ caller: 'a', priority: 0 }, async () => { await held; });
   const background = l.run({ caller: 'b', priority: 2 }, async () => 'background');
   const critical = l.run({ caller: 'a', priority: 0 }, async () => 'critical');
@@ -61,7 +67,7 @@ test('Limiter: queued work expires on age or caller deadline', async () => {
     },
   };
   const l = new Limiter('expiry', { maxConcurrency: 1, queueMaxAgeMs: 10 }, clock);
-  const { promise: held, resolve: release } = Promise.withResolvers<void>();
+  const { held, release } = releaseGate();
   const blocker = l.run({}, async () => { await held; });
   const ageExpired = l.run({ caller: 'a' }, async () => 'not-run');
   const deadlineExpired = l.run({ caller: 'b', deadlineAt: 5 }, async () => 'not-run');
@@ -229,19 +235,20 @@ test('Limiter: a 429 gates queued jobs until the shared reset deadline', async (
     maxConcurrency: 1,
     gate: { statuses: [429], fallbackCooldownMs: 40 },
   }, clock);
-  const failed = Promise.withResolvers<never>();
-  const firstStarted = Promise.withResolvers<void>();
+  const upstream = new EventEmitter();
+  const firstStarted = once(upstream, 'started');
   let calls = 0;
   const first = l.run({}, () => {
-    firstStarted.resolve();
-    return failed.promise;
+    const response = once(upstream, 'response');
+    upstream.emit('started');
+    return response;
   });
   const second = l.run({}, async () => {
     calls++;
     return 'second';
   });
-  await firstStarted.promise;
-  failed.reject(new HttpError(429, null, 'rate limited'));
+  await firstStarted;
+  upstream.emit('error', new HttpError(429, null, 'rate limited'));
   await assert.rejects(first, /rate limited/);
   assert.equal(calls, 0, 'queued request must not bypass an armed gate');
   const timer = timers.shift();
@@ -294,4 +301,36 @@ test('Limiter: deferred gate admission rejects when reset exceeds queue age', as
     l.run({}, async () => 'not-run'),
     (error: unknown) => error instanceof LimiterUnavailableError && error.reason === 'gate',
   );
+});
+
+test('Limiter: a rearmed gate prunes every infeasible opt-in waiter without displacing foreground work', async t => {
+  const start = Date.now();
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: start });
+  const l = new Limiter('shared', { maxConcurrency: 2, gate: { statuses: [429], header: 'retry-after' } });
+  const first = releaseGate(), second = releaseGate();
+  const arm = (seconds: string, held: Promise<unknown>) => assert.rejects(l.run({}, async () => {
+    await held; throw new HttpError(429, seconds, 'limited');
+  }), /limited/);
+  const a = arm('1', first.held), b = arm('3', second.held);
+  const sent: string[] = [];
+  const send = (name: string) => async () => { sent.push(name); };
+  const foreground = l.run({ priority: 0 }, send('foreground'));
+  first.release(); await a;
+  const opts = { waitForGate: true, priority: 2 as const, signal: new AbortController().signal };
+  const fits = l.run({ ...opts, deadlineAt: start + 4_000 }, send('fits'));
+  const equal = assert.rejects(l.run({ ...opts, deadlineAt: start + 3_000 }, send('equal')),
+    (e: unknown) => e instanceof LimiterUnavailableError && e.reason === 'gate' && e.retryAt === start + 3_000);
+  const controller = new AbortController();
+  const aborted = assert.rejects(l.run({ ...opts, signal: controller.signal, deadlineAt: start + 4_000 }, send('aborted')),
+    (e: unknown) => e instanceof LimiterUnavailableError && e.reason === 'queue-expired');
+  assert.equal(l.snapshot().queued, 4);
+  controller.abort(); await aborted;
+  second.release(); await b; await equal;
+  assert.equal(l.snapshot().queued, 2);
+  await assert.rejects(l.run({}, send('ordinary')), /gated until/);
+  t.mock.timers.tick(2_999);
+  assert.deepEqual(sent, []);
+  t.mock.timers.tick(1);
+  await Promise.all([foreground, fits]);
+  assert.deepEqual(sent, ['foreground', 'fits']);
 });

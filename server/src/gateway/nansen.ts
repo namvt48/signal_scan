@@ -150,6 +150,12 @@ export async function handleNansenCredit(
 ): Promise<DispatchResult> {
   const parsed = parseNansenCredit(rawBody);
   if (!parsed.ok) return denial(400, 'bad_request');
+  const { endpoint, body } = parsed.value;
+  if (endpoint.split('?', 1)[0].replace(/\/+$/, '') === '/api/v1/tgm/flows' && body && typeof body === 'object'
+      && 'label' in body && body.label === 'exchange' && 'chain' in body
+      && (body.chain === 'solana' || body.chain === 'sol' || config.nansenLfPaused)) {
+    return denial(403, 'nansen_lf_disabled');
+  }
   const req: GatewayRequest = {
     provider: NANSEN_CREDIT_LIMITER,
     endpoint: parsed.value.endpoint,

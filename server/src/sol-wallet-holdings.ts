@@ -1,4 +1,4 @@
-import { clearZeroHolding, getDb } from './db.js';
+import { getDb, recordZeroHolding } from './db.js';
 import { getTrackingSinceMs } from './settings.js';
 import { replaceWalletBalances } from './ingest.js';
 import type { WalletTokenHolding } from './providers/provider.js';
@@ -18,7 +18,6 @@ export function saveSolWalletHoldings(walletId: string, rows: WalletTokenHolding
     const trackedBuys = new Set((db.prepare(
       "SELECT DISTINCT ca FROM wallet_trades WHERE wallet_id = ? AND chain = 'sol' AND side = 'buy' AND source = 'watch'",
     ).all(walletId) as { ca: string }[]).map(({ ca }) => ca));
-    const rowsToPersist = validRows.filter((row) => row.amount > 0 || trackedBuys.has(row.ca));
 
     const existingMemberships = new Set((db.prepare(
       "SELECT ca FROM sol_wallet_holding_membership WHERE wallet_id = ? AND chain = 'sol'",
@@ -26,9 +25,8 @@ export function saveSolWalletHoldings(walletId: string, rows: WalletTokenHolding
     const existingStates = new Set((db.prepare(
       "SELECT ca FROM wallet_token_state WHERE wallet_id = ? AND chain = 'sol'",
     ).all(walletId) as { ca: string }[]).map(({ ca }) => ca));
-    const existingZeros = new Set((db.prepare(
-      "SELECT ca FROM zero_holdings WHERE member_type = 'wallet' AND member_id = ? AND chain = 'sol'",
-    ).all(walletId) as { ca: string }[]).map(({ ca }) => ca));
+    const rowsToPersist = validRows.filter((row) =>
+      row.amount > 0 || trackedBuys.has(row.ca) || existingMemberships.has(row.ca) || existingStates.has(row.ca));
 
     replaceWalletBalances(walletId, 'sol', rowsToPersist);
 
@@ -38,19 +36,15 @@ export function saveSolWalletHoldings(walletId: string, rows: WalletTokenHolding
     const insertMembership = db.prepare(
       "INSERT OR IGNORE INTO sol_wallet_holding_membership (wallet_id, ca, chain) VALUES (?, ?, 'sol')",
     );
-    const removeState = db.prepare(
-      "DELETE FROM wallet_token_state WHERE wallet_id = ? AND ca = ? AND chain = 'sol'",
-    );
     for (const row of validRows) {
       if (row.amount > 0) {
         if (!existingMemberships.has(row.ca)) insertMembership.run(walletId, row.ca);
-        if (existingZeros.has(row.ca)) clearZeroHolding('wallet', walletId, row.ca, 'sol');
         continue;
       }
-      if (existingMemberships.has(row.ca)) removeMembership.run(walletId, row.ca);
-      if (trackedBuys.has(row.ca)) continue;
-      if (existingStates.has(row.ca)) removeState.run(walletId, row.ca);
-      if (existingZeros.has(row.ca)) clearZeroHolding('wallet', walletId, row.ca, 'sol');
+      if (!existingMemberships.has(row.ca)) continue;
+      // Legacy SOL membership can exist without the positive state row.
+      if (!existingStates.has(row.ca)) recordZeroHolding('wallet', walletId, row.ca, 'sol', undefined, true);
+      removeMembership.run(walletId, row.ca);
     }
     return true;
   });

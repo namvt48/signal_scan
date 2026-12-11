@@ -1,5 +1,5 @@
 import caNoteIcon from '../assets/ca-note.png';
-import { NotePencil } from '@phosphor-icons/react';
+import { NotePencil, Star } from '@phosphor-icons/react';
 import { useEffect, useRef, useState, type ClipboardEvent, type KeyboardEvent } from 'react';
 import { createPortal } from 'react-dom';
 import type { Chain } from '../types';
@@ -58,10 +58,20 @@ function selectionAtEditorEnd(editor: HTMLElement, saved?: Range): Range {
 }
 
 
-interface Props { ca: string; chain: Chain; symbol?: string; note?: string; onSaved: (note: string) => void }
+interface Props {
+  ca: string;
+  chain: Chain;
+  symbol?: string;
+  note?: string;
+  variant?: 'note' | 'vision';
+  onSaved: (note: string) => void;
+}
 type Point = { top: number; left: number; width: number; height: number; side: 'above' | 'below'; arrow: number };
 
-export function TokenNote({ ca, chain, symbol, note = '', onSaved }: Props) {
+export function TokenNote({ ca, chain, symbol, note = '', variant = 'note', onSaved }: Props) {
+  const isVision = variant === 'vision';
+  const label = isVision ? 'vision' : 'note';
+  const labelCap = isVision ? 'Vision' : 'Note';
   const { role } = useAuth();
   const isAdmin = role === 'admin';
   const [open, setOpen] = useState(false);
@@ -197,13 +207,22 @@ export function TokenNote({ ca, chain, symbol, note = '', onSaved }: Props) {
     window.requestAnimationFrame(() => button.current?.focus());
   };
 
-  const save = async () => {
+  const save = async (override?: string) => {
     if (!isAdmin || saving) return;
-    const savedNote = area.current ? syncDraft(area.current) : draft;
+    const savedNote = override !== undefined ? override : (area.current ? syncDraft(area.current) : draft);
     if (savedNote.length > MAX_NOTE_LENGTH) { setError('Note has reached its maximum size.'); return; }
     setSaving(true); setError('');
-    try { await dataStore.setNote(ca, chain, savedNote); onSaved(savedNote); setOpen(false); window.requestAnimationFrame(() => button.current?.focus()); }
-    catch (e) { setError(e instanceof Error ? e.message : 'Could not save note. Please try again.'); }
+    try {
+      if (isVision) {
+        await dataStore.setVisionNote(ca, chain, savedNote);
+      } else {
+        await dataStore.setNote(ca, chain, savedNote);
+      }
+      onSaved(savedNote);
+      setOpen(false);
+      window.requestAnimationFrame(() => button.current?.focus());
+    }
+    catch (e) { setError(e instanceof Error ? e.message : `Could not save ${label}. Please try again.`); }
     finally { setSaving(false); }
   };
   const onKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
@@ -224,10 +243,10 @@ export function TokenNote({ ca, chain, symbol, note = '', onSaved }: Props) {
     <button
       ref={button}
       type="button"
-      aria-label={`${isAdmin ? 'Edit' : 'View'} note${symbol ? ` for ${symbol}` : ''}`}
-      aria-describedby={preview && !open && note ? `note-preview-${chain}-${ca}` : undefined}
+      aria-label={`${isAdmin ? 'Edit' : 'View'} ${label}${symbol ? ` for ${symbol}` : ''}`}
+      aria-describedby={preview && !open && note ? `${variant}-preview-${chain}-${ca}` : undefined}
       aria-expanded={open || preview}
-      title={isAdmin ? (note ? 'Edit saved note' : 'Add note') : 'View note'}
+      title={isAdmin ? (note ? `Edit saved ${label}` : `Add ${label}`) : `View ${label}`}
       onMouseEnter={() => { if (note && !open) { clearPreviewTimer(); setPreview(true); } }}
       onMouseLeave={() => { previewTimer.current = window.setTimeout(() => setPreview(false), 140); }}
       onFocus={() => { if (note && !open) setPreview(true); }}
@@ -235,36 +254,40 @@ export function TokenNote({ ca, chain, symbol, note = '', onSaved }: Props) {
         if (!event.currentTarget.parentElement?.contains(event.relatedTarget as Node | null)) setPreview(false);
       }}
       onClick={() => { clearPreviewTimer(); setPreview(false); setDraft(note); setOpen(true); }}
-      className={`note-flag${note ? ' has-note' : ''}`}
+      className={`note-flag${note ? ' has-note' : ''}${isVision ? ' is-vision' : ''}`}
     >
       {note ? (
-        <span aria-hidden="true" className="note-flag-mark">
-          <img src={caNoteIcon} width={21.6} height={21.6} alt="" />
+        <span aria-hidden="true" className={`note-flag-mark${isVision ? ' is-vision' : ''}`}>
+          {isVision ? <Star size={22} weight="fill" aria-hidden="true" /> : <img src={caNoteIcon} width={21.6} height={21.6} alt="" />}
         </span>
-      ) : <NotePencil size={26} weight="regular" aria-hidden="true" />}
+      ) : isVision ? (
+        <Star size={24} weight="regular" aria-hidden="true" />
+      ) : (
+        <NotePencil size={26} weight="regular" aria-hidden="true" />
+      )}
     </button>
-    {preview && !open && createPortal(<section ref={popup} id={`note-preview-${chain}-${ca}`} role="tooltip" aria-label={`Saved note${symbol ? ` for ${symbol}` : ''}`} onMouseEnter={clearPreviewTimer} onMouseLeave={() => { previewTimer.current = window.setTimeout(() => setPreview(false), 140); }} onFocus={clearPreviewTimer} className={`note-pop note-tip ${point.side}`} style={popStyle}>
+    {preview && !open && createPortal(<section ref={popup} id={`${variant}-preview-${chain}-${ca}`} role="tooltip" aria-label={`Saved ${label}${symbol ? ` for ${symbol}` : ''}`} onMouseEnter={clearPreviewTimer} onMouseLeave={() => { previewTimer.current = window.setTimeout(() => setPreview(false), 140); }} onFocus={clearPreviewTimer} className={`note-pop note-tip ${point.side}${isVision ? ' is-vision' : ''}`} style={popStyle}>
       <div className="note-pop-content note-tip-content">
-        <div className="note-tip-head"><b>{symbol ? `$${symbol.toUpperCase()}` : ca.slice(0, 10)}</b> · Saved note</div>
+        <div className="note-tip-head"><b>{symbol ? `$${symbol.toUpperCase()}` : ca.slice(0, 10)}</b> · Saved {label}</div>
         <div className="note-tip-body">{renderNote(note)}</div>
         <div className="note-tip-foot">Click to edit</div>
       </div>
     </section>, document.body)}
     {open && createPortal(<>
-      <button aria-label="Close note" tabIndex={-1} onClick={close} className="fixed inset-0 z-[1000] cursor-default" />
-      <section ref={popup} role="dialog" aria-modal="false" aria-label={`Note${symbol ? ` for ${symbol}` : ''}`} className={`note-pop note-editor ${point.side}`} style={popStyle} onKeyDown={(e) => { if (e.key === 'Escape') { e.stopPropagation(); close(); } }}>
+      <button aria-label={`Close ${label}`} tabIndex={-1} onClick={close} className="fixed inset-0 z-[1000] cursor-default" />
+      <section ref={popup} role="dialog" aria-modal="false" aria-label={`${labelCap}${symbol ? ` for ${symbol}` : ''}`} className={`note-pop note-editor ${point.side}`} style={popStyle} onKeyDown={(e) => { if (e.key === 'Escape') { e.stopPropagation(); close(); } }}>
         <div className="note-pop-content note-editor-content">
           <div className="note-ed-head">
-            <span className="note-ed-ico"><NotePencil size={28} weight="bold" aria-hidden="true" /></span>
-            <strong className="note-ed-title">{symbol ? `$${symbol.toUpperCase()}` : ca.slice(0, 10)} <span>· Note</span></strong>
+            <span className="note-ed-ico">{isVision ? <Star size={28} weight="bold" aria-hidden="true" /> : <NotePencil size={28} weight="bold" aria-hidden="true" />}</span>
+            <strong className="note-ed-title">{symbol ? `$${symbol.toUpperCase()}` : ca.slice(0, 10)} <span>· {labelCap}</span></strong>
           </div>
           <div
             ref={area}
             role="textbox"
             aria-multiline="true"
-            aria-label="Token note"
+            aria-label={`Token ${label}`}
             aria-readonly={!isAdmin}
-            data-placeholder={isAdmin ? 'Add context for this token… Paste an image to attach it.' : 'No note yet'}
+            data-placeholder={isAdmin ? `Add ${label} for this token… Paste an image to attach it.` : `No ${label} yet`}
             contentEditable={isAdmin}
             suppressContentEditableWarning
             spellCheck
@@ -282,7 +305,7 @@ export function TokenNote({ ca, chain, symbol, note = '', onSaved }: Props) {
           {error && <p role="alert" className="note-ed-error">{error}</p>}
           <div className="note-ed-foot">
             {isAdmin
-              ? <><span className="note-ed-hint" title="Shift+Enter adds a new line">Enter saves</span><span className="note-ed-count">{draft.length}/{MAX_NOTE_LENGTH}</span><button type="button" onClick={close} className="note-btn ghost">Cancel</button><button type="button" disabled={saving} onClick={() => void save()} className="note-btn primary">{saving ? 'Saving…' : 'Save'}</button></>
+              ? <><span className="note-ed-hint" title="Shift+Enter adds a new line">Enter saves</span><span className="note-ed-count">{draft.length}/{MAX_NOTE_LENGTH}</span>{note && <button type="button" disabled={saving} onClick={() => void save('')} className="note-btn danger" aria-label={`Delete ${label}`}>Delete {label}</button>}<button type="button" onClick={close} className="note-btn ghost">Cancel</button><button type="button" disabled={saving} onClick={() => void save()} className="note-btn primary">{saving ? 'Saving…' : 'Save'}</button></>
               : <span className="note-ed-hint">Read only · Only admins can edit</span>}
           </div>
         </div>

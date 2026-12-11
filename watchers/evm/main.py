@@ -16,7 +16,7 @@ import threading
 
 from watchers.common import config, emit
 from watchers.common import state as st_mod
-from watchers.common.config import HERE, _mask
+from watchers.common.config import HERE
 from watchers.evm import classify as cl
 from watchers.evm import feed, journal as journal_mod
 
@@ -43,7 +43,7 @@ def load_wallets(path, chains=None):
                     per[c].append(a.lower())
             return per, "api"
     except Exception as ex:
-        print(f"  ! api wallets: {type(ex).__name__}: {str(ex)[:60]}", file=sys.stderr)
+        print(f"  ! api wallets: {type(ex).__name__}", file=sys.stderr)
     if os.path.exists(path):
         for line in open(path):
             s = line.strip()
@@ -152,9 +152,7 @@ def main() -> None:
     per, src = load_wallets(args.wallets, chains)
     n = sum(len(v) for v in per.values())
     if not n:
-        sys.exit(
-            f"không có ví EVM nào (source={src}): {args.wallets} hay {config._api_url}/api/wallets"
-        )
+        sys.exit(f"không có ví EVM nào trên các chain đã chọn (source={src})")
 
     store = journal_mod.Journal(os.path.join(HERE, "evm_watch_journal.sqlite3"))
     try:
@@ -167,8 +165,8 @@ def main() -> None:
             f" | feed={args.feed} | conf={args.confirmations} | min ${config.min_usd}",
             flush=True,
         )
-        endpoints = " ".join(f"rpc_{c}={_mask(feed.rpc_url(c))}" for c in chains)
-        print(f"# {endpoints}", flush=True)
+        pools = " ".join(f"rpc_count_{c}={len(feed.rpc_urls(c))}" for c in chains)
+        print(f"# {pools}", flush=True)
         opts = {
             "conf": args.confirmations,
             "span": args.chunk,

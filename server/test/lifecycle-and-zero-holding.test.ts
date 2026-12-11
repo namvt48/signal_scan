@@ -15,16 +15,16 @@ import {
   recordZeroHolding,
   setTier,
   upsertFomoHolding,
+  syncFomoApiBalancesSnapshot,
   upsertFomoPosition,
 } from '../src/db.js';
 import { insertTrades, replaceWalletBalances, upsertTokenInfo } from '../src/ingest.js';
-import { assembleSignals, fomoUserStats, trackedWalletStats } from '../src/signals.js';
-import { insertWallet, insertFomoUser, insertFomoTrade } from '../src/db.js';
+import { assembleSignals, fomoUserStats, fomoUserStatsByCa, trackedWalletStats, trackedWalletStatsByCa } from '../src/signals.js';
 import { setPollerDeps, walletSweep } from '../src/poller.js';
 import { configureWalletDiscovery, enqueueAllWalletDiscoveries, pendingWalletDiscoveryPairs, walletDiscoveryIdle } from '../src/wallet-holdings-discovery.js';
 import type { MarketDataProvider } from '../src/providers/provider.js';
 
-describe('CA Lifecycle (48h soft-deactivation) and 24h zero-holding membership', () => {
+describe('CA lifecycle and retained zero-balance Tracked by members', () => {
   beforeEach(() => {
     open(':memory:');
   });
@@ -101,7 +101,7 @@ describe('CA Lifecycle (48h soft-deactivation) and 24h zero-holding membership',
 
   });
 
-  it('Instance A Tracked by: wallet stays in Tracked by for 24h after holding hits 0%, removed after 24h', () => {
+  it('wallet watch BUY stays in Tracked by after more than 24h at zero', () => {
     const CA = 'sol-test-wallet-holding-ca-1111111111111';
     insertTrackedCa({ address: CA, chain: 'sol', note: '' });
 
@@ -133,17 +133,17 @@ describe('CA Lifecycle (48h soft-deactivation) and 24h zero-holding membership',
     const twentyFiveHoursAgo = now - 25 * HOUR;
     getDb().prepare("UPDATE zero_holdings SET zero_at = ? WHERE member_type = 'wallet' AND member_id = ?").run(twentyFiveHoursAgo, wallet.id);
 
-    // After 24h at zero holding: REMOVED from Tracked by!
     stats = trackedWalletStats(CA, 'sol', now);
-    assert.equal(stats.length, 0, 'Wallet must be removed from Tracked by after holding is 0% for >= 24h');
+    assert.deepEqual(stats.map(({ name, balUsd }) => [name, balUsd]), [['Whale1', 0]]);
+    assert.deepEqual(trackedWalletStatsByCa(now, [{ ca: CA, chain: 'sol' }]).get(`sol:${CA}`), stats);
 
     // If wallet buys again: holding becomes > 0
     replaceWalletBalances(wallet.id, 'sol', [{ ca: CA, amount: 200 }]);
     stats = trackedWalletStats(CA, 'sol', now);
-    assert.equal(stats.length, 1, 'Wallet must return to Tracked by when buying again');
+    assert.equal(stats[0]?.holdingAmount, 200);
   });
 
-  it('Instance B FOMO by: user stays in FOMO by for 24h after holding hits 0%, removed after 24h', () => {
+  it('FOMO BUY stays in Tracked by when its zero measurement is stale', () => {
     const CA = 'sol-test-fomo-holding-ca-2222222222222';
     insertTrackedCa({ address: CA, chain: 'sol', note: 'fomo' });
 
@@ -194,15 +194,12 @@ describe('CA Lifecycle (48h soft-deactivation) and 24h zero-holding membership',
     assert.equal(stats.length, 1, 'FOMO user must remain in FOMO by when zero-holding is < 24h');
     assert.equal(stats[0]?.handle, 'trader_fomo_1');
 
-    // Holding has been 0 for 26 hours (> 24h)
-    const twentySixHoursAgo = now - 26 * HOUR;
-    getDb().prepare("UPDATE zero_holdings SET zero_at = ? WHERE member_type = 'fomo' AND member_id = ?").run(twentySixHoursAgo, fomoUser.id);
+    const later = now + 26 * HOUR;
+    stats = fomoUserStats(CA, 'sol', later);
+    assert.deepEqual(stats.map(({ handle, lastTs, balUsd }) => [handle, lastTs, balUsd]), [['trader_fomo_1', 0, undefined]]);
+    assert.deepEqual(fomoUserStatsByCa(later, [{ ca: CA, chain: 'sol' }]).get(`sol:${CA}`), stats);
 
-    // After 24h at zero holding: REMOVED from FOMO by!
-    stats = fomoUserStats(CA, 'sol', now);
-    assert.equal(stats.length, 0, 'FOMO user must be removed from FOMO by after holding is 0% for >= 24h');
-
-    // If position has positive amount again: returns to FOMO by
+    // A fresh positive amount makes the retained balance known again.
     upsertFomoPosition({
       fomo_user_id: fomoUser.id,
       ca: CA,
@@ -219,7 +216,56 @@ describe('CA Lifecycle (48h soft-deactivation) and 24h zero-holding membership',
     });
 
     stats = fomoUserStats(CA, 'sol', now);
-    assert.equal(stats.length, 1, 'FOMO user must return to FOMO by when holding becomes positive again');
+    assert.equal(stats[0]?.holdingAmount, 500);
+  });
+
+  it('orders both Tracked by groups by recent trade, then positive Bal, then name', () => {
+    const ca = 'tracked-by-order';
+    const now = Date.now();
+    insertTrackedCa({ address: ca, chain: 'sol', note: '' });
+    upsertTokenInfo({ ca, chain: 'sol', symbol: 'SORT', price: 1, supply: 100,
+      marketCap: 100, liquidity: 10, volume24h: 0, buyVol24h: 0, sellVol24h: 0, holders: 0 });
+    const entries = [
+      { name: 'Z latest', age: 10, amount: 0 },
+      { name: 'B recent', age: 20, amount: 90 },
+      { name: 'Y high', age: 86_400_000 + 1, amount: 60 },
+      { name: 'B low', age: 2 * 86_400_000, amount: 10 },
+      { name: 'A unknown', age: 2 * 86_400_000, amount: undefined },
+      { name: 'C zero', age: 2 * 86_400_000, amount: 0 },
+    ];
+    for (const [i, { name, age, amount }] of entries.entries()) {
+      const wallet = insertWallet({ address: `order-wallet-${i}`, chain: 'sol', name, tags: [], source: 'watch' });
+      const user = insertFomoUser({ handle: `order-user-${i}`, name });
+      insertTrades(wallet.id, [{ ca, chain: 'sol', tx: `order-wallet-buy-${i}`, ts: now - age, side: 'buy', amountUsd: 1, price: 1 }], 'watch');
+      insertFomoTrade({ fomo_user_id: user.id, event_id: `order-user-buy-${i}`, ca, chain: 'sol', type: 'buy', ts: now - age });
+      if (amount === undefined) continue;
+      replaceWalletBalances(wallet.id, 'sol', [{ ca, amount }]);
+      upsertFomoHolding({ fomo_user_id: user.id, ca, chain: 'sol', wallet: `fomo-wallet-${i}`, amount, pct: null, measured_at: now });
+    }
+    const walletRows = trackedWalletStats(ca, 'sol', now);
+    const fomoRows = fomoUserStats(ca, 'sol', now);
+    const expected = entries.map(({ name }) => name);
+    assert.deepEqual(walletRows.map(({ name }) => name), expected);
+    assert.deepEqual(fomoRows.map(({ name }) => name), expected);
+    assert.deepEqual(trackedWalletStatsByCa(now).get(`sol:${ca}`), walletRows);
+    assert.deepEqual(fomoUserStatsByCa(now).get(`sol:${ca}`), fomoRows);
+  });
+
+  it('retains FOMO balance-only members without admitting users first seen at zero', () => {
+    const ca = 'fomo-api-only-exit';
+    insertTrackedCa({ address: ca, chain: 'sol', note: '' });
+    const held = insertFomoUser({ handle: 'held' });
+    const neverHeld = insertFomoUser({ handle: 'never-held' });
+    const now = Date.now();
+    for (const [user, amount, checkedAt] of [[held, 5, now - 1], [held, 0, now], [neverHeld, 0, now]] as const) {
+      syncFomoApiBalancesSnapshot(user.id, [{
+        fomo_user_id: user.id, ca, chain: 'sol', status: null, trade_id: null, amount, cost_basis_usd: null,
+        avg_entry_price: null, price_usd: null, realized_pnl_usd: null, unrealized_pnl_usd: null, fetched_at: checkedAt,
+      }], checkedAt, true, new Set(['sol']));
+    }
+    const rows = fomoUserStats(ca, 'sol', now);
+    assert.deepEqual(rows.map(({ handle, balUsd, lastTs }) => [handle, balUsd, lastTs]), [['held', 0, 0]]);
+    assert.deepEqual(fomoUserStatsByCa(now).get(`sol:${ca}`), rows);
   });
 
   it('walletSweep: soft-deactivates 48h untracked CAs and score-0 CAs preserving token_state, hard-deletes Pass CAs', async () => {

@@ -9,10 +9,15 @@ import math
 import os
 import statistics
 import sys
+import threading
 import time
 
 from watchers.common import config
 from watchers.common.config import WSOL, quotes_map
+
+_price_lock = threading.RLock()
+_DEXSCREENER_HOT_TIMEOUT_S = float(os.environ.get("DEXSCREENER_HOT_TIMEOUT_S", "2.5"))
+_DEXSCREENER_BATCH_MAX = 30
 
 # ---------- metadata cache ----------
 
@@ -122,21 +127,25 @@ def _price_from_pairs(pairs, mint):
     return sym, statistics.median(pxs)
 
 
-def token_info(mint, chain="sol"):
+def _is_cached(key: str, now: float) -> bool:
+    if key not in _info:
+        return False
+    if key not in _info_at and key not in _info_miss:
+        return True  # seed (test/fixture) — hit vĩnh viễn
+    if key in _info_miss and now - _info_miss[key] < _INFO_RETRY_S:
+        return True
+    if key in _info_at and key not in _info_miss and now - _info_at[key] < _INFO_TTL_S:
+        return True
+    return False
+
+
+def token_info(mint, chain="sol", timeout: float | None = None):
     """Return cached (symbol, price), retaining good values across failed refreshes."""
     # Sol keeps the legacy bare-mint key; EVM addresses are chain-specific.
     key = mint if chain == "sol" else f"{chain}:{mint}"
     now = time.time()
-    if key in _info:
-        if key not in _info_at and key not in _info_miss:
-            return _info[key]  # seed (test/fixture) — hit vĩnh viễn
-        if key in _info_miss and now - _info_miss[key] < _INFO_RETRY_S:
-            return _info[key]
-        if (
-            key in _info_at
-            and key not in _info_miss
-            and now - _info_at[key] < _INFO_TTL_S
-        ):
+    with _price_lock:
+        if _is_cached(key, now):
             return _info[key]
     sym, px = None, 0.0
     if _use_gmgn():
@@ -146,21 +155,73 @@ def token_info(mint, chain="sol"):
             d = config.gateway_json(
                 "/v1/dexscreener",
                 {"endpoint": "tokens", "params": {"addresses": mint}},
-                timeout=15,
+                timeout=timeout if timeout is not None else _DEXSCREENER_HOT_TIMEOUT_S,
             )
             sym, px = _price_from_pairs(d.get("pairs") or [], mint)
         except Exception:
             pass
-    if sym and isinstance(px, (int, float)) and math.isfinite(px) and px > 0:
-        _info[key] = (sym, px)
-        _info_at[key] = now
-        _info_miss.pop(key, None)
-    else:
-        if key not in _info or _info[key][1] <= 0:
-            _info[key] = (sym or mint[:6] + "…", 0.0)
-        _info_miss[key] = now
-    time.sleep(0.1)
-    return _info[key]
+    with _price_lock:
+        if sym and isinstance(px, (int, float)) and math.isfinite(px) and px > 0:
+            _info[key] = (sym, px)
+            _info_at[key] = now
+            _info_miss.pop(key, None)
+        else:
+            if key not in _info or _info[key][1] <= 0:
+                _info[key] = (sym or mint[:6] + "…", 0.0)
+            _info_miss[key] = now
+        return _info[key]
+
+
+def warm_prices_batch(mints: list[str], chain: str = "sol", timeout: float | None = None) -> None:
+    """Warm multiple uncached mints in a single batched DexScreener call (low latency)."""
+    if not mints:
+        return
+    if _use_gmgn():
+        for m in mints:
+            try:
+                token_info(m, chain=chain, timeout=timeout)
+            except Exception:
+                pass
+        return
+    now = time.time()
+    uncached: list[str] = []
+    seen_m: set[str] = set()
+    with _price_lock:
+        for m in mints:
+            if not m or m in seen_m:
+                continue
+            seen_m.add(m)
+            key = m if chain == "sol" else f"{chain}:{m}"
+            if not _is_cached(key, now):
+                uncached.append(m)
+    if not uncached:
+        return
+    req_timeout = timeout if timeout is not None else _DEXSCREENER_HOT_TIMEOUT_S
+    for i in range(0, len(uncached), _DEXSCREENER_BATCH_MAX):
+        chunk = uncached[i : i + _DEXSCREENER_BATCH_MAX]
+        pairs = []
+        try:
+            d = config.gateway_json(
+                "/v1/dexscreener",
+                {"endpoint": "tokens", "params": {"addresses": ",".join(chunk)}},
+                timeout=req_timeout,
+            )
+            pairs = d.get("pairs") or []
+        except Exception:
+            pairs = []
+        now_done = time.time()
+        with _price_lock:
+            for m in chunk:
+                key = m if chain == "sol" else f"{chain}:{m}"
+                sym, px = _price_from_pairs(pairs, m)
+                if sym and isinstance(px, (int, float)) and math.isfinite(px) and px > 0:
+                    _info[key] = (sym, px)
+                    _info_at[key] = now_done
+                    _info_miss.pop(key, None)
+                else:
+                    if key not in _info or _info[key][1] <= 0:
+                        _info[key] = (sym or m[:6] + "…", 0.0)
+                    _info_miss[key] = now_done
 
 
 def get_price_usd(ca: str, chain: str = "sol") -> float | None:
@@ -171,27 +232,30 @@ def get_price_usd(ca: str, chain: str = "sol") -> float | None:
     return token_info(ca, chain)[1] or None
 
 
-def _warm_prices(tx) -> None:
-    """Warm `_info` cho mọi mint trong tx TRƯỚC detect_swaps.
-
-    `_swap_event` không chạm mạng, chỉ đọc cache `_info`. Warm giá trước detect
-    để trade có valuation khi nguồn giá sẵn sàng; nếu chưa có giá, emitter bỏ
-    amountUsd/price thay vì tạo BUY giá 0. BUY thật vẫn được gửi tới API.
-    WSOL/stablecoin nằm trong `quotes_map` nên vòng lặp dưới BỎ QUA ⇒ riêng giá
-    SOL phải warm đường `_sol_px` (nhánh quote WSOL đọc biến này, không đọc
-    `_info`). Fail-soft: mint không lấy được giá không được chặn tx."""
+def _warm_prices(tx, target_wallets=None) -> None:
+    """Warm `_info` cho các mint trong tx TRƯỚC detect_swaps bằng 1 batch call nhanh."""
     meta = tx.get("meta") or {}
     rows = (meta.get("preTokenBalances") or []) + (meta.get("postTokenBalances") or [])
-    for b in rows:
-        m = b.get("mint")
-        if not m or m in quotes_map:
-            continue
-        try:
-            token_info(m)
-        except Exception:
-            pass
+    wallet_set = set(target_wallets) if target_wallets else None
+    mints: list[str] = []
+    if wallet_set:
+        for b in rows:
+            m = b.get("mint")
+            if m and m not in quotes_map and b.get("owner") in wallet_set:
+                mints.append(m)
+    if not mints:
+        for b in rows:
+            m = b.get("mint")
+            if m and m not in quotes_map:
+                mints.append(m)
+    # Include WSOL in the same batch check if its cache expired
+    mints.append(WSOL)
     try:
-        px = token_info(WSOL)[1]
+        warm_prices_batch(mints, chain="sol", timeout=_DEXSCREENER_HOT_TIMEOUT_S)
+    except Exception:
+        pass
+    try:
+        px = token_info(WSOL, timeout=_DEXSCREENER_HOT_TIMEOUT_S)[1]
         if px > 0 and math.isfinite(px):
             _sol_px["v"] = px
     except Exception:

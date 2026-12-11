@@ -1,4 +1,12 @@
-export interface HistoryPoint {
+export interface FreshEstimate {
+  supplyGapPct?: number;
+  ageUpperPct?: number;
+  ageLowerPct?: number;
+  assumed30dSupplyPct?: number;
+  unresolvedSupplyPct?: number;
+}
+
+export interface HistoryPoint extends FreshEstimate {
   t: number;
   value: number;
   peakBalance?: number;

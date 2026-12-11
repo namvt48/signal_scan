@@ -1,7 +1,7 @@
 import { useEffect, useId, useLayoutEffect, useRef, useState, type PointerEvent as ReactPointerEvent } from 'react';
 import { createPortal } from 'react-dom';
-import { fmtDate, fmtInt, formatTimestamp, pct, usd } from '../lib/format';
-import { aggregateHistoryPoints, MAX_CHART_POINTS, type HistoryPoint } from '../lib/chartHistory';
+import { fmtDate, fmtInt, formatTimestamp, freshEstimateDetail, freshReading, pct, usd } from '../lib/format';
+import { aggregateHistoryPoints, MAX_CHART_POINTS, type FreshEstimate, type HistoryPoint } from '../lib/chartHistory';
 import { CHART_POINT_HIT_RADIUS, findNearestChartPointIndex, type ChartPointPosition } from '../lib/chartPointHitTest';
 
 type Point = HistoryPoint;
@@ -18,6 +18,8 @@ interface Props {
   symbol?: string;
   label: string;
   value?: number;
+  freshEstimate?: FreshEstimate;
+  showSupplyCoverage?: boolean;
   positive?: boolean;
   unit: 'percent' | 'usd' | 'multiple' | 'count';
   pointRadius?: number;
@@ -74,6 +76,8 @@ export function MetricHistoryChart({
   symbol,
   label,
   value,
+  freshEstimate,
+  showSupplyCoverage = false,
   positive,
   unit,
   pointRadius = 3,
@@ -178,7 +182,8 @@ export function MetricHistoryChart({
   ].sort((left, right) => left.t - right.t || (left.series === right.series ? 0 : left.series === 'primary' ? -1 : 1));
   const activePointData = activePoint === null ? undefined : interactionPoints[activePoint];
   const activePointLabel = activePointData?.series === 'secondary' ? secondaryLabel : label;
-  const activePointUnit: Props['unit'] = activePointData?.series === 'secondary' ? 'usd' : unit;
+  const formatPoint = (point: InteractivePoint): string => point.series === 'secondary' ? usd(point.value)
+    : unit === 'percent' ? freshReading(point.value, point, showSupplyCoverage || point.assumed30dSupplyPct !== undefined) : formatValue(point.value, unit);
   const activePointColor = activePointData?.series === 'secondary' ? secondaryColor : 'var(--c-pos)';
   const previousPrimaryPoint = showDecrease && activePointData?.series === 'primary' && activePointData.historyIndex > 0
     ? coords[activePointData.historyIndex - 1]
@@ -277,7 +282,11 @@ export function MetricHistoryChart({
   const popupWidth = expanded && popupWidthScale !== 1
     ? `min(${1500 * popupWidthScale}px, calc(${100 * popupWidthScale}vw - ${24 * popupWidthScale}px))`
     : undefined;
-  const currentLabel = value != null && Number.isFinite(value) ? formatValue(value, unit) : '—';
+  const currentLabel = value == null || !Number.isFinite(value) ? '—'
+    : freshEstimate ? freshReading(value, freshEstimate) : formatValue(value, unit);
+  const coverage = freshEstimate && value != null && (showSupplyCoverage || freshEstimate.assumed30dSupplyPct !== undefined)
+    ? freshEstimateDetail(value, freshEstimate) : '';
+  const currentDetail = coverage ? `${currentLabel} · ${coverage}` : currentLabel;
   const colorClass = positive ? 'font-semibold text-pos' : 'font-normal text-ink2';
   return <>
     <button
@@ -296,10 +305,10 @@ export function MetricHistoryChart({
       onFocus={show}
       onBlur={hideSoon}
       aria-describedby={open ? popupId : undefined}
-      aria-label={`${ariaLabel} for ${symbol || ca}: ${currentLabel}`}
+      aria-label={`${ariaLabel} for ${symbol || ca}: ${currentDetail}`}
       aria-expanded={open}
       className={`w-full rounded px-1 py-0.5 font-mono text-[13px] tabular-nums underline decoration-dotted underline-offset-2 focus-visible:outline-2 focus-visible:outline-accent ${colorClass} ${valueClassName ?? ''}`}
-    >{currentLabel}</button>
+    >{currentLabel}{showSupplyCoverage && coverage && <small className="block text-[10px] leading-tight text-muted">{coverage}</small>}</button>
     {open && createPortal(
       <div
         ref={popup}
@@ -318,12 +327,12 @@ export function MetricHistoryChart({
       >
         <div className="mb-2 flex items-baseline justify-between gap-3">
           <strong className="text-sm">{label}{symbol ? ` · ${symbol}` : ''}</strong>
-          <span className={`text-sm ${colorClass}`}>{currentLabel}</span>
+          <span className={`text-sm ${colorClass}`}>{currentDetail}</span>
         </div>
         <p id={`${popupId}-point-detail`} role="status" aria-live="polite" className={`sr-only ${pointDetailClassName}`}>
           {activePointData && activePointLabel && <>
             <time dateTime={new Date(activePointData.t).toISOString()}>{formatTimestamp(activePointData.t)}</time>
-            <span>{activePointLabel}: {formatValue(activePointData.value, activePointUnit)}{activePointData.sampleCount > 1 ? ` · average of ${activePointData.sampleCount} readings` : ''}{decreaseDetail ? ` · ${decreaseDetail}` : ''}{balanceDetail ? ` · ${balanceDetail}` : ''}</span>
+            <span>{activePointLabel}: {formatPoint(activePointData)}{activePointData.sampleCount > 1 ? ` · average of ${activePointData.sampleCount} readings` : ''}{decreaseDetail ? ` · ${decreaseDetail}` : ''}{balanceDetail ? ` · ${balanceDetail}` : ''}</span>
           </>}
         </p>
         {usable.length >= 2 || (hasSecondary && secondaryUsable.length > 0) ? <div ref={chartPlot} className="relative w-full">
@@ -359,9 +368,8 @@ export function MetricHistoryChart({
             {interactionPoints.map((point, index) => {
               const active = activePoint === index;
               const pointLabelText = point.series === 'secondary' ? secondaryLabel : label;
-              const pointUnit = point.series === 'secondary' ? 'usd' : unit;
               const pointColor = point.series === 'secondary' ? secondaryColor : 'var(--c-pos)';
-              const pointLabel = `${formatTimestamp(point.t)}; ${pointLabelText} ${formatValue(point.value, pointUnit)}${point.sampleCount > 1 ? `; average of ${point.sampleCount} readings` : ''}`;
+              const pointLabel = `${formatTimestamp(point.t)}; ${pointLabelText} ${formatPoint(point)}${point.sampleCount > 1 ? `; average of ${point.sampleCount} readings` : ''}`;
               return <g key={`${point.series}-${point.t}-${index}`}>
                 <circle
                   data-chart-point={index}
@@ -402,7 +410,7 @@ export function MetricHistoryChart({
             }}
           >
             <strong style={{ color: activePointColor }}>
-              {activePointLabel}: {formatValue(activePointData.value, activePointUnit)}
+              {activePointLabel}: {formatPoint(activePointData)}
             </strong>
             <time className="whitespace-nowrap text-[12.65px] text-muted">{formatTimestamp(activePointData.t)}</time>
             {decreaseDetail && <span className="max-w-full text-[13.8px] leading-tight">{decreaseDetail}</span>}
@@ -410,7 +418,7 @@ export function MetricHistoryChart({
             </div>}
         </div> : interactionPoints.length === 1 ? <div className="rounded bg-surface2 px-3 py-3 text-sm text-ink2">
           <p>Only one successful reading is available.</p>
-          <p className="mt-1 font-mono">{formatTimestamp(interactionPoints[0]!.t)} · {interactionPoints[0]!.series === 'secondary' && secondaryLabel ? `${secondaryLabel}: ` : ''}{formatValue(interactionPoints[0]!.value, interactionPoints[0]!.series === 'secondary' ? 'usd' : unit)}</p>
+          <p className="mt-1 font-mono">{formatTimestamp(interactionPoints[0]!.t)} · {interactionPoints[0]!.series === 'secondary' && secondaryLabel ? `${secondaryLabel}: ` : ''}{formatPoint(interactionPoints[0]!)}</p>
           {singleBalanceDetail && <p className="mt-1 font-mono">{singleBalanceDetail}</p>}
         </div> : <p className="rounded bg-surface2 px-3 py-3 text-sm text-ink2">{emptyMessage}</p>}
         {showRefreshStatus && <p className="mt-2 text-xs text-muted">{updatedAt != null && Number.isFinite(updatedAt) ? `Metric refreshed ${formatTimestamp(updatedAt)}.` : 'Refresh time unavailable.'}</p>}
